@@ -19,7 +19,7 @@ Python 回归检查先运行，Cargo 格式、lint、测试、构建和依赖审
 
 ## 发布交接与边界
 
-当前 CI 的 check 在 Ubuntu 执行；build 在 Linux、两个 macOS target 构建。
+当前 CI 的 check 在 `ubuntu-24.04` 执行（分支 push 与 PR 跳过纯文档变更 `docs/**` 和 `*.md`）；build 仅在 `v*` tag 发布或手动 `workflow_dispatch` 时运行，使用 `ubuntu-24.04`（`x86_64-unknown-linux-gnu`）与单个 `macos-15` runner（顺序构建 `aarch64-apple-darwin` 与 `x86_64-apple-darwin`）。
 macOS 本地完整验证可记录，但 CI 中 macOS 全套行为测试仍是后续任务。
 tag 的 publish-crate 与 create-release 都依赖 check/build，彼此独立；
 GitHub Release 存在不代表 crates.io 发布成功。远端保护规则未在本地验证。

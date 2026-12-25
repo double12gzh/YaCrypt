@@ -3,9 +3,20 @@ name: Rust CI and Release
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]  # 推送 v 开头的标签时触发发布
+    tags: [ 'v*' ]  # 推送 v 开头的标签时触发发布（GitHub Actions 会自动忽略 tag 推送的 paths-ignore）
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   pull_request:
     branches: [ main, master ]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,7 +24,7 @@ env:
 jobs:
   # 代码检查和测试
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
         with:
@@ -32,6 +43,8 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Install verification tools
         run: cargo install cargo-deny --version 0.20.2 --locked
@@ -39,24 +52,20 @@ jobs:
       - name: Verify workspace
         run: bash scripts/verify.sh
 
-  # 跨平台构建
+  # 跨平台构建（仅 tag 发布或手动触发时运行）
   build:
     needs: check
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04
+            targets: x86_64-unknown-linux-gnu
             artifact_name: linux-x86_64
-            asset_name: yacrypt-linux-x86_64.tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: macos-aarch64
-            asset_name: yacrypt-macos-aarch64.tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: macos-x86_64
-            asset_name: yacrypt-macos-x86_64.tar.gz
+          - os: macos-15
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
+            artifact_name: macos
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -67,7 +76,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache dependencies
         uses: actions/cache@v6
@@ -76,39 +85,58 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-${{ matrix.artifact_name }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.artifact_name }}-cargo-
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Strip binary (Linux/macOS)
-        run: |
-          strip target/${{ matrix.target }}/release/yacrypt || true
-
-      - name: Create archive
+      - name: Build and package release binaries
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cd target/${{ matrix.target }}/release
-          if [ -f ./yacrypt ]; then
-            tar czf ../../../dist/${{ matrix.asset_name }} yacrypt
-          else
-            echo "Built binary not found at target/${{ matrix.target }}/release/yacrypt"
-            exit 1
-          fi
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for raw_target in "${TARGETS[@]}"; do
+            target="$(echo "$raw_target" | xargs)"
+            case "$target" in
+              x86_64-unknown-linux-gnu)
+                asset_name="yacrypt-linux-x86_64.tar.gz"
+                ;;
+              aarch64-apple-darwin)
+                asset_name="yacrypt-macos-aarch64.tar.gz"
+                ;;
+              x86_64-apple-darwin)
+                asset_name="yacrypt-macos-x86_64.tar.gz"
+                ;;
+              *)
+                echo "Unsupported target: ${target}"
+                exit 1
+                ;;
+            esac
+
+            echo "Building ${target} -> ${asset_name}"
+            cargo build --release --locked --target "${target}"
+            strip "target/${target}/release/yacrypt" || true
+
+            if [ -f "target/${target}/release/yacrypt" ]; then
+              tar czf "dist/${asset_name}" -C "target/${target}/release" yacrypt
+            else
+              echo "Built binary not found at target/${target}/release/yacrypt"
+              exit 1
+            fi
+          done
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
-          path: dist/${{ matrix.asset_name }}
+          path: dist/*.tar.gz
           retention-days: 5
 
   # 发布到 crates.io
   publish-crate:
     needs: [check, build]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: write
@@ -148,7 +176,7 @@ jobs:
   create-release:
     needs: [check, build]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       id-token: write  # 用于签名
@@ -170,7 +198,7 @@ jobs:
       - name: Create checksums
         run: |
           cd artifacts
-          find . -type f -name "*.tar.gz" -o -name "*.zip" | while read f; do
+          find . -type f \( -name "*.tar.gz" -o -name "*.zip" \) | while read f; do
             sha256sum "$f" > "$f.sha256"
           done
 
