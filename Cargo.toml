@@ -14,7 +14,6 @@ repository = "https://github.com/double12gzh/YaCrypt"
 exclude = [
     ".agents/",
     ".claude/",
-    ".cursor/",
     ".githooks/",
     ".github/",
     ".pre-commit-config.yaml",
