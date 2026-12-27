@@ -24,7 +24,7 @@
 - 签名信任锚优先使用显式 `signer`（支持完整 64 位 hex 指纹、当前有效且经读取核验 `public_<FP>.asc` 公钥内容与弱公钥检查的本地密钥环别名，或显式 `public_<FP>.asc` 路径；
   拒绝短 hex 前缀、缺失/被篡改公钥的孤儿别名、未导入公钥包、`x25519_public_*.asc` 及工作目录同名裸文件遮蔽），否则取私钥备份身份指纹。
   有签名时校验签名及信任锚；无签名时仅在未要求签名时接受。
-- `inspect_file` 与 `inspect_pubenc_file` 通过 `O_NONBLOCK` 仅打开普通文件，流式只读容器头部与 `aad_len`，
+- `inspect_file` 与 `inspect_pubenc_file` 通过 `O_NONBLOCK` 仅打开普通文件，复用 [crypto.rs](../../crates/yacrypt-core/src/crypto.rs) 的统一流式头解析原语（`read_sgpg_header_after_magic` / `read_pubenc_v2_header_after_magic`，与内存零拷贝 `unpack_*_ref` 共享唯一二进制线协议实现），流式只读容器头部与 `aad_len`，
   支持 `SCFv2`（`.pubenc`）、`SGPGv2`（`type=file` `.enc`）与 `SGPGv1`（`type=ed25519|x25519` `.asc.enc` 私钥备份），明确拒绝已下线的 `SCFv1` 与 `SGPGv1 type=file`：校验头部与 AAD 一致性（含 `SCFv2` `flags=0x00`/禁用外层签名字段检测），结合文件长度核算 `ciphertext_len` 并校验截断/尾随字节，
   不读取密文体亦不验证内容真实性；对于 `SCFv2`，外层透视显示签名已随密文内层隐藏。
 - 伴生 `.decrypt.txt` 默认**不生成**（`write_instructions = false`，防止误随密文发出导致密钥指纹与文件名关联泄露）；仅当显式开启 `write_instructions = true`（CLI `--instructions` 或 TUI 取消勾选跳过）时才追加在密文输出路径后（`<output>.decrypt.txt`），且内容仅含 `file_name()`。

@@ -5,7 +5,7 @@
 [scripts/verify.sh](../../scripts/verify.sh) 定义检查顺序和 workspace 范围；
 任一步失败立即非零退出，仅全部通过打印 VERIFY PASS。它从自身位置定位仓库，
 无跳过参数，不自动安装工具、不格式化源码、不清理 target、不改审计政策。
-Python 回归检查先运行，Cargo 格式、lint、测试、构建和依赖审计随后执行。
+Python 回归检查先运行，Cargo 格式、lint（工作区 `[workspace.lints.clippy]` 已激活 [.clippy.toml](../../.clippy.toml) 全部复杂度与体量阈值，经 `-D warnings` 阻断回归）、测试、构建和依赖审计随后执行。
 
 调用者：check 技能、release 准备技能、Makefile 的 verify/all、
 [原生 hook](../../.githooks/pre-commit)、[pre-commit 配置](../../.pre-commit-config.yaml)

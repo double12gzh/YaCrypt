@@ -26,18 +26,18 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
   ├── src/lib.rs            — 前端共享库目标（避免二进制与集成测试重复编译及重复执行 TUI 单元测试）
   ├── src/cli.rs            — Clap CLI 参数定义、dialoguer 终端密码提示与打印回显
   ├── src/tui/              — Ratatui + Crossterm 4 合 1 交互式终端工作台
-  │     ├── mod.rs          — Raw Mode 终端守卫、panic 恢复钩子与事件循环
-  │     ├── app.rs          — 4 标签页状态机（Keyring / Encrypt / Decrypt & Verify / Password Gen）与口令缓冲即时擦除
-  │     ├── ui.rs           — 响应式布局渲染、弹窗组件与 TestBackend 无头渲染测试
+  │     ├── mod.rs          — Raw Mode 终端守卫、panic 恢复钩子、Bracketed Paste 零化与事件循环
+  │     ├── app/            — 4 标签页状态机（mod/types/keyring/browser/encrypt/decrypt/modals/tests）与口令缓冲即时擦除
+  │     ├── ui/             — 响应式布局与弹窗渲染（mod/tabs/modals/tests）与 TestBackend 无头渲染测试
   │     └── i18n.rs         — 双语本地化、语言偏好持久化与内置文件说明手册
   └── crates/yacrypt-core/  — 纯数据驱动核心密码学库（零终端 I/O、零 println!/dialoguer）
         ├── src/lib.rs      — 公共 API 导出
         ├── src/constants.rs— 算法与协议常量（Argon2id 成本上下限、口令长度边界等）
         ├── src/error.rs    — 统一密码学与 I/O 错误类型 CryptError
-        ├── src/workflow.rs — 高层工作流编排（加解密、新增密钥回滚、免口令密文头透视 inspect_file）
+        ├── src/workflow.rs — 高层工作流编排（加解密、新增密钥回滚、复用 crypto 流式头解析的免口令透视 inspect_file）
         ├── src/file_ops.rs — X25519 混合公钥加解密 (SCFv2) + 纯口令对称文件加解密 (SGPGv2) + Ed25519 签名验签
         ├── src/keystore.rs — 密钥对生成、基于口令的私钥加密存储与恢复、本地密钥环扫描 (scan_keystore)
-        ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, SGPGv1/SGPGv2 与 SCFv2 打包与解包)
+        ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, SGPGv1/SGPGv2 与 SCFv2 统一流式/零拷贝解包与打包)
         ├── src/password.rs — 拒绝采样高熵随机口令生成
         └── src/utils.rs    — 安全 I/O 辅助函数 (write_file_strict)、公钥指纹计算、AAD 转义与解析
 ```
