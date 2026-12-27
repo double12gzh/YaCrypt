@@ -229,7 +229,7 @@ fi
 
     def test_delivery_ci_makefile_and_packaging_contracts(self):
         cicd = (ROOT / ".github/workflows/cicd.yml").read_text(encoding="utf-8")
-        # 1. Least-privilege default permissions, no doc paths-ignore bypass, unconditional Linux check, and PR/tag/dispatch-only macOS check+build
+        # 1. Least-privilege default permissions, no doc paths-ignore bypass, unconditional Linux check, PR/tag/dispatch-only macOS check+build, and fail-closed macOS cancellation fallback
         self.assertIn("\npermissions:\n  contents: read\n", cicd)
         self.assertNotIn("paths-ignore:", cicd)
         check_sec = cicd.split("publish-crate:", 1)[0]
@@ -238,21 +238,36 @@ fi
         self.assertIn("\n  check-macos:\n", check_sec)
         self.assertIn("if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')", check_sec)
         self.assertIn("runs-on: ${{ inputs.macos_runner || 'macos-15' }}", check_sec)
+        self.assertIn("macos-26", check_sec)
         self.assertIn("macos-15-intel", check_sec)
+        self.assertIn("\n  check-macos-fallback:\n", check_sec)
+        fallback_sec = check_sec.split("\n  check-macos-fallback:\n", 1)[1]
+        self.assertIn("needs: check-macos", fallback_sec)
+        self.assertIn("needs.check-macos.result == 'cancelled'", fallback_sec)
+        self.assertNotIn("needs.check-macos.result == 'failure'", fallback_sec, "fallback must NEVER bypass real test failures")
+        self.assertIn("!cancelled()", fallback_sec)
+        self.assertIn("name: macos-fallback", fallback_sec)
         self.assertNotIn("\n  build:\n", check_sec, "release build should share the check runner to avoid a second macos-15 queue")
         self.assertIn("aarch64-apple-darwin x86_64-apple-darwin", check_sec)
         self.assertIn("actions/upload-artifact@", check_sec)
 
-        # 2. publish-crate least privilege, tag-vs-Cargo.toml version check, and crates.io User-Agent
+        # 2. publish-crate least privilege, fail-closed upstream checks, tag-vs-Cargo.toml version check, and crates.io User-Agent
         publish_sec = cicd.split("publish-crate:", 1)[1].split("create-release:", 1)[0]
-        self.assertIn("needs: [check-linux, check-macos]", publish_sec)
+        self.assertIn("needs: [check-linux, check-macos, check-macos-fallback]", publish_sec)
+        self.assertIn("needs.check-linux.result == 'success'", publish_sec)
+        self.assertIn("(needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')", publish_sec)
         self.assertNotIn("contents: write", publish_sec)
         self.assertIn("GITHUB_REF_NAME", publish_sec)
         self.assertIn("crates/yacrypt-core/Cargo.toml", publish_sec)
         self.assertIn("YaCrypt-CI/", publish_sec)
 
-        # 3. create-release environment protection, flat artifact checksums, SHA-pinned sigstore action (no bare pip PEP 668), verified git-cliff, random output delimiter
+        # 3. create-release environment protection, fail-closed upstream checks, all 3 archive check, flat artifact checksums, SHA-pinned sigstore action (no bare pip PEP 668), verified git-cliff, random output delimiter
         release_sec = cicd.split("create-release:", 1)[1]
+        self.assertIn("needs: [check-linux, check-macos, check-macos-fallback]", release_sec)
+        self.assertIn("needs.check-linux.result == 'success'", release_sec)
+        self.assertIn("(needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')", release_sec)
+        self.assertIn("yacrypt-macos-aarch64.tar.gz", release_sec)
+        self.assertIn("yacrypt-macos-x86_64.tar.gz", release_sec)
         self.assertIn("environment: release", release_sec)
         self.assertIn("merge-multiple: true", release_sec)
         self.assertNotIn("find . -type f", release_sec)

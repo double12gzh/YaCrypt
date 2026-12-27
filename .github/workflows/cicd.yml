@@ -9,12 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: 'macOS runner pool for manual runs (use macos-15-intel if ARM64 pool is congested)'
+        description: 'Primary macOS runner pool for manual runs (fallback auto-switches to another pool on 15m queue timeout)'
         required: false
         default: 'macos-15'
         type: choice
         options:
           - macos-15
+          - macos-26
           - macos-15-intel
 
 permissions:
@@ -154,10 +155,88 @@ jobs:
           path: dist/*.tar.gz
           retention-days: 5
 
+  # macOS 队列强杀自动兜底（Fail-Closed）：仅当 check-macos 因平台排队 15 分钟被自动取消（cancelled）时切至独立硬件池重跑；
+  # 若 check-macos 因真实测试失败（failure）退出或整条 workflow 被人工取消，本 job 严格跳过，绝不绕过质量门禁
+  check-macos-fallback:
+    needs: check-macos
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')) &&
+      needs.check-macos.result == 'cancelled'
+    runs-on: ${{ inputs.macos_runner == 'macos-15-intel' && 'macos-26' || 'macos-15-intel' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-macos-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-macos-cargo-
+
+      - name: Install verification tools
+        run: cargo install cargo-deny --version 0.20.2 --locked
+
+      - name: Verify workspace
+        run: bash scripts/verify.sh
+
+      - name: Add release build targets
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build and package release binaries
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            case "$target" in
+              aarch64-apple-darwin)
+                asset_name="yacrypt-macos-aarch64.tar.gz"
+                ;;
+              x86_64-apple-darwin)
+                asset_name="yacrypt-macos-x86_64.tar.gz"
+                ;;
+            esac
+
+            echo "Building ${target} -> ${asset_name}"
+            cargo build --release --locked --target "${target}"
+            strip "target/${target}/release/yacrypt" || true
+            test -f "target/${target}/release/yacrypt"
+            tar czf "dist/${asset_name}" -C "target/${target}/release" yacrypt
+          done
+
+      - name: Upload build artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-fallback
+          path: dist/*.tar.gz
+          retention-days: 5
+
   # 发布到 crates.io
   publish-crate:
-    needs: [check-linux, check-macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-linux, check-macos, check-macos-fallback]
+    if: >-
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.check-linux.result == 'success' &&
+      (needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -204,8 +283,12 @@ jobs:
 
   # 创建 GitHub Release
   create-release:
-    needs: [check-linux, check-macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check-linux, check-macos, check-macos-fallback]
+    if: >-
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.check-linux.result == 'success' &&
+      (needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -231,12 +314,17 @@ jobs:
         run: |
           set -euo pipefail
           cd artifacts
+          for expected in \
+            yacrypt-linux-x86_64.tar.gz \
+            yacrypt-macos-aarch64.tar.gz \
+            yacrypt-macos-x86_64.tar.gz; do
+            if [ ! -f "$expected" ]; then
+              echo "Missing expected release archive: $expected" >&2
+              exit 1
+            fi
+          done
           shopt -s nullglob
           archives=( *.tar.gz *.zip )
-          if [ "${#archives[@]}" -eq 0 ]; then
-            echo "No release archives found in artifacts/" >&2
-            exit 1
-          fi
           for f in "${archives[@]}"; do
             sha256sum "$f" > "$f.sha256"
           done
