@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -51,8 +52,8 @@ fi
 ''')
         (self.bin / "cargo").chmod(0o755)
 
-    def gate(self):
-        return subprocess.run(["bash", str(self.root / "scripts/verify.sh")],
+    def gate(self, shell="bash"):
+        return subprocess.run([shell, str(self.root / "scripts/verify.sh")],
                               cwd=self.temp.name, env=self.env,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
@@ -197,6 +198,35 @@ fi
         self.assertIn("waitid", failed.stdout)
         self.assertNotIn("VERIFY PASS", failed.stdout)
 
+    def test_verify_handles_empty_arrays_under_system_bash(self):
+        # macOS ships /bin/bash 3.2, where set -u rejects bare "${empty_arr[@]}".
+        shell = "/bin/bash" if os.access("/bin/bash", os.X_OK) else "bash"
+        capable_py = "/opt/homebrew/bin/python3" if os.access("/opt/homebrew/bin/python3", os.X_OK) else sys.executable
+
+        bad_dir = Path(self.temp.name) / "bad-py-32"
+        good_dir = Path(self.temp.name) / "good-py-32"
+        bad_dir.mkdir()
+        good_dir.mkdir()
+        bad_py = bad_dir / "python3"
+        bad_py.write_text("#!/usr/bin/env bash\nexit 1\n")
+        bad_py.chmod(0o755)
+        (good_dir / "python3").symlink_to(capable_py)
+
+        self.env["YACRYPT_PYTHON_FALLBACKS"] = ""
+        self.env["PATH"] = os.pathsep.join([str(self.bin), str(bad_dir), str(good_dir), os.environ["PATH"]])
+        ok = self.gate(shell=shell)
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("VERIFY PASS", ok.stdout)
+        self.assertNotIn("unbound variable", ok.stdout)
+
+        # Empty PATH + empty fallbacks leaves path_dirs, fallback_pys, and candidates all empty.
+        self.env["PATH"] = ""
+        empty_failed = self.gate(shell=shell)
+        self.assertNotEqual(empty_failed.returncode, 0, empty_failed.stdout)
+        self.assertIn("waitid", empty_failed.stdout)
+        self.assertNotIn("unbound variable", empty_failed.stdout)
+        self.assertNotIn("dirname", empty_failed.stdout)
+
     def test_delivery_ci_makefile_and_packaging_contracts(self):
         cicd = (ROOT / ".github/workflows/cicd.yml").read_text(encoding="utf-8")
         # 1. Least-privilege default permissions, no doc paths-ignore bypass, and Linux + macOS check matrix
@@ -309,5 +339,4 @@ fi
 
 
 if __name__ == "__main__":
-    import sys
     unittest.main(verbosity=2)

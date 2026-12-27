@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The single full quality gate. Run from any directory; stop at the first failure.
 set -euo pipefail
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script_path="${BASH_SOURCE[0]}"
+[[ "$script_path" == */* ]] && script_dir="${script_path%/*}" || script_dir="."
+cd "$(cd "$script_dir/.." && pwd)"
 if (( $# )); then
     echo "Usage: bash scripts/verify.sh (no arguments)" >&2
     exit 2
@@ -28,13 +30,13 @@ if ! python_supports_waitid "$default_py"; then
     fallbacks="${YACRYPT_PYTHON_FALLBACKS-/opt/homebrew/bin/python3:/usr/local/bin/python3}"
     IFS=':' read -r -a fallback_pys <<< "$fallbacks"
     candidates=()
-    for d in "${path_dirs[@]}"; do
+    for d in ${path_dirs[@]+"${path_dirs[@]}"}; do
         [[ -n "$d" ]] && candidates+=("$d/python3")
     done
-    for fb in "${fallback_pys[@]}"; do
+    for fb in ${fallback_pys[@]+"${fallback_pys[@]}"}; do
         [[ -n "$fb" ]] && candidates+=("$fb")
     done
-    for cand in "${candidates[@]}"; do
+    for cand in ${candidates[@]+"${candidates[@]}"}; do
         if python_supports_waitid "$cand"; then
             selected_py="$cand"
             break
