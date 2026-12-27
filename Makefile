@@ -79,7 +79,7 @@ audit: ## 运行 RustSec 漏洞审计
 		cargo audit; \
 	else \
 		echo "Installing cargo-audit..."; \
-		cargo install cargo-audit --locked; \
+		cargo install cargo-audit --version 0.22.2 --locked; \
 		cargo audit; \
 	fi
 

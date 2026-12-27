@@ -35,6 +35,7 @@ keywords = ["encryption", "cryptography", "x25519", "ed25519", "xchacha20poly130
 repository = "https://github.com/double12gzh/YaCrypt"
 exclude = [
     ".agents/",
+    ".cargo/",
     ".claude/",
     ".githooks/",
     ".github/",

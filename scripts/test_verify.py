@@ -256,13 +256,20 @@ fi
         )
         self.assertIn("openssl rand -hex", release_sec)
 
-        # 4. Makefile .PHONY build/release/debug/audit without stale non-PHONY binary targets, and --locked installs
+        # 4. Makefile .PHONY build/release/debug/audit without stale non-PHONY binary targets, and pinned --locked installs
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
         self.assertNotIn("\n$(BINARY):", makefile)
         self.assertNotIn("\n$(BINARY_DEBUG):", makefile)
         self.assertIn("cargo build --release --locked", makefile)
         self.assertIn("cargo build --locked", makefile)
         self.assertRegex(makefile, r"\.PHONY:[^\n]*\baudit\b")
+        self.assertIn("cargo install cargo-audit --version 0.22.2 --locked", makefile)
+
+        audit_toml_path = ROOT / ".cargo/audit.toml"
+        self.assertTrue(audit_toml_path.is_file(), ".cargo/audit.toml must exist to align make audit with deny.toml")
+        audit_toml = audit_toml_path.read_text(encoding="utf-8")
+        self.assertIn("[advisories]", audit_toml)
+        self.assertIn('"RUSTSEC-2026-0620"', audit_toml)
 
         # 5. setup-dev.sh mandatory cargo-deny pinned & unswallowed, no nightly cargo-udeps
         setup_dev = (ROOT / "setup-dev.sh").read_text(encoding="utf-8")
