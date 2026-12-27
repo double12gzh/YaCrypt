@@ -1,0 +1,536 @@
+//! TUI 核心状态机与事件分发模块
+
+mod browser;
+mod decrypt;
+mod encrypt;
+mod keyring;
+mod modals;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use types::{
+    ActiveTab, CompanionInstrStatus, FileBrowserEntry, FileBrowserTarget, ModalState,
+    PasswordAction, StatusKind, SummaryKind,
+};
+
+use crate::tui::i18n::UiLang;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::path::PathBuf;
+use types::{new_secret_buffer, plain_char, push_secret_char, reset_secret_buffer};
+use yacrypt_core::{
+    keystore::KeyringEntry,
+    workflow::{resolve_signer_fingerprint_in_dir, InspectedFile},
+};
+use zeroize::{Zeroize, Zeroizing};
+
+pub struct TuiApp {
+    pub keystore_dir: PathBuf,
+    pub lang: UiLang,
+    pub active_tab: ActiveTab,
+    pub should_quit: bool,
+    pub quit_confirm_pending: bool,
+
+    // Keyring tab state
+    pub keyring: Vec<KeyringEntry>,
+    pub selected_key_idx: usize,
+
+    // Encrypt tab state
+    pub enc_focus: usize,
+    pub enc_editing: bool,
+    pub enc_input_path: String,
+    pub enc_output_path: String,
+    /// 0: `<Generate New Keypair>`, 1: `<Symmetric Password Only (.enc)>`,
+    /// 2..2+recipient_keys.len(): `recipient_keys[choice - 2]`,
+    /// 2+recipient_keys.len(): `<External X25519 Public Key (.asc file)>`
+    pub enc_key_choice: usize,
+    pub enc_external_pub_path: String,
+    pub enc_sign_file: bool,
+    /// 自有签名私钥索引（对应 `own_signing_keys()[enc_sign_key_idx]`，与接收方公钥解耦）
+    pub enc_sign_key_idx: usize,
+    pub enc_no_instructions: bool,
+    pub enc_force: bool,
+
+    // Decrypt tab state
+    pub dec_focus: usize,
+    pub dec_editing: bool,
+    pub dec_input_path: String,
+    pub dec_output_path: String,
+    /// 自有解密私钥索引（对应 `own_decrypt_keys()[dec_key_idx]`，仅过滤含 `x25519_enc_path` 的条目）
+    pub dec_key_idx: usize,
+    /// 0: `<Self: Decryption Key Owner>`, `1..=keyring.len()`: 本地密钥环条目作为显式预期发送方
+    pub dec_signer_choice: usize,
+    pub dec_signer_arg: String,
+    pub dec_require_sig: bool,
+    pub dec_force: bool,
+    pub dec_inspected: Option<Result<InspectedFile, String>>,
+    pub dec_last_verified_fp: Option<String>,
+
+    // Password tab state
+    pub pw_length: usize,
+    pub pw_reveal: bool,
+    pub pw_plain_copy_mode: bool,
+    pub generated_password: Option<Zeroizing<String>>,
+
+    // Modal & sensitive buffers (all secret buffers wrapped in Zeroizing)
+    pub modal: ModalState,
+    pub modal_error: Option<String>,
+    pub busy_message: Option<String>,
+    pub password_buf: Zeroizing<String>,
+    pub confirm_buf: Zeroizing<String>,
+    pub old_password_buf: Zeroizing<String>,
+    pub one_time_backup_pass: Option<Zeroizing<String>>,
+    pub backup_modal_encrypted_file: Option<PathBuf>,
+    pub pending_post_backup_summary: Option<ModalState>,
+    pub pending_encrypt_output: Option<PathBuf>,
+    pub label_input_buf: String,
+
+    // Footer status message
+    pub status_kind: StatusKind,
+    pub status_msg: String,
+
+    pub(super) drain_events_requested: bool,
+    pub browser_for_recipient_key: bool,
+}
+
+impl Drop for TuiApp {
+    fn drop(&mut self) {
+        self.clear_secret_buffers();
+        self.clear_generated_password();
+    }
+}
+
+impl TuiApp {
+    /// 用于确定性测试与默认英文入口的构造器
+    #[allow(dead_code)]
+    pub fn new(keystore_dir: PathBuf) -> Self {
+        Self::new_with_lang(keystore_dir, UiLang::En)
+    }
+
+    pub fn new_with_lang(keystore_dir: PathBuf, lang: UiLang) -> Self {
+        let mut app = Self {
+            keystore_dir,
+            lang,
+            active_tab: ActiveTab::Keyring,
+            should_quit: false,
+            quit_confirm_pending: false,
+            keyring: Vec::new(),
+            selected_key_idx: 0,
+            enc_focus: 0,
+            enc_editing: false,
+            enc_input_path: String::new(),
+            enc_output_path: String::new(),
+            enc_key_choice: 0,
+            enc_external_pub_path: String::new(),
+            enc_sign_file: true,
+            enc_sign_key_idx: 0,
+            enc_no_instructions: true,
+            enc_force: false,
+            dec_focus: 0,
+            dec_editing: false,
+            dec_input_path: String::new(),
+            dec_output_path: String::new(),
+            dec_key_idx: 0,
+            dec_signer_choice: 0,
+            dec_signer_arg: String::new(),
+            dec_require_sig: true,
+            dec_force: false,
+            dec_inspected: None,
+            dec_last_verified_fp: None,
+            pw_length: 32,
+            pw_reveal: false,
+            pw_plain_copy_mode: false,
+            generated_password: None,
+            modal: ModalState::None,
+            modal_error: None,
+            busy_message: None,
+            password_buf: new_secret_buffer(),
+            confirm_buf: new_secret_buffer(),
+            old_password_buf: new_secret_buffer(),
+            one_time_backup_pass: None,
+            backup_modal_encrypted_file: None,
+            pending_post_backup_summary: None,
+            pending_encrypt_output: None,
+            label_input_buf: String::new(),
+            status_kind: StatusKind::Info,
+            status_msg: lang
+                .pick(
+                    "Welcome to YaCrypt TUI Workbench — Tab/1-4: Switch | ?: File Guide | Shift+L: 中文 | q: Quit",
+                    "欢迎使用 YaCrypt 终端安全工作台 — Tab/1-4: 切换标签 | ?: 文件与保密说明 | Shift+L: EN | q: 退出",
+                )
+                .into(),
+            drain_events_requested: false,
+            browser_for_recipient_key: false,
+        };
+        app.refresh_keyring();
+        // 默认优先选中本地已有的完整自有密钥对，避免在已有密钥时误触发反复新建密钥对
+        if let Some(own_fp) = app
+            .keyring
+            .iter()
+            .find(|k| k.x25519_enc_path.is_some() && k.x25519_pub_path.is_some())
+            .map(|k| k.fingerprint.clone())
+        {
+            let _ = app.select_key_for_encryption(&own_fp);
+        }
+        app
+    }
+
+    /// 显式擦除所有口令缓冲与临时敏感数据（保留预分配容量以防后续输入动态扩容）
+    pub fn clear_secret_buffers(&mut self) {
+        reset_secret_buffer(&mut self.password_buf);
+        reset_secret_buffer(&mut self.confirm_buf);
+        reset_secret_buffer(&mut self.old_password_buf);
+        if let Some(ref mut p) = self.one_time_backup_pass {
+            p.zeroize();
+        }
+        self.one_time_backup_pass = None;
+        self.backup_modal_encrypted_file = None;
+        self.pending_post_backup_summary = None;
+    }
+
+    /// 将指定指纹密钥设置为 `[2] Encrypt` 的当前接收方公钥（若同时具备自有签名私钥则一并选中）
+    pub fn select_key_for_encryption(&mut self, fp: &str) -> bool {
+        let Some(rec_pos) =
+            self.recipient_keyring_entries().iter().position(|k| k.fingerprint == fp)
+        else {
+            return false;
+        };
+        self.enc_key_choice = 2 + rec_pos;
+        if let Some(sign_pos) = self.own_signing_keys().iter().position(|k| k.fingerprint == fp) {
+            self.enc_sign_key_idx = sign_pos;
+        }
+        true
+    }
+
+    pub fn toggle_lang(&mut self) {
+        self.lang = self.lang.toggle();
+        self.lang.persist_if_keystore_exists(&self.keystore_dir);
+        let msg = match self.lang {
+            UiLang::Zh => "界面语言已切换为简体中文（按 Shift+L 或 F2 可切回英文）",
+            UiLang::En => "Switched UI language to English (press Shift+L or F2 to switch to 中文)",
+        };
+        self.set_status(StatusKind::Info, msg);
+    }
+
+    pub(super) fn companion_status(
+        written: bool,
+        skipped: bool,
+        path: PathBuf,
+        error: Option<String>,
+    ) -> CompanionInstrStatus {
+        if skipped {
+            CompanionInstrStatus::Skipped
+        } else if written {
+            CompanionInstrStatus::Written(path)
+        } else {
+            CompanionInstrStatus::NotWritten { path, reason: error }
+        }
+    }
+
+    pub fn clear_generated_password(&mut self) {
+        if let Some(ref mut pw) = self.generated_password {
+            pw.zeroize();
+        }
+        self.generated_password = None;
+        self.pw_reveal = false;
+        self.pw_plain_copy_mode = false;
+    }
+
+    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符，避免粘贴换行提前误提交半截口令或触发随机快捷键。
+    /// 全路径直接流式迭代字符并写入预分配 `Zeroizing<String>` 或目标字段，严禁在堆上分配未清零的临时明文副本。
+    pub fn handle_paste_event(&mut self, pasted: &str) {
+        let mut filtered = pasted.chars().filter(|c| !c.is_control()).peekable();
+        if filtered.peek().is_none() {
+            return;
+        }
+
+        match &self.modal {
+            ModalState::PasswordPrompt { .. } => {
+                for c in filtered {
+                    push_secret_char(&mut self.password_buf, c);
+                }
+                self.modal_error = None;
+            }
+            ModalState::SymmetricPassword { focus_field } => {
+                if *focus_field == 0 {
+                    for c in filtered {
+                        push_secret_char(&mut self.password_buf, c);
+                    }
+                    self.modal_error = None;
+                } else if *focus_field == 1 {
+                    for c in filtered {
+                        push_secret_char(&mut self.confirm_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+            }
+            ModalState::NewKeypair { auto_generate: false, focus_field, .. } => {
+                if *focus_field == 1 {
+                    for c in filtered {
+                        push_secret_char(&mut self.password_buf, c);
+                    }
+                    self.modal_error = None;
+                } else if *focus_field == 2 {
+                    for c in filtered {
+                        push_secret_char(&mut self.confirm_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+            }
+            ModalState::ChangeKeyPassword { focus_field, .. } => match *focus_field {
+                0 => {
+                    for c in filtered {
+                        push_secret_char(&mut self.old_password_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+                1 => {
+                    for c in filtered {
+                        push_secret_char(&mut self.password_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+                2 => {
+                    for c in filtered {
+                        push_secret_char(&mut self.confirm_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+                _ => {}
+            },
+            ModalState::SetKeyLabel { .. } => {
+                self.label_input_buf.extend(filtered);
+                self.modal_error = None;
+            }
+            ModalState::None => match self.active_tab {
+                ActiveTab::Encrypt => match self.enc_focus {
+                    0 => self.enc_input_path.extend(filtered),
+                    1 => self.enc_output_path.extend(filtered),
+                    3 => {
+                        self.enc_key_choice = self.external_recipient_choice_idx();
+                        self.enc_external_pub_path.extend(filtered);
+                    }
+                    _ => {}
+                },
+                ActiveTab::Decrypt => match self.dec_focus {
+                    0 => {
+                        self.dec_input_path.extend(filtered);
+                        self.update_decrypt_inspection();
+                    }
+                    1 => self.dec_output_path.extend(filtered),
+                    3 => self.dec_signer_arg.extend(filtered),
+                    _ => {}
+                },
+                ActiveTab::Keyring | ActiveTab::Password => {}
+            },
+            _ => {}
+        }
+    }
+
+    pub fn take_drain_events_flag(&mut self) -> bool {
+        std::mem::take(&mut self.drain_events_requested)
+    }
+
+    pub fn set_status(&mut self, kind: StatusKind, msg: impl Into<String>) {
+        self.status_kind = kind;
+        self.status_msg = msg.into();
+    }
+
+    /// 返回本地密钥环中所有包含 `x25519_pub_path` 的接收方公钥条目（含自有密钥与导入的对端公钥）
+    pub fn recipient_keyring_entries(&self) -> Vec<&KeyringEntry> {
+        self.keyring.iter().filter(|k| k.x25519_pub_path.is_some()).collect()
+    }
+
+    /// 返回本地密钥环中所有包含 `ed25519_enc_path` 的自有签名私钥条目
+    pub fn own_signing_keys(&self) -> Vec<&KeyringEntry> {
+        self.keyring.iter().filter(|k| k.ed25519_enc_path.is_some()).collect()
+    }
+
+    /// 返回本地密钥环中所有包含 `x25519_enc_path` 的自有解密私钥条目
+    pub fn own_decrypt_keys(&self) -> Vec<&KeyringEntry> {
+        self.keyring.iter().filter(|k| k.x25519_enc_path.is_some()).collect()
+    }
+
+    /// 返回 `[2] Encrypt` 中外部 `.asc` 接收方公钥模式对应的 `enc_key_choice` 值
+    pub fn external_recipient_choice_idx(&self) -> usize {
+        self.recipient_keyring_entries().len() + 2
+    }
+
+    /// 返回 `[2] Encrypt` 当前生效的接收方模式总数（新生成 + 对称口令 + 密钥环公钥 + 外部 `.asc`）
+    pub fn total_encrypt_recipient_modes(&self) -> usize {
+        self.recipient_keyring_entries().len() + 3
+    }
+
+    /// 计算 `[3] Decrypt` 当前选定的预期签名者指纹（用于右侧 Inspector 预检对比，严禁自动信任密文头）
+    pub fn effective_expected_signer_fp(&self) -> Option<String> {
+        let custom = self.dec_signer_arg.trim();
+        if !custom.is_empty() {
+            return resolve_signer_fingerprint_in_dir(custom, &self.keystore_dir).ok();
+        }
+        if self.dec_signer_choice > 0 {
+            return self.keyring.get(self.dec_signer_choice - 1).map(|k| k.fingerprint.clone());
+        }
+        self.own_decrypt_keys().get(self.dec_key_idx).map(|k| k.fingerprint.clone())
+    }
+
+    pub fn switch_tab(&mut self, next_tab: ActiveTab) {
+        if self.active_tab == ActiveTab::Password && next_tab != ActiveTab::Password {
+            self.clear_generated_password();
+        }
+        self.enc_editing = false;
+        self.dec_editing = false;
+        self.quit_confirm_pending = false;
+        self.active_tab = next_tab;
+    }
+
+    fn is_focused_on_unedited_text_field(&self) -> bool {
+        match self.active_tab {
+            ActiveTab::Encrypt => !self.enc_editing && matches!(self.enc_focus, 0 | 1 | 3),
+            ActiveTab::Decrypt => !self.dec_editing && matches!(self.dec_focus, 0 | 1 | 3),
+            ActiveTab::Keyring | ActiveTab::Password => false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn handle_key_event(&mut self, key: KeyEvent) {
+        self.handle_key_event_with_hook(key, |_| {});
+    }
+
+    pub fn handle_key_event_with_hook<F>(&mut self, key: KeyEvent, mut pre_heavy_op: F)
+    where
+        F: FnMut(&Self),
+    {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.clear_secret_buffers();
+            self.clear_generated_password();
+            self.should_quit = true;
+            return;
+        }
+
+        if self.modal != ModalState::None {
+            self.quit_confirm_pending = false;
+            self.handle_modal_key(key, &mut pre_heavy_op);
+            return;
+        }
+
+        if self.active_tab == ActiveTab::Password && self.pw_plain_copy_mode {
+            let ch = plain_char(key);
+            if key.code == KeyCode::F(2) || ch == Some('L') {
+                self.toggle_lang();
+            } else if ch == Some('c') {
+                self.clear_generated_password();
+                let msg = self
+                    .lang
+                    .pick("Cleared password buffer from memory.", "已从内存中擦除当前生成的口令。");
+                self.set_status(StatusKind::Info, msg);
+            } else if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                || matches!(ch, Some('p') | Some('P') | Some('q'))
+            {
+                self.pw_plain_copy_mode = false;
+            }
+            return;
+        }
+
+        if self.active_tab == ActiveTab::Encrypt && self.enc_editing {
+            self.quit_confirm_pending = false;
+            self.handle_encrypt_edit_key(key);
+            return;
+        }
+        if self.active_tab == ActiveTab::Decrypt && self.dec_editing {
+            self.quit_confirm_pending = false;
+            self.handle_decrypt_edit_key(key);
+            return;
+        }
+
+        if key.code == KeyCode::F(2) || plain_char(key) == Some('L') {
+            self.quit_confirm_pending = false;
+            self.toggle_lang();
+            return;
+        }
+        if key.code == KeyCode::F(1) || plain_char(key) == Some('?') {
+            self.quit_confirm_pending = false;
+            self.modal_error = None;
+            self.modal = ModalState::HelpGuide { scroll: 0 };
+            return;
+        }
+
+        if plain_char(key) != Some('q') {
+            self.quit_confirm_pending = false;
+        }
+
+        match plain_char(key) {
+            Some('q') => {
+                if self.is_focused_on_unedited_text_field() && !self.quit_confirm_pending {
+                    self.quit_confirm_pending = true;
+                    let warn = self.lang.pick(
+                        "Field is not in edit mode — press Enter to edit path, or press 'q' again (or Ctrl+C) to quit.",
+                        "当前输入框未处于编辑态 — 按 Enter 编辑路径，或再按一次 'q'（或 Ctrl+C）退出。",
+                    );
+                    self.set_status(StatusKind::Warning, warn);
+                    return;
+                }
+                self.clear_secret_buffers();
+                self.clear_generated_password();
+                self.should_quit = true;
+                return;
+            }
+            Some('1') => {
+                self.switch_tab(ActiveTab::Keyring);
+                return;
+            }
+            Some('2') => {
+                self.switch_tab(ActiveTab::Encrypt);
+                return;
+            }
+            Some('3') => {
+                self.switch_tab(ActiveTab::Decrypt);
+                return;
+            }
+            Some('4') => {
+                self.switch_tab(ActiveTab::Password);
+                return;
+            }
+            _ => {}
+        }
+
+        match key.code {
+            KeyCode::Tab => {
+                self.switch_tab(self.active_tab.next());
+                return;
+            }
+            KeyCode::BackTab => {
+                self.switch_tab(self.active_tab.prev());
+                return;
+            }
+            _ => {}
+        }
+
+        match self.active_tab {
+            ActiveTab::Keyring => self.handle_keyring_key(key),
+            ActiveTab::Encrypt => self.handle_encrypt_key(key, &mut pre_heavy_op),
+            ActiveTab::Decrypt => self.handle_decrypt_key(key),
+            ActiveTab::Password => self.handle_password_key(key),
+        }
+    }
+
+    pub(super) fn run_with_busy_overlay<F, R, T>(
+        &mut self,
+        msg: &str,
+        pre_heavy_op: &mut F,
+        task: T,
+    ) -> R
+    where
+        F: FnMut(&Self),
+        T: FnOnce(&mut Self) -> R,
+    {
+        self.busy_message = Some(msg.to_string());
+        pre_heavy_op(self);
+        let res = task(self);
+        self.busy_message = None;
+        self.drain_events_requested = true;
+        res
+    }
+}

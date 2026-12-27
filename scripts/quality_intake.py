@@ -88,7 +88,12 @@ def allowed_path(root, name):
     if name in PROTECTED_REDLINE_TESTS:
         return False
     # Exact paths only; no directories, protected red-line tests, policy, crypto, dependencies or secret stores.
-    safe = name in SAFE_SOURCE or (name.startswith('tests/') and name.endswith('.rs'))
+    safe = (
+        name in SAFE_SOURCE
+        or (name.startswith('src/tui/app/') and name.endswith('.rs'))
+        or (name.startswith('src/tui/ui/') and name.endswith('.rs'))
+        or (name.startswith('tests/') and name.endswith('.rs'))
+    )
     return safe and (Path(root)/name).resolve() == Path(root).resolve()/name and not (Path(root)/name).is_dir()
 
 

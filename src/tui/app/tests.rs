@@ -1,0 +1,961 @@
+use super::*;
+use crate::tui::i18n::UiLang;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::path::PathBuf;
+use yacrypt_core::constants::MAX_PASSWORD_LENGTH;
+use yacrypt_core::file_ops::encrypt_file_symmetric;
+use yacrypt_core::keystore::{
+    export_public_key_bundle, generate_and_store_keys_in_dir, import_public_key_bundle,
+};
+use yacrypt_core::workflow::InspectedFile;
+
+#[test]
+fn tab_switching_and_password_buffer_zeroization() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut app = TuiApp::new(dir.join("keystore"));
+
+    assert_eq!(app.active_tab, ActiveTab::Keyring);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Password);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert!(app.generated_password.is_some());
+    assert_eq!(app.generated_password.as_ref().unwrap().len(), 32);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Keyring);
+    assert!(app.generated_password.is_none());
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::NewKeypair { auto_generate: true, focus_field: 0, .. }
+    ));
+    // Toggle auto-generate off (Space) and move to Backup Password field (Down)
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert_eq!(app.password_buf.as_str(), "se");
+
+    // Ctrl+V / Alt+X must NOT append 'v' or 'x'; Ctrl+H backspaces; Ctrl+U wipes buffer
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+    assert_eq!(app.password_buf.as_str(), "se");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+    assert_eq!(app.password_buf.as_str(), "s");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(app.password_buf.is_empty());
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.password_buf.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn generated_backup_password_requires_confirmation_checkbox_before_closing() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_pwlock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut app = TuiApp::new(dir.join("keystore"));
+    app.one_time_backup_pass = Some(Zeroizing::new("A".repeat(64)));
+    app.modal = ModalState::GeneratedPasswordDisplay {
+        fingerprint: "F".repeat(64),
+        confirmed_saved: false,
+        plain_copy_mode: false,
+    };
+
+    // Enter & Esc while unchecked MUST NOT close or erase the backup password
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.one_time_backup_pass.is_some());
+    assert!(app.modal_error.is_some());
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.one_time_backup_pass.is_some());
+
+    // Toggle plain copy view with 'p' and back with Esc
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::GeneratedPasswordDisplay { plain_copy_mode: true, .. }
+    ));
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::GeneratedPasswordDisplay { plain_copy_mode: false, .. }
+    ));
+
+    // Check confirmation with Space -> Enter closes and zeroizes
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.one_time_backup_pass.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn symmetric_dual_box_and_unedited_path_quit_guard_and_preflight_conflict() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_sym_guard_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("doc.txt");
+    let existing_out = dir.join("doc.txt.enc");
+    std::fs::write(&input, b"secret").unwrap();
+    std::fs::write(&existing_out, b"already here").unwrap();
+
+    let mut app = TuiApp::new(dir.join("keystore"));
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = input.to_string_lossy().to_string();
+    app.enc_key_choice = 1; // Symmetric
+
+    // 1. Single 'q' on unedited Input File field warns instead of instant-quitting
+    app.enc_focus = 0;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(!app.should_quit);
+    assert_eq!(app.status_kind, StatusKind::Warning);
+    // Second 'q' quits
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(app.should_quit);
+    app.should_quit = false;
+
+    // 2. Preflight conflict blocks BEFORE opening SymmetricPassword modal
+    app.enc_output_path = existing_out.to_string_lossy().to_string();
+    app.trigger_encrypt_action();
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    // 3. With force=true, opens dual-box SymmetricPassword modal (unless same inode!)
+    app.enc_output_path = input.to_string_lossy().to_string();
+    app.enc_force = true;
+    app.trigger_encrypt_action();
+    assert_eq!(app.modal, ModalState::None, "same-inode overwrite must be blocked even with force");
+
+    app.enc_output_path.clear();
+    app.trigger_encrypt_action();
+    assert_eq!(app.modal, ModalState::SymmetricPassword { focus_field: 0 });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn peer_key_decoupling_h1_safe_anchor_and_stale_badge_clearing() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_peer_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let alice_ks = dir.join("alice_ks");
+    let bob_ks = dir.join("bob_ks");
+    let pw = "peer-test-pass-1234";
+    let alice_keys = generate_and_store_keys_in_dir(&alice_ks, Some(pw)).unwrap();
+    let bob_keys = generate_and_store_keys_in_dir(&bob_ks, Some(pw)).unwrap();
+
+    // Export Bob's public bundle and import into Alice's keystore (public-only peer entry!)
+    let bundle_path = dir.join("bob_bundle.asc");
+    export_public_key_bundle(&bob_ks, &bob_keys.fingerprint, pw, Some(&bundle_path), false)
+        .unwrap();
+    import_public_key_bundle(&alice_ks, &bundle_path, Some("bob"), false).unwrap();
+
+    let mut alice_app = TuiApp::new(alice_ks.clone());
+    // Alice's keystore has 2 recipient keys (Alice + Bob), 1 own signing key (Alice), 1 own decrypt key (Alice)
+    assert_eq!(alice_app.recipient_keyring_entries().len(), 2);
+    assert_eq!(alice_app.own_signing_keys().len(), 1);
+    assert_eq!(alice_app.own_decrypt_keys().len(), 1);
+    assert_eq!(alice_app.own_signing_keys()[0].fingerprint, alice_keys.fingerprint);
+
+    // Encrypt a file TO Bob signed BY Alice via TUI state machine
+    let msg_path = dir.join("for_bob.txt");
+    std::fs::write(&msg_path, b"hello bob from alice").unwrap();
+    let bob_rec_idx = alice_app
+        .recipient_keyring_entries()
+        .iter()
+        .position(|k| k.fingerprint == bob_keys.fingerprint)
+        .unwrap();
+    alice_app.enc_input_path = msg_path.to_string_lossy().to_string();
+    alice_app.enc_key_choice = 2 + bob_rec_idx;
+    alice_app.enc_sign_file = true;
+    alice_app.enc_sign_key_idx = 0; // Alice's own signing key!
+    alice_app.trigger_encrypt_action();
+    assert!(matches!(
+        alice_app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::SignAndEncrypt, .. }
+    ));
+
+    // Wrong signing password keeps modal open and wipes password_buf
+    alice_app.password_buf = Zeroizing::new("wrong-password-999".into());
+    alice_app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(alice_app.modal, ModalState::PasswordPrompt { .. }));
+    assert!(alice_app.password_buf.is_empty());
+    assert!(alice_app.modal_error.is_some());
+
+    // Correct signing password encrypts to for_bob.txt.pubenc
+    let mut saw_busy = false;
+    alice_app.password_buf = Zeroizing::new(pw.into());
+    alice_app.handle_key_event_with_hook(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        |busy_state| {
+            if busy_state.busy_message.is_some() {
+                saw_busy = true;
+            }
+        },
+    );
+    assert!(saw_busy, "Argon2id busy overlay hook must fire before heavy KDF");
+    assert!(alice_app.take_drain_events_flag());
+    let pubenc_path = match &alice_app.modal {
+        ModalState::OperationSummary {
+            kind: SummaryKind::EncryptExistingSigned,
+            output_path,
+            companion_instr: CompanionInstrStatus::Skipped,
+            ..
+        } => output_path.clone(),
+        other => panic!(
+            "expected EncryptExistingSigned OperationSummary with Skipped instructions, got {:?}",
+            other
+        ),
+    };
+    alice_app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(alice_app.modal, ModalState::None);
+    assert!(pubenc_path.exists());
+    assert_eq!(pubenc_path.parent(), Some(dir.as_path()));
+    assert_eq!(pubenc_path.extension().and_then(|s| s.to_str()), Some("pubenc"));
+    assert!(
+        !pubenc_path.file_name().unwrap().to_string_lossy().contains("for_bob.txt"),
+        "default TUI output must not leak original filename: {:?}",
+        pubenc_path
+    );
+    assert!(!dir
+        .join(format!("{}.decrypt.txt", pubenc_path.file_name().unwrap().to_string_lossy()))
+        .exists());
+
+    // Import Alice's public bundle into Bob's keystore and inspect in Bob's TUI
+    let alice_bundle = dir.join("alice_bundle.asc");
+    export_public_key_bundle(&alice_ks, &alice_keys.fingerprint, pw, Some(&alice_bundle), false)
+        .unwrap();
+    import_public_key_bundle(&bob_ks, &alice_bundle, Some("alice"), false).unwrap();
+
+    let mut bob_app = TuiApp::new(bob_ks.clone());
+    assert_eq!(bob_app.own_decrypt_keys().len(), 1);
+    assert_eq!(bob_app.own_decrypt_keys()[0].fingerprint, bob_keys.fingerprint);
+
+    bob_app.dec_last_verified_fp = Some("STALE_FP".into());
+    bob_app.dec_input_path = pubenc_path.to_string_lossy().to_string();
+    bob_app.update_decrypt_inspection();
+    // Stale verified badge cleared immediately AND Expected Signer NOT auto-changed from header!
+    assert!(bob_app.dec_last_verified_fp.is_none());
+    assert_eq!(bob_app.dec_signer_choice, 0);
+    assert_eq!(bob_app.effective_expected_signer_fp(), Some(bob_keys.fingerprint.clone()));
+
+    // Passing SGPGv1 private key backup to Decrypt tab gives immediate zero-password guidance
+    bob_app.dec_input_path = bob_keys.enc_path.to_string_lossy().to_string();
+    bob_app.trigger_decrypt_action();
+    assert_eq!(bob_app.modal, ModalState::None);
+    assert!(bob_app.status_msg.contains("type=ed25519"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_browser_navigation_selection_and_tab_completion() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_fb_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("alpha_doc.txt"), b"hello").unwrap();
+    std::fs::write(dir.join(".hidden_secret"), b"hidden").unwrap();
+
+    // 1. Test Tab path prefix completion
+    let prefix = dir.join("alp").to_string_lossy().to_string();
+    let (completed, count) = TuiApp::complete_path_prefix(&prefix).unwrap();
+    assert_eq!(count, 1);
+    assert!(completed.ends_with("alpha_doc.txt"));
+
+    // 2. Test FileBrowser directory loading, hidden toggle, and file selection
+    let mut app = TuiApp::new(dir.join("keystore"));
+    app.switch_tab(ActiveTab::Encrypt);
+    app.open_file_browser_in_dir(FileBrowserTarget::EncryptInput, dir.clone(), false);
+
+    if let ModalState::FileBrowser { ref entries, .. } = app.modal {
+        assert!(entries.iter().any(|e| e.name == "alpha_doc.txt"));
+        assert!(!entries.iter().any(|e| e.name == ".hidden_secret"));
+    } else {
+        panic!("expected FileBrowser modal");
+    }
+
+    // Toggle hidden files with '.'
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+    if let ModalState::FileBrowser { ref entries, show_hidden, .. } = app.modal {
+        assert!(show_hidden);
+        assert!(entries.iter().any(|e| e.name == ".hidden_secret"));
+    } else {
+        panic!("expected FileBrowser modal");
+    }
+
+    // Move selection to alpha_doc.txt and press Enter
+    if let ModalState::FileBrowser { ref entries, .. } = app.modal.clone() {
+        let target_idx = entries.iter().position(|e| e.name == "alpha_doc.txt").unwrap();
+        for _ in 0..target_idx {
+            app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.enc_input_path.ends_with("alpha_doc.txt"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_keyring_preserves_selections_and_symmetric_rejects_explicit_signer_and_short_utf8() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_preserve_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ks_dir = dir.join("keystore");
+    std::fs::create_dir_all(&ks_dir).unwrap();
+    // Create recipient entry sorting late ("FF...") first
+    let late_fp = "FF".repeat(32);
+    std::fs::write(ks_dir.join(format!("public_{}.asc", late_fp)), "AAAA").unwrap();
+    std::fs::write(ks_dir.join(format!("x25519_public_{}.asc", late_fp)), "BBBB").unwrap();
+
+    let mut app = TuiApp::new(ks_dir.clone());
+    assert_eq!(app.keyring.len(), 1);
+    app.selected_key_idx = 0;
+    app.enc_key_choice = 2; // Keyring recipient late_fp
+    app.dec_signer_choice = 1; // Explicit Expected Signer = late_fp
+
+    // Insert an earlier-sorting fingerprint ("00...") into keystore and refresh
+    let early_fp = "00".repeat(32);
+    std::fs::write(ks_dir.join(format!("public_{}.asc", early_fp)), "CCCC").unwrap();
+    std::fs::write(ks_dir.join(format!("x25519_public_{}.asc", early_fp)), "DDDD").unwrap();
+    app.refresh_keyring();
+
+    assert_eq!(app.keyring.len(), 2);
+    assert_eq!(app.keyring[app.selected_key_idx].fingerprint, late_fp);
+    assert_eq!(app.recipient_keyring_entries()[app.enc_key_choice - 2].fingerprint, late_fp);
+    assert_eq!(app.keyring[app.dec_signer_choice - 1].fingerprint, late_fp);
+
+    // External .asc recipient mode also stays on External after another key is added
+    app.enc_key_choice = app.external_recipient_choice_idx();
+    let mid_fp = "88".repeat(32);
+    std::fs::write(ks_dir.join(format!("x25519_public_{}.asc", mid_fp)), "EEEE").unwrap();
+    app.refresh_keyring();
+    assert_eq!(app.enc_key_choice, app.external_recipient_choice_idx());
+
+    // SUPER modifier (Cmd+V) must NOT append 'v'; CONTROL|SHIFT backspace/clear must work
+    app.modal = ModalState::SymmetricPassword { focus_field: 0 };
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::SUPER));
+    assert_eq!(app.password_buf.as_str(), "ab");
+    app.handle_key_event(KeyEvent::new(
+        KeyCode::Char('H'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.password_buf.as_str(), "a");
+    app.handle_key_event(KeyEvent::new(
+        KeyCode::Char('U'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
+    assert!(app.password_buf.is_empty());
+
+    // 3-char multi-byte UTF-8 password ("🔑🔑🔑", 12 bytes) MUST be rejected as < 12 chars
+    app.password_buf = Zeroizing::new("🔑🔑🔑".into());
+    app.confirm_buf = Zeroizing::new("🔑🔑🔑".into());
+    assert!(app.validate_confirmed_buffers().is_err());
+    app.clear_secret_buffers();
+    app.modal = ModalState::None;
+
+    // Symmetric .enc file in [3] Decrypt MUST refuse when an explicit Expected Signer is set
+    let plain = dir.join("note.txt");
+    std::fs::write(&plain, b"sym data").unwrap();
+    let sym_enc = encrypt_file_symmetric(&plain, "valid-sym-pass-123", None, false).unwrap();
+    app.dec_input_path = sym_enc.to_string_lossy().to_string();
+    app.dec_output_path = dir.join("note_out.txt").to_string_lossy().to_string();
+    app.dec_signer_choice = 1; // Explicit Expected Signer active!
+    app.trigger_decrypt_action();
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.status_kind, StatusKind::Error);
+    assert!(app.status_msg.contains("no Ed25519 signature"));
+
+    // Resetting Expected Signer to default (0) allows opening symmetric PasswordPrompt
+    app.dec_signer_choice = 0;
+    app.trigger_decrypt_action();
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::DecryptSymmetricFile, .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn operation_summary_and_help_guide_across_encrypt_decrypt_flows() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_summary_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ks_dir = dir.join("keystore");
+    let pw = "strong-test-pass-123";
+    let keys = yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks_dir, Some(pw)).unwrap();
+
+    let src = dir.join("memo.txt");
+    std::fs::write(&src, b"confidential summary flow").unwrap();
+
+    let mut app = TuiApp::new(ks_dir.clone());
+    assert_eq!(app.lang, UiLang::En);
+
+    // 1. Unsigned existing-key encrypt -> OperationSummary(EncryptExistingUnsigned) -> ? opens HelpGuide
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = src.to_string_lossy().to_string();
+    let unsigned_out = dir.join("memo_unsigned.pubenc");
+    app.enc_output_path = unsigned_out.to_string_lossy().to_string();
+    app.enc_key_choice = 2; // first own keyring entry
+    app.enc_sign_file = false;
+    app.trigger_encrypt_action();
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary { kind: SummaryKind::EncryptExistingUnsigned, .. }
+    ));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: 0 });
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: 1 });
+    app.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: 9 });
+    app.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: 8 });
+    app.handle_key_event(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: 0 });
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // 2. Symmetric encrypt -> OperationSummary(EncryptSymmetric)
+    let sym_out = dir.join("memo_sym.enc");
+    app.enc_output_path = sym_out.to_string_lossy().to_string();
+    app.enc_key_choice = 1; // Symmetric SGPGv2
+    app.trigger_encrypt_action();
+    assert!(matches!(app.modal, ModalState::SymmetricPassword { .. }));
+    app.password_buf = Zeroizing::new("sym-pass-phrase-999".into());
+    app.confirm_buf = Zeroizing::new("sym-pass-phrase-999".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary {
+            kind: SummaryKind::EncryptSymmetric,
+            companion_instr: CompanionInstrStatus::None,
+            ..
+        }
+    ));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // 3. Symmetric decrypt -> OperationSummary(DecryptSymmetric)
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_input_path = sym_out.to_string_lossy().to_string();
+    let sym_dec_out = dir.join("memo_sym_dec.txt");
+    app.dec_output_path = sym_dec_out.to_string_lossy().to_string();
+    app.update_decrypt_inspection();
+    app.trigger_decrypt_action();
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::DecryptSymmetricFile, .. }
+    ));
+    app.password_buf = Zeroizing::new("sym-pass-phrase-999".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary { kind: SummaryKind::DecryptSymmetric, .. }
+    ));
+    assert_eq!(std::fs::read(&sym_dec_out).unwrap(), b"confidential summary flow");
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // 4. Fresh-keypair encrypt (manual password, default skipped .decrypt.txt) -> OperationSummary(EncryptNewKeypair), then DecryptPubenc
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_key_choice = 0; // Fresh keypair
+    let manual_pubenc = dir.join("memo_newmanual.pubenc");
+    app.enc_output_path = manual_pubenc.to_string_lossy().to_string();
+    app.trigger_encrypt_action();
+    assert!(matches!(
+        app.modal,
+        ModalState::NewKeypair { for_encrypt: true, auto_generate: true, focus_field: 0 }
+    ));
+    app.modal = ModalState::NewKeypair { for_encrypt: true, auto_generate: false, focus_field: 3 };
+    app.password_buf = Zeroizing::new("manual-keypair-pw-123".into());
+    app.confirm_buf = Zeroizing::new("manual-keypair-pw-123".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let fresh_fp = match &app.modal {
+        ModalState::OperationSummary {
+            kind: SummaryKind::EncryptNewKeypair,
+            key_fingerprint: Some(fp),
+            companion_instr: CompanionInstrStatus::Skipped,
+            ..
+        } => fp.clone(),
+        other => panic!("expected EncryptNewKeypair OperationSummary, got {:?}", other),
+    };
+    assert_ne!(fresh_fp, keys.fingerprint);
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // Decrypt that newly generated signed .pubenc -> OperationSummary(DecryptPubenc) with verified_signer_fp
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_input_path = manual_pubenc.to_string_lossy().to_string();
+    let pub_dec_out = dir.join("memo_newmanual_dec.txt");
+    app.dec_output_path = pub_dec_out.to_string_lossy().to_string();
+    app.update_decrypt_inspection();
+    assert!(matches!(
+        app.dec_inspected,
+        Some(Ok(InspectedFile::Pubenc(ref p)))
+            if p.format_version == 2 && p.padding_enabled
+    ));
+    let fresh_dec_idx = app
+        .own_decrypt_keys()
+        .iter()
+        .position(|k| k.fingerprint == fresh_fp)
+        .expect("newly created key should be selectable for decryption");
+    app.dec_key_idx = fresh_dec_idx;
+    app.trigger_decrypt_action();
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::DecryptFile, .. }
+    ));
+    app.password_buf = Zeroizing::new("manual-keypair-pw-123".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary {
+            kind: SummaryKind::DecryptPubenc,
+            verified_signer_fp: Some(ref sfp),
+            ..
+        } if sfp == &fresh_fp
+    ));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // Unsigned SCFv2 with dec_require_sig = true proceeds past header inspect (concealed sig),
+    // then rejects after AEAD decryption and writes ZERO bytes to disk
+    let unsigned_scfv2 = dir.join("memo_unsigned_v2.pubenc");
+    let unsigned_dec_out = dir.join("memo_unsigned_dec_should_not_exist.txt");
+    yacrypt_core::file_ops::encrypt_file_with_key_in_dir(
+        &src,
+        &keys.x25519_pub_path,
+        Some(&unsigned_scfv2),
+        None,
+        false,
+        Some(&ks_dir),
+    )
+    .unwrap();
+    app.dec_input_path = unsigned_scfv2.to_string_lossy().to_string();
+    app.dec_output_path = unsigned_dec_out.to_string_lossy().to_string();
+    app.dec_require_sig = true;
+    app.update_decrypt_inspection();
+    app.dec_key_idx =
+        app.own_decrypt_keys().iter().position(|k| k.fingerprint == keys.fingerprint).unwrap();
+    app.trigger_decrypt_action();
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::DecryptFile, .. }
+    ));
+    app.password_buf = Zeroizing::new(pw.into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.status_kind, StatusKind::Error);
+    assert!(app.status_msg.contains("no embedded signature"));
+    assert!(!unsigned_dec_out.exists());
+
+    // 5. Fresh-keypair encrypt (auto_generate: true) chains GeneratedPasswordDisplay -> OperationSummary on close while zeroizing secrets
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_key_choice = 0;
+    let auto_pubenc = dir.join("memo_auto.pubenc");
+    app.enc_output_path = auto_pubenc.to_string_lossy().to_string();
+    app.trigger_encrypt_action();
+    app.modal = ModalState::NewKeypair { for_encrypt: true, auto_generate: true, focus_field: 3 };
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::GeneratedPasswordDisplay { .. }));
+    assert_eq!(app.backup_modal_encrypted_file.as_ref(), Some(&auto_pubenc));
+    assert!(app.one_time_backup_pass.is_some());
+    assert!(app.pending_post_backup_summary.is_some());
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.backup_modal_encrypted_file.is_none());
+    assert!(app.one_time_backup_pass.is_none());
+    assert!(app.pending_post_backup_summary.is_none());
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary {
+            kind: SummaryKind::EncryptNewKeypair,
+            output_path: ref p,
+            ..
+        } if p == &auto_pubenc
+    ));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keyring_enter_selects_existing_key_or_opens_new_keypair_when_empty() {
+    let dir =
+        std::env::temp_dir().join(format!("yacrypt_tui_keyring_enter_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ks_dir = dir.join("keystore");
+
+    // 1. Empty keystore: defaults to Generate Fresh Keypair (0), and Keyring Enter opens NewKeypair
+    let mut empty_app = TuiApp::new(ks_dir.clone());
+    assert_eq!(empty_app.enc_key_choice, 0);
+    empty_app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(empty_app.modal, ModalState::NewKeypair { for_encrypt: false, .. }));
+
+    // 2. Non-empty keystore with existing own keypairs: defaults enc_key_choice to first own key (>= 2)
+    let k1 =
+        yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks_dir, Some("test-pw-111111"))
+            .unwrap();
+    let k2 =
+        yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks_dir, Some("test-pw-222222"))
+            .unwrap();
+    let mut app = TuiApp::new(ks_dir.clone());
+    assert!(app.enc_key_choice >= 2);
+    let first_own_fp = app
+        .keyring
+        .iter()
+        .find(|k| k.x25519_enc_path.is_some() && k.x25519_pub_path.is_some())
+        .unwrap()
+        .fingerprint
+        .clone();
+    assert_eq!(app.recipient_keyring_entries()[app.enc_key_choice - 2].fingerprint, first_own_fp);
+
+    // 3. Move selection in Keyring to the other own keypair and press Enter: selects it for [2] Encrypt
+    let second_pos = app.keyring.iter().position(|k| k.fingerprint != first_own_fp).unwrap();
+    let second_fp = app.keyring[second_pos].fingerprint.clone();
+    assert!(second_fp == k1.fingerprint || second_fp == k2.fingerprint);
+    app.selected_key_idx = second_pos;
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.active_tab, ActiveTab::Encrypt);
+    assert_eq!(app.recipient_keyring_entries()[app.enc_key_choice - 2].fingerprint, second_fp);
+    assert_eq!(app.own_signing_keys()[app.enc_sign_key_idx].fingerprint, second_fp);
+
+    // 4. Pressing 'n' on non-empty Keyring still explicitly opens NewKeypair
+    app.switch_tab(ActiveTab::Keyring);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::NewKeypair { for_encrypt: false, .. }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_language_toggle_and_keyring_label_disambiguation() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_lang_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ks_dir = dir.join("keystore");
+    let _ = yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks_dir, Some("test-pw-123456"))
+        .unwrap();
+
+    let mut app = TuiApp::new(ks_dir.clone());
+    assert_eq!(app.lang, UiLang::En);
+
+    // Lowercase 'l' on Keyring MUST open SetKeyLabel modal without changing language
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::SetKeyLabel { .. }));
+    assert_eq!(app.lang, UiLang::En);
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // Shift+L toggles En -> Zh and persists 0600 <keystore_dir>/ui_lang
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT));
+    assert_eq!(app.lang, UiLang::Zh);
+    let ui_lang_path = ks_dir.join("ui_lang");
+    assert!(ui_lang_path.exists());
+    assert_eq!(std::fs::read_to_string(&ui_lang_path).unwrap().trim(), "zh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ui_lang_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Reconstructing app via detect_initial restores Zh
+    let restored_lang = UiLang::detect_initial(&ks_dir);
+    assert_eq!(restored_lang, UiLang::Zh);
+    let mut app2 = TuiApp::new_with_lang(ks_dir.clone(), restored_lang);
+    assert_eq!(app2.lang, UiLang::Zh);
+
+    // F2 toggles inside OperationSummary and Shift+L toggles inside HelpGuide
+    app2.modal = ModalState::OperationSummary {
+        kind: SummaryKind::EncryptSymmetric,
+        output_path: dir.join("out.enc"),
+        key_fingerprint: None,
+        verified_signer_fp: None,
+        companion_instr: CompanionInstrStatus::None,
+    };
+    app2.handle_key_event(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+    assert_eq!(app2.lang, UiLang::En);
+    app2.handle_key_event(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+    assert!(matches!(app2.modal, ModalState::HelpGuide { .. }));
+    app2.handle_key_event(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT));
+    assert_eq!(app2.lang, UiLang::Zh);
+    assert!(matches!(app2.modal, ModalState::HelpGuide { .. }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_password_buffers_preallocate_max_capacity_and_never_reallocate_on_type_or_backspace() {
+    let mut app = TuiApp::new(PathBuf::from("non_existent_keystore_for_secret_buf_test"));
+    assert!(
+        app.password_buf.capacity() >= MAX_PASSWORD_LENGTH,
+        "password_buf must preallocate >= MAX_PASSWORD_LENGTH, got {}",
+        app.password_buf.capacity()
+    );
+    assert!(app.confirm_buf.capacity() >= MAX_PASSWORD_LENGTH);
+    assert!(app.old_password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+
+    let initial_ptr = app.password_buf.as_ptr();
+    app.modal = ModalState::PasswordPrompt {
+        title: "Unlock".into(),
+        action: PasswordAction::DecryptSymmetricFile,
+    };
+
+    for ch in ['S', 'e', 'c', '密', '🔑', '!'] {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        assert_eq!(
+            app.password_buf.as_ptr(),
+            initial_ptr,
+            "typing secret char {:?} must never reallocate password_buf",
+            ch
+        );
+    }
+    assert_eq!(app.password_buf.as_str(), "Sec密🔑!");
+
+    // Backspace over multi-byte UTF-8 and ASCII chars must erase in-place without cloning a new buffer
+    app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.password_buf.as_str(), "Sec密🔑");
+    assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.password_buf.as_str(), "Sec密");
+    assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+
+    // Ctrl+U clear and clear_secret_buffers() must preserve preallocated capacity
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(app.password_buf.is_empty());
+    assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+    assert!(app.password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+
+    // Typing past MAX_PASSWORD_LENGTH must be bounded cleanly without heap reallocation
+    for _ in 0..(MAX_PASSWORD_LENGTH + 32) {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    }
+    assert_eq!(app.password_buf.len(), MAX_PASSWORD_LENGTH);
+    assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+
+    app.clear_secret_buffers();
+    assert!(app.password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+}
+
+#[test]
+fn symlinks_paste_new_keypair_focus_busy_existing_encrypt_and_password_gen_bounds() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_item9_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real_dir")).unwrap();
+    std::fs::write(dir.join("real_doc.txt"), b"symlink target").unwrap();
+    std::os::unix::fs::symlink(dir.join("real_doc.txt"), dir.join("sym_doc.txt")).unwrap();
+    std::os::unix::fs::symlink(dir.join("real_dir"), dir.join("sym_dir")).unwrap();
+
+    // 1. load_directory_entries and complete_path_prefix follow symlinks
+    let entries = TuiApp::load_directory_entries(&dir, false);
+    assert!(entries.iter().any(|e| e.name == "sym_doc.txt" && !e.is_dir));
+    assert!(entries.iter().any(|e| e.name == "sym_dir" && e.is_dir));
+    let (comp_file, c1) =
+        TuiApp::complete_path_prefix(&dir.join("sym_do").to_string_lossy()).unwrap();
+    assert_eq!(c1, 1);
+    assert!(comp_file.ends_with("sym_doc.txt"));
+    let (comp_dir, c2) =
+        TuiApp::complete_path_prefix(&dir.join("sym_di").to_string_lossy()).unwrap();
+    assert_eq!(c2, 1);
+    assert!(comp_dir.ends_with("sym_dir/"));
+
+    // 2. NewKeypair with auto_generate=true skips disabled password fields 1 & 2 on Down/Tab
+    let ks = dir.join("ks");
+    let _ = yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("tui-item9-pw-1234"))
+        .unwrap();
+    let mut app = TuiApp::new(ks);
+    app.modal = ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 0 };
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.modal,
+        ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 3 }
+    );
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.modal,
+        ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 0 }
+    );
+    app.modal = ModalState::None;
+
+    // 3. Bracketed paste strips CR/LF and populates secret / path buffers cleanly
+    app.modal = ModalState::PasswordPrompt {
+        title: "Paste".into(),
+        action: PasswordAction::DecryptSymmetricFile,
+    };
+    app.handle_paste_event("Pasted-Secret-123\r\n");
+    assert_eq!(app.password_buf.as_str(), "Pasted-Secret-123");
+    app.clear_secret_buffers();
+    app.modal = ModalState::None;
+
+    // 4. Unsigned existing-key encrypt fires busy overlay hook and requests event drain
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = dir.join("sym_doc.txt").to_string_lossy().to_string();
+    app.enc_key_choice = 2;
+    app.enc_sign_file = false;
+    app.enc_focus = 7;
+    let mut saw_busy = false;
+    app.handle_key_event_with_hook(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), |state| {
+        if state.busy_message.is_some() {
+            saw_busy = true;
+        }
+    });
+    assert!(saw_busy, "unsigned existing-key encryption must display busy overlay");
+    assert!(app.take_drain_events_flag());
+    app.modal = ModalState::None;
+
+    // 5. [4] Password Gen steps up past 128 (up to 1024) via PageUp/']' and supports '[p]' plain copy mode
+    app.switch_tab(ActiveTab::Password);
+    for _ in 0..10 {
+        app.handle_key_event(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    }
+    assert!(app.pw_length > 128);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    assert_eq!(app.generated_password.as_ref().unwrap().len(), app.pw_length);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(app.pw_plain_copy_mode);
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.pw_plain_copy_mode);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn paste_into_secret_modals_streams_without_reallocation_and_ignores_control_only() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_paste_stream_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut app = TuiApp::new(dir.clone());
+    let pw_ptr = app.password_buf.as_ptr();
+    let confirm_ptr = app.confirm_buf.as_ptr();
+    let old_ptr = app.old_password_buf.as_ptr();
+
+    // Control-only paste must leave existing modal_error untouched
+    app.modal = ModalState::PasswordPrompt {
+        title: "Unlock".into(),
+        action: PasswordAction::DecryptSymmetricFile,
+    };
+    app.modal_error = Some("keep-me".into());
+    app.handle_paste_event("\r\n\t\x1b");
+    assert!(app.password_buf.is_empty());
+    assert_eq!(app.modal_error.as_deref(), Some("keep-me"));
+
+    // Oversized paste across all three secret buffers must cap at MAX_PASSWORD_LENGTH without reallocation
+    let oversized = format!("A\r\n{}\x1bZ", "x".repeat(MAX_PASSWORD_LENGTH + 64));
+    app.handle_paste_event(&oversized);
+    assert_eq!(app.password_buf.len(), MAX_PASSWORD_LENGTH);
+    assert_eq!(app.password_buf.as_ptr(), pw_ptr);
+    assert!(app.modal_error.is_none());
+
+    app.modal = ModalState::ChangeKeyPassword {
+        fingerprint: "FP".into(),
+        display_name: "FP".into(),
+        focus_field: 0,
+    };
+    app.handle_paste_event("old\r\n-pass\t1");
+    assert_eq!(app.old_password_buf.as_str(), "old-pass1");
+    assert_eq!(app.old_password_buf.as_ptr(), old_ptr);
+
+    app.modal = ModalState::SymmetricPassword { focus_field: 1 };
+    app.handle_paste_event("confirm\n-pw\x07!");
+    assert_eq!(app.confirm_buf.as_str(), "confirm-pw!");
+    assert_eq!(app.confirm_buf.as_ptr(), confirm_ptr);
+
+    app.clear_secret_buffers();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn file_browser_clears_modal_error_and_encrypt_surfaces_instructions_error() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_fb_instr_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("doc.txt");
+    std::fs::write(&sample, b"hello companion error").unwrap();
+
+    let ks = dir.join("ks");
+    let _ = yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("tui-instr-pw-1234"))
+        .unwrap();
+    let mut app = TuiApp::new(ks);
+
+    // 1. [Space] selecting output directory clears stale modal_error
+    app.open_file_browser_in_dir(FileBrowserTarget::EncryptOutput, dir.clone(), false);
+    app.modal_error = Some("stale permission denied".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.modal_error.is_none(), "[Space] close must clear modal_error");
+
+    // 2. [Enter] selecting a file clears stale modal_error
+    app.open_file_browser_in_dir(FileBrowserTarget::EncryptInput, dir.clone(), false);
+    if let ModalState::FileBrowser { ref entries, ref mut selected_idx, .. } = app.modal {
+        *selected_idx = entries.iter().position(|e| e.name == "doc.txt").expect("doc.txt entry");
+    }
+    app.modal_error = Some("stale permission denied".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.modal_error.is_none(), "[Enter] file select must clear modal_error");
+
+    // 3. Companion .decrypt.txt symlink failure must surface real instructions_error, not "already exists"
+    let out_pubenc = dir.join("custom.pubenc");
+    let companion_path = yacrypt_core::utils::companion_instructions_path(&out_pubenc);
+    let dummy_target = dir.join("symlink_target.txt");
+    std::fs::write(&dummy_target, b"do not clobber").unwrap();
+    std::os::unix::fs::symlink(&dummy_target, &companion_path).unwrap();
+
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = sample.to_string_lossy().to_string();
+    app.enc_output_path = out_pubenc.to_string_lossy().to_string();
+    app.enc_key_choice = 2;
+    app.enc_sign_file = false;
+    app.enc_no_instructions = false;
+    app.enc_force = true;
+    app.enc_focus = 7;
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    assert!(
+        app.status_msg.to_lowercase().contains("symlink"),
+        "status_msg must surface real instructions_error, got: {}",
+        app.status_msg
+    );
+    assert!(
+        !app.status_msg.contains("already exists; not overwritten"),
+        "status_msg must not hardcode already-exists on symlink error: {}",
+        app.status_msg
+    );
+
+    // 4. HelpGuide reflects local path/FP sensitivity and --signer cross-machine hint
+    let zh_help: String = crate::tui::i18n::help_guide_lines(UiLang::Zh, &app.keystore_dir)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!zh_help.contains("📄 无机密"), "Zh help must not claim recovery file is non-secret");
+    assert!(zh_help.contains("--signer"), "Zh help must mention --signer for peer verification");
+
+    let en_help: String = crate::tui::i18n::help_guide_lines(UiLang::En, &app.keystore_dir)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!en_help.contains("Not secret."), "En help must not claim recovery file is Not secret");
+    assert!(en_help.contains("--signer"), "En help must mention --signer for peer verification");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
