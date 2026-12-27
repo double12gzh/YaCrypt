@@ -1,15 +1,17 @@
 /// 密钥管理模块
 use crate::constants::{
-    DEFAULT_ARGON_M_COST_KIB, DEFAULT_ARGON_P_COST, DEFAULT_ARGON_T_COST, SALT_LEN, XNONCE_LEN,
+    DEFAULT_ARGON_M_COST_KIB, DEFAULT_ARGON_P_COST, DEFAULT_ARGON_T_COST, MAX_KEY_BACKUP_BYTES,
+    MAX_KEY_TEXT_BYTES, SALT_LEN, XNONCE_LEN,
 };
 use crate::crypto::{
-    decrypt_with_aad, derive_key, encrypt_with_aad, pack_encrypted_blob, unpack_encrypted_blob,
+    decrypt_with_aad, derive_key, encrypt_with_aad, pack_encrypted_blob, unpack_encrypted_blob_ref,
 };
 use crate::error::CryptError;
 use crate::utils::{
-    compute_fingerprint, default_der_output_path, open_regular_file_nonblocking, parse_aad_map,
-    preflight_check_output_path, validate_password_length, write_file_strict,
-    write_file_strict_with_options,
+    compute_fingerprint, default_der_output_path, parse_aad_map, preflight_check_output_path,
+    read_regular_bytes_bounded, read_regular_string_bounded, sanitize_for_terminal,
+    validate_password_length, write_file_atomic_strict, write_file_atomic_strict_with_options,
+    write_file_strict, write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
 use chacha20poly1305::aead::OsRng;
@@ -19,7 +21,6 @@ use rand::RngCore;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
@@ -196,7 +197,9 @@ pub fn validate_key_label(label: &str) -> Result<String, CryptError> {
 /// 读取 keystore 下的本地 `0600` 别名映射 (`FP -> label`)
 pub fn load_key_labels(keystore_dir: &Path) -> BTreeMap<String, String> {
     let labels_path = keystore_dir.join(LABELS_FILE_NAME);
-    let Ok(content) = fs::read_to_string(&labels_path) else {
+    let Ok(content) =
+        read_regular_string_bounded(&labels_path, MAX_KEY_BACKUP_BYTES, "Labels file not found")
+    else {
         return BTreeMap::new();
     };
     let mut map = BTreeMap::new();
@@ -267,8 +270,63 @@ pub fn set_key_label(
         serialized.push_str(v);
         serialized.push('\n');
     }
-    write_file_strict_with_options(&labels_path, serialized.as_bytes(), true)?;
+    write_file_atomic_strict(&labels_path, serialized.as_bytes())?;
     Ok(())
+}
+
+fn extract_standard_key_backup_filename_fp<'a>(path: &'a Path, prefix: &str) -> Option<&'a str> {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|fname| fname.strip_prefix(prefix))
+        .and_then(|rest| rest.strip_suffix(".asc.enc"))
+        .filter(|fp| fp.len() == 64 && fp.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// 严格校验 SGPGv1 私钥备份的封闭 AAD（必须精确包含 `fp` 与 `type`，且当文件名符合标准命名时与文件名 64 位指纹一致）
+pub(crate) fn validate_key_backup_aad<F>(
+    aad_map: &BTreeMap<String, String>,
+    expected_type: &str,
+    enc_path: &Path,
+    filename_prefix: &str,
+    wrong_type_err: F,
+) -> Result<String, CryptError>
+where
+    F: FnOnce(&str) -> CryptError,
+{
+    match aad_map.get("type").map(String::as_str) {
+        Some(t) if t == expected_type => {}
+        Some(other) => return Err(wrong_type_err(other)),
+        None => {
+            return Err(CryptError::Format(format!(
+                "Missing required 'type={}' in key backup AAD",
+                expected_type
+            )));
+        }
+    }
+    let Some(fp_raw) = aad_map.get("fp") else {
+        return Err(CryptError::Format("Missing required 'fp' in key backup AAD".into()));
+    };
+    if fp_raw.len() != 64 || !fp_raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CryptError::Format(
+            "Invalid 'fp' in key backup AAD: expected 64 hex characters".into(),
+        ));
+    }
+    if aad_map.len() != 2 {
+        return Err(CryptError::Format(
+            "Unexpected extra fields in SGPGv1 key backup AAD (expected only 'fp' and 'type')"
+                .into(),
+        ));
+    }
+    if let Some(file_fp) = extract_standard_key_backup_filename_fp(enc_path, filename_prefix) {
+        if !file_fp.eq_ignore_ascii_case(fp_raw) {
+            return Err(CryptError::Key(format!(
+                "Key backup filename fingerprint ({}) does not match authenticated AAD fingerprint ({})",
+                file_fp.to_uppercase(),
+                fp_raw.to_uppercase()
+            )));
+        }
+    }
+    Ok(fp_raw.to_uppercase())
 }
 
 /// 在指定 keystore 目录下生成 Ed25519 签名密钥对与 X25519 加密密钥对。
@@ -418,38 +476,46 @@ pub fn generate_and_store_keys_in_dir(
     })
 }
 
-/// 从加密的 Ed25519 私钥备份文件加载 SigningKey（纯函数，接收调用方提供的口令）
+/// 从加密的 Ed25519 私钥备份文件加载 SigningKey（纯函数，接收调用方提供的口令，强制校验封闭 AAD `type=ed25519` 与解锁后指纹一致性）
 pub fn load_signing_key_with_password(
     enc_path: &Path,
     password: &str,
 ) -> Result<SigningKey, CryptError> {
-    let (mut f, _) = match open_regular_file_nonblocking(enc_path, "Signing key file not found") {
-        Ok(pair) => pair,
+    let data = match read_regular_bytes_bounded(
+        enc_path,
+        MAX_KEY_BACKUP_BYTES,
+        "Signing key file not found",
+    ) {
+        Ok(bytes) => bytes,
         Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
         Err(e) => return Err(e),
     };
-    let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
 
-    let blob = unpack_encrypted_blob(&data)
+    let blob = unpack_encrypted_blob_ref(&data)
         .map_err(|s| CryptError::Format(format!("Invalid signing key blob format: {}", s)))?;
 
-    let aad_map = parse_aad_map(&blob.aad)
+    let aad_map = parse_aad_map(blob.aad)
         .map_err(|s| CryptError::Format(format!("Invalid signing key AAD: {}", s)))?;
-    if let Some(t) = aad_map.get("type") {
-        if t != "ed25519" {
-            return Err(CryptError::Key(format!(
+    let expected_fp =
+        validate_key_backup_aad(&aad_map, "ed25519", enc_path, "private_", |other| {
+            CryptError::Key(format!(
                 "Expected Ed25519 signing key (private_<FP>.asc.enc), got key type '{}'",
-                t
-            )));
-        }
-    }
+                sanitize_for_terminal(other)
+            ))
+        })?;
 
-    let key = derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
-    let plaintext = decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad)?;
+    let key = derive_key(password, blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+    let plaintext = decrypt_with_aad(&key, blob.nonce, blob.ciphertext, blob.aad)?;
 
     let signing_key = SigningKey::from_pkcs8_der(&plaintext)
         .map_err(|e| CryptError::Key(format!("Invalid Ed25519 PKCS#8 DER private key: {}", e)))?;
+    let actual_fp = compute_fingerprint(&signing_key.verifying_key().to_bytes());
+    if actual_fp != expected_fp {
+        return Err(CryptError::Key(format!(
+            "Unlocked Ed25519 signing key fingerprint ({}) does not match AAD fingerprint ({})",
+            actual_fp, expected_fp
+        )));
+    }
 
     Ok(signing_key)
 }
@@ -503,8 +569,12 @@ pub fn decrypt_backup_with_password(
     out: Option<&Path>,
     force: bool,
 ) -> Result<PathBuf, CryptError> {
-    let (mut f, _) = match open_regular_file_nonblocking(enc_path, "Encrypted file not found") {
-        Ok(pair) => pair,
+    let data = match read_regular_bytes_bounded(
+        enc_path,
+        MAX_KEY_BACKUP_BYTES,
+        "Encrypted file not found",
+    ) {
+        Ok(bytes) => bytes,
         Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
         Err(e) => return Err(e),
     };
@@ -515,33 +585,42 @@ pub fn decrypt_backup_with_password(
     };
     preflight_check_output_path(Some(enc_path), &out_path, force)?;
 
-    let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
-
-    let blob = unpack_encrypted_blob(&data)
+    let blob = unpack_encrypted_blob_ref(&data)
         .map_err(|s| CryptError::Format(format!("Invalid blob format: {}", s)))?;
 
-    // 校验密钥类型标记，防止误将 X25519 原始私钥导出为 .der (L-5)
-    let aad_map = parse_aad_map(&blob.aad)
+    // 强制校验封闭 AAD `type=ed25519` 与 `fp`，防止误导出 X25519 私钥或缺失类型标记 (L-5)
+    let aad_map = parse_aad_map(blob.aad)
         .map_err(|s| CryptError::Format(format!("Invalid blob AAD: {}", s)))?;
-    if let Some(key_type) = aad_map.get("type") {
-        if key_type != "ed25519" {
-            return Err(CryptError::Key(format!(
+    let expected_fp = validate_key_backup_aad(
+        &aad_map,
+        "ed25519",
+        enc_path,
+        "private_",
+        |key_type| {
+            CryptError::Key(format!(
                 "Cannot export '{}' key as PKCS#8 DER — please provide Ed25519 backup (private_<FP>.asc.enc)",
-                key_type
-            )));
-        }
-    }
+                sanitize_for_terminal(key_type)
+            ))
+        },
+    )?;
 
-    let key = derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+    let key = derive_key(password, blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
 
-    let mut plaintext = decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad)?;
+    let mut plaintext = decrypt_with_aad(&key, blob.nonce, blob.ciphertext, blob.aad)?;
 
-    if SigningKey::from_pkcs8_der(&plaintext).is_err() {
+    let Ok(sk) = SigningKey::from_pkcs8_der(&plaintext) else {
         plaintext.zeroize();
         return Err(CryptError::Key(
             "Decrypted payload is not a valid Ed25519 PKCS#8 DER private key".into(),
         ));
+    };
+    let actual_fp = compute_fingerprint(&sk.verifying_key().to_bytes());
+    if actual_fp != expected_fp {
+        plaintext.zeroize();
+        return Err(CryptError::Key(format!(
+            "Unlocked Ed25519 private key fingerprint ({}) does not match AAD fingerprint ({})",
+            actual_fp, expected_fp
+        )));
     }
 
     write_file_strict_with_options(&out_path, &plaintext, force)?;
@@ -790,7 +869,8 @@ pub fn export_public_key_bundle(
     };
     preflight_check_output_path(None, &out_path, force)?;
 
-    let ed_b64 = fs::read_to_string(ed_pub_path)?;
+    let ed_b64 =
+        read_regular_string_bounded(ed_pub_path, MAX_KEY_TEXT_BYTES, "Ed25519 public key missing")?;
     let ed_bytes_vec = general_purpose::STANDARD
         .decode(ed_b64.trim())
         .map_err(|e| CryptError::Key(format!("Invalid Ed25519 public key Base64: {}", e)))?;
@@ -798,7 +878,8 @@ pub fn export_public_key_bundle(
         .try_into()
         .map_err(|_| CryptError::Key("Invalid Ed25519 public key length".into()))?;
 
-    let x_b64 = fs::read_to_string(x_pub_path)?;
+    let x_b64 =
+        read_regular_string_bounded(x_pub_path, MAX_KEY_TEXT_BYTES, "X25519 public key missing")?;
     let x_bytes_vec = general_purpose::STANDARD
         .decode(x_b64.trim())
         .map_err(|e| CryptError::Key(format!("Invalid X25519 public key Base64: {}", e)))?;
@@ -852,38 +933,21 @@ pub fn import_public_key_bundle(
     label: Option<&str>,
     force: bool,
 ) -> Result<String, CryptError> {
-    const MAX_BUNDLE_BYTES: u64 = 64 * 1024;
-
-    let (bundle_file, bundle_len) =
-        match open_regular_file_nonblocking(bundle_path, "Public key bundle file not found") {
-            Ok(pair) => pair,
-            Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
-            Err(e) => return Err(e),
-        };
-    if bundle_len > MAX_BUNDLE_BYTES {
-        return Err(CryptError::Format(format!(
-            "Public key bundle file '{}' exceeds maximum size ({} bytes)",
-            bundle_path.display(),
-            MAX_BUNDLE_BYTES
-        )));
-    }
+    let raw = match read_regular_string_bounded(
+        bundle_path,
+        MAX_KEY_TEXT_BYTES,
+        "Public key bundle file not found",
+    ) {
+        Ok(s) => s,
+        Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
+        Err(e) => return Err(e),
+    };
 
     let clean_label = match label.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => Some(validate_key_label(raw)?),
+        Some(raw_lbl) => Some(validate_key_label(raw_lbl)?),
         None => None,
     };
 
-    let mut raw = String::new();
-    bundle_file.take(MAX_BUNDLE_BYTES + 1).read_to_string(&mut raw).map_err(|_| {
-        CryptError::Format("Invalid public key bundle armor: file is not valid UTF-8 text".into())
-    })?;
-    if raw.len() as u64 > MAX_BUNDLE_BYTES {
-        return Err(CryptError::Format(format!(
-            "Public key bundle file '{}' exceeds maximum size ({} bytes)",
-            bundle_path.display(),
-            MAX_BUNDLE_BYTES
-        )));
-    }
     let lines: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     if lines.len() < 6
         || lines.first() != Some(&BUNDLE_HEADER)
@@ -897,14 +961,20 @@ pub fn import_public_key_bundle(
 
     let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
     for line in &lines[1..lines.len() - 1] {
-        let (k, v) = line
-            .split_once('=')
-            .ok_or_else(|| CryptError::Format(format!("Malformed bundle line: {}", line)))?;
+        let (k, v) = line.split_once('=').ok_or_else(|| {
+            CryptError::Format(format!("Malformed bundle line: {}", sanitize_for_terminal(line)))
+        })?;
         if !matches!(k, "fingerprint" | "ed25519_pub" | "x25519_pub" | "binding_sig") {
-            return Err(CryptError::Format(format!("Unsupported field in bundle: {}", k)));
+            return Err(CryptError::Format(format!(
+                "Unsupported field in bundle: {}",
+                sanitize_for_terminal(k)
+            )));
         }
         if fields.insert(k, v).is_some() {
-            return Err(CryptError::Format(format!("Duplicate field in bundle: {}", k)));
+            return Err(CryptError::Format(format!(
+                "Duplicate field in bundle: {}",
+                sanitize_for_terminal(k)
+            )));
         }
     }
 
@@ -997,40 +1067,70 @@ pub fn import_public_key_bundle(
     let x_pub_path = keystore_dir.join(format!("x25519_public_{}.asc", fp));
     let ed_priv_path = keystore_dir.join(format!("private_{}.asc.enc", fp));
     let x_priv_path = keystore_dir.join(format!("x25519_private_{}.asc.enc", fp));
-    if (ed_priv_path.exists() || x_priv_path.exists()) && x_pub_path.exists() {
-        if let Ok(existing_x_b64) = fs::read_to_string(&x_pub_path) {
-            if let Ok(existing_x_bytes) = general_purpose::STANDARD.decode(existing_x_b64.trim()) {
-                if existing_x_bytes.as_slice() != x_pub.as_slice() {
-                    return Err(CryptError::Key(format!(
-                        "Refusing to overwrite local keypair {}'s X25519 public key with a different key while local private key backup exists",
-                        fp
-                    )));
-                }
-            }
+    let has_local_priv =
+        fs::symlink_metadata(&ed_priv_path).is_ok() || fs::symlink_metadata(&x_priv_path).is_ok();
+    if has_local_priv {
+        let existing_x_b64 = read_regular_string_bounded(
+            &x_pub_path,
+            MAX_KEY_TEXT_BYTES,
+            "Local X25519 public key file missing while local private key backup exists",
+        )
+        .map_err(|e| {
+            CryptError::Key(format!(
+                "Refusing to overwrite local keypair {}'s public keys while local private key backup exists (cannot verify existing x25519_public_{}.asc: {})",
+                fp, fp, e
+            ))
+        })?;
+        let existing_x_bytes = general_purpose::STANDARD
+            .decode(existing_x_b64.trim())
+            .map_err(|e| {
+                CryptError::Key(format!(
+                    "Refusing to overwrite local keypair {}'s public keys while local private key backup exists (corrupted existing x25519_public_{}.asc: {})",
+                    fp, fp, e
+                ))
+            })?;
+        if existing_x_bytes.as_slice() != x_pub.as_slice() {
+            return Err(CryptError::Key(format!(
+                "Refusing to overwrite local keypair {}'s X25519 public key with a different key while local private key backup exists",
+                fp
+            )));
         }
     }
 
+    if fs::symlink_metadata(keystore_dir).is_ok() {
+        preflight_check_output_path(Some(bundle_path), &pub_path, force)?;
+        preflight_check_output_path(Some(bundle_path), &x_pub_path, force)?;
+    }
+    ensure_keystore_dir(keystore_dir)?;
     preflight_check_output_path(Some(bundle_path), &pub_path, force)?;
     preflight_check_output_path(Some(bundle_path), &x_pub_path, force)?;
 
-    ensure_keystore_dir(keystore_dir)?;
-    let had_pub = pub_path.exists();
-    let old_pub = if had_pub { fs::read(&pub_path).ok() } else { None };
-    let had_x_pub = x_pub_path.exists();
-    let old_x_pub = if had_x_pub { fs::read(&x_pub_path).ok() } else { None };
+    let had_pub = fs::symlink_metadata(&pub_path).is_ok();
+    let old_pub = if had_pub {
+        read_regular_bytes_bounded(&pub_path, MAX_KEY_TEXT_BYTES, "Public key missing").ok()
+    } else {
+        None
+    };
+    let had_x_pub = fs::symlink_metadata(&x_pub_path).is_ok();
+    let old_x_pub = if had_x_pub {
+        read_regular_bytes_bounded(&x_pub_path, MAX_KEY_TEXT_BYTES, "X25519 public key missing")
+            .ok()
+    } else {
+        None
+    };
 
-    write_file_strict_with_options(
+    write_file_atomic_strict_with_options(
         &pub_path,
         general_purpose::STANDARD.encode(ed_pub).as_bytes(),
         force,
     )?;
-    if let Err(e) = write_file_strict_with_options(
+    if let Err(e) = write_file_atomic_strict_with_options(
         &x_pub_path,
         general_purpose::STANDARD.encode(x_pub).as_bytes(),
         force,
     ) {
         if let Some(prev) = old_pub {
-            let _ = write_file_strict_with_options(&pub_path, &prev, true);
+            let _ = write_file_atomic_strict(&pub_path, &prev);
         } else if !had_pub {
             let _ = fs::remove_file(&pub_path);
         }
@@ -1040,12 +1140,12 @@ pub fn import_public_key_bundle(
     if let Some(ref lbl) = clean_label {
         if let Err(e) = set_key_label(keystore_dir, &fp, Some(lbl)) {
             if let Some(prev) = old_pub {
-                let _ = write_file_strict_with_options(&pub_path, &prev, true);
+                let _ = write_file_atomic_strict(&pub_path, &prev);
             } else if !had_pub {
                 let _ = fs::remove_file(&pub_path);
             }
             if let Some(prev_x) = old_x_pub {
-                let _ = write_file_strict_with_options(&x_pub_path, &prev_x, true);
+                let _ = write_file_atomic_strict(&x_pub_path, &prev_x);
             } else if !had_x_pub {
                 let _ = fs::remove_file(&x_pub_path);
             }
@@ -1056,7 +1156,7 @@ pub fn import_public_key_bundle(
     Ok(fp)
 }
 
-/// 轮换本地密钥对的备份加密口令（同时重加密 Ed25519 与 X25519 私钥，刷新随机 salt/nonce，公钥与指纹保持不变）
+/// 轮换本地密钥对的备份加密口令（同时原子重加密 Ed25519 与 X25519 私钥，刷新随机 salt/nonce，公钥与指纹保持不变）
 pub fn change_keypair_password(
     keystore_dir: &Path,
     selector: &str,
@@ -1079,34 +1179,48 @@ pub fn change_keypair_password(
         ))
     })?;
 
-    let ed_old_raw = fs::read(ed_enc_path)?;
-    let x_old_raw = fs::read(x_enc_path)?;
+    let ed_old_raw = read_regular_bytes_bounded(
+        ed_enc_path,
+        MAX_KEY_BACKUP_BYTES,
+        "Ed25519 private key backup missing",
+    )?;
+    let x_old_raw = read_regular_bytes_bounded(
+        x_enc_path,
+        MAX_KEY_BACKUP_BYTES,
+        "X25519 private key backup missing",
+    )?;
 
-    let ed_blob = unpack_encrypted_blob(&ed_old_raw)
+    let ed_blob = unpack_encrypted_blob_ref(&ed_old_raw)
         .map_err(|e| CryptError::Format(format!("Invalid Ed25519 key backup format: {}", e)))?;
-    let x_blob = unpack_encrypted_blob(&x_old_raw)
+    let x_blob = unpack_encrypted_blob_ref(&x_old_raw)
         .map_err(|e| CryptError::Format(format!("Invalid X25519 key backup format: {}", e)))?;
 
-    let ed_aad_map = parse_aad_map(&ed_blob.aad)
+    let ed_aad_map = parse_aad_map(ed_blob.aad)
         .map_err(|e| CryptError::Format(format!("Invalid Ed25519 key backup AAD: {}", e)))?;
-    let x_aad_map = parse_aad_map(&x_blob.aad)
+    let x_aad_map = parse_aad_map(x_blob.aad)
         .map_err(|e| CryptError::Format(format!("Invalid X25519 key backup AAD: {}", e)))?;
 
-    if ed_aad_map.get("type").map(String::as_str) != Some("ed25519")
-        || ed_aad_map.get("fp").map(String::as_str) != Some(entry.fingerprint.as_str())
-    {
-        return Err(CryptError::Key("Ed25519 key backup AAD type/fingerprint mismatch".into()));
-    }
-    if x_aad_map.get("type").map(String::as_str) != Some("x25519")
-        || x_aad_map.get("fp").map(String::as_str) != Some(entry.fingerprint.as_str())
-    {
-        return Err(CryptError::Key("X25519 key backup AAD type/fingerprint mismatch".into()));
+    let ed_fp =
+        validate_key_backup_aad(&ed_aad_map, "ed25519", ed_enc_path, "private_", |other| {
+            CryptError::Key(format!(
+                "Ed25519 key backup AAD type mismatch: got '{}'",
+                sanitize_for_terminal(other)
+            ))
+        })?;
+    let x_fp =
+        validate_key_backup_aad(&x_aad_map, "x25519", x_enc_path, "x25519_private_", |other| {
+            CryptError::Key(format!(
+                "X25519 key backup AAD type mismatch: got '{}'",
+                sanitize_for_terminal(other)
+            ))
+        })?;
+    if ed_fp != entry.fingerprint || x_fp != entry.fingerprint {
+        return Err(CryptError::Key("Key backup AAD fingerprint mismatch".into()));
     }
 
     let old_ed_key =
-        derive_key(old_password, &ed_blob.salt, ed_blob.mem_kib, ed_blob.t_cost, ed_blob.p_cost)?;
-    let ed_plain =
-        decrypt_with_aad(&old_ed_key, &ed_blob.nonce, &ed_blob.ciphertext, &ed_blob.aad)?;
+        derive_key(old_password, ed_blob.salt, ed_blob.mem_kib, ed_blob.t_cost, ed_blob.p_cost)?;
+    let ed_plain = decrypt_with_aad(&old_ed_key, ed_blob.nonce, ed_blob.ciphertext, ed_blob.aad)?;
     let sk = SigningKey::from_pkcs8_der(&ed_plain)
         .map_err(|e| CryptError::Key(format!("Invalid Ed25519 PKCS#8 DER payload: {}", e)))?;
     if compute_fingerprint(&sk.verifying_key().to_bytes()) != entry.fingerprint {
@@ -1114,29 +1228,51 @@ pub fn change_keypair_password(
     }
 
     let old_x_key =
-        derive_key(old_password, &x_blob.salt, x_blob.mem_kib, x_blob.t_cost, x_blob.p_cost)?;
-    let x_plain = decrypt_with_aad(&old_x_key, &x_blob.nonce, &x_blob.ciphertext, &x_blob.aad)?;
+        derive_key(old_password, x_blob.salt, x_blob.mem_kib, x_blob.t_cost, x_blob.p_cost)?;
+    let x_plain = decrypt_with_aad(&old_x_key, x_blob.nonce, x_blob.ciphertext, x_blob.aad)?;
     if x_plain.len() != 32 {
         return Err(CryptError::Key("Invalid X25519 private key payload length".into()));
+    }
+    if let Some(ref x_pub_path) = entry.x25519_pub_path {
+        let x_pub_b64 = read_regular_string_bounded(
+            x_pub_path,
+            MAX_KEY_TEXT_BYTES,
+            "X25519 public key missing",
+        )?;
+        let x_pub_bytes = general_purpose::STANDARD
+            .decode(x_pub_b64.trim())
+            .map_err(|e| CryptError::Key(format!("Invalid X25519 public key Base64: {}", e)))?;
+        let mut x_sec_arr = [0u8; 32];
+        x_sec_arr.copy_from_slice(&x_plain);
+        let derived_x_pub = X25519PublicKey::from(&StaticSecret::from(x_sec_arr)).to_bytes();
+        x_sec_arr.zeroize();
+        if derived_x_pub.as_slice() != x_pub_bytes.as_slice() {
+            return Err(CryptError::Key(
+                "Decrypted X25519 private key does not match x25519_public_<FP>.asc".into(),
+            ));
+        }
     }
 
     let mem_kib = DEFAULT_ARGON_M_COST_KIB;
     let t_cost = DEFAULT_ARGON_T_COST;
     let p_cost = DEFAULT_ARGON_P_COST;
+    let canonical_ed_aad = format!("fp={}|type=ed25519", entry.fingerprint);
+    let canonical_x_aad = format!("fp={}|type=x25519", entry.fingerprint);
 
     let mut new_ed_salt = [0u8; SALT_LEN];
     OsRng.fill_bytes(&mut new_ed_salt);
     let mut new_ed_nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut new_ed_nonce);
     let new_ed_key = derive_key(new_password, &new_ed_salt, mem_kib, t_cost, p_cost)?;
-    let new_ed_ct = encrypt_with_aad(&new_ed_key, &new_ed_nonce, &ed_plain, &ed_blob.aad)?;
+    let new_ed_ct =
+        encrypt_with_aad(&new_ed_key, &new_ed_nonce, &ed_plain, canonical_ed_aad.as_bytes())?;
     let new_ed_packed = pack_encrypted_blob(
         mem_kib,
         t_cost,
         p_cost,
         &new_ed_salt,
         &new_ed_nonce,
-        &ed_blob.aad,
+        canonical_ed_aad.as_bytes(),
         &new_ed_ct,
     )?;
 
@@ -1145,20 +1281,21 @@ pub fn change_keypair_password(
     let mut new_x_nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut new_x_nonce);
     let new_x_key = derive_key(new_password, &new_x_salt, mem_kib, t_cost, p_cost)?;
-    let new_x_ct = encrypt_with_aad(&new_x_key, &new_x_nonce, &x_plain, &x_blob.aad)?;
+    let new_x_ct =
+        encrypt_with_aad(&new_x_key, &new_x_nonce, &x_plain, canonical_x_aad.as_bytes())?;
     let new_x_packed = pack_encrypted_blob(
         mem_kib,
         t_cost,
         p_cost,
         &new_x_salt,
         &new_x_nonce,
-        &x_blob.aad,
+        canonical_x_aad.as_bytes(),
         &new_x_ct,
     )?;
 
-    write_file_strict_with_options(ed_enc_path, &new_ed_packed, true)?;
-    if let Err(e) = write_file_strict_with_options(x_enc_path, &new_x_packed, true) {
-        let _ = write_file_strict_with_options(ed_enc_path, &ed_old_raw, true);
+    write_file_atomic_strict(ed_enc_path, &new_ed_packed)?;
+    if let Err(e) = write_file_atomic_strict(x_enc_path, &new_x_packed) {
+        let _ = write_file_atomic_strict(ed_enc_path, &ed_old_raw);
         return Err(e.into());
     }
 
@@ -1393,6 +1530,98 @@ mod tests {
         assert_eq!(resolve_recipient_key_arg(&nested_ks, "src").unwrap(), keys.x25519_pub_path);
         assert_eq!(resolve_decrypt_key_arg(&nested_ks, "src").unwrap(), keys.x25519_enc_path);
         assert_eq!(resolve_signing_key_arg(&nested_ks, "src").unwrap(), keys.enc_path);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keystore_fail_closed_desync_guard_strict_aad_and_sanitized_bundle_errors() {
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_ks_failclosed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ks = dir.join("ks");
+        let pw = "fail-closed-pass-1234";
+        let alice = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+        // Build a validly self-signed bundle under Alice's Ed25519 identity but a DIFFERENT X25519 key
+        let alt_x = X25519PublicKey::from(&StaticSecret::from([0x77u8; 32])).to_bytes();
+        let alice_vk = alice.signing_key.verifying_key().to_bytes();
+        let sig = alice.signing_key.sign(&build_bundle_signing_payload(&alice_vk, &alt_x));
+        let desync_bundle = dir.join("desync.asc");
+        fs::write(
+            &desync_bundle,
+            format!(
+                "{}\nfingerprint={}\ned25519_pub={}\nx25519_pub={}\nbinding_sig={}\n{}\n",
+                BUNDLE_HEADER,
+                alice.fingerprint,
+                general_purpose::STANDARD.encode(alice_vk),
+                general_purpose::STANDARD.encode(alt_x),
+                general_purpose::STANDARD.encode(sig.to_bytes()),
+                BUNDLE_FOOTER
+            ),
+        )
+        .unwrap();
+
+        // 1. Even if x25519_public_<FP>.asc was deleted or corrupted while private keys exist, --force import MUST fail closed!
+        let saved_x_pub = fs::read(&alice.x25519_pub_path).unwrap();
+        fs::write(&alice.x25519_pub_path, b"@@@corrupt_base64@@@").unwrap();
+        assert!(
+            import_public_key_bundle(&ks, &desync_bundle, None, true).is_err(),
+            "corrupted local x25519_public must fail closed on --force bundle import"
+        );
+        fs::remove_file(&alice.x25519_pub_path).unwrap();
+        assert!(
+            import_public_key_bundle(&ks, &desync_bundle, None, true).is_err(),
+            "missing local x25519_public while private key exists must fail closed on --force bundle import"
+        );
+        fs::write(&alice.x25519_pub_path, &saved_x_pub).unwrap();
+
+        // 2. Private key loaders MUST reject missing AAD `type`, mismatched AAD `fp`, extra AAD keys, and filename FP mismatch
+        let pkcs8 = alice.signing_key.to_pkcs8_der().unwrap();
+        let salt = [0x12u8; SALT_LEN];
+        let nonce = [0x34u8; XNONCE_LEN];
+        let k = derive_key(pw, &salt, 256, 1, 1).unwrap();
+
+        for bad_aad in [
+            format!("fp={}", alice.fingerprint),
+            format!("fp={}|type=ed25519", "F".repeat(64)),
+            format!("fp={}|type=ed25519|extra=1", alice.fingerprint),
+        ] {
+            let ct = encrypt_with_aad(&k, &nonce, pkcs8.as_bytes(), bad_aad.as_bytes()).unwrap();
+            let packed =
+                pack_encrypted_blob(256, 1, 1, &salt, &nonce, bad_aad.as_bytes(), &ct).unwrap();
+            let bad_path = dir.join("bad_ed.asc.enc");
+            fs::write(&bad_path, &packed).unwrap();
+            assert!(
+                load_signing_key_with_password(&bad_path, pw).is_err(),
+                "load_signing_key_with_password must reject AAD {:?}",
+                bad_aad
+            );
+            assert!(
+                decrypt_backup_with_password(&bad_path, pw, Some(&dir.join("never.der")), true)
+                    .is_err(),
+                "decrypt_backup_with_password must reject AAD {:?}",
+                bad_aad
+            );
+        }
+
+        let renamed_ed = dir.join(format!("private_{}.asc.enc", "E".repeat(64)));
+        fs::copy(&alice.enc_path, &renamed_ed).unwrap();
+        assert!(load_signing_key_with_password(&renamed_ed, pw).is_err());
+        assert!(decrypt_backup_with_password(&renamed_ed, pw, Some(&dir.join("never.der")), true)
+            .is_err());
+
+        // 3. Malformed bundle line containing ANSI/OSC escape sequences MUST NOT leak raw control chars in error output
+        let osc_bundle = dir.join("osc.asc");
+        fs::write(
+            &osc_bundle,
+            format!("{}\nevil\x1b]52;c;pwn\x07line\n1\n2\n3\n{}\n", BUNDLE_HEADER, BUNDLE_FOOTER),
+        )
+        .unwrap();
+        let osc_err = import_public_key_bundle(&ks, &osc_bundle, None, false).unwrap_err();
+        assert!(!osc_err.to_string().chars().any(|c| c.is_control()));
 
         let _ = fs::remove_dir_all(&dir);
     }

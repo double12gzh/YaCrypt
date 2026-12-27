@@ -1,27 +1,30 @@
 /// 工作流模块
 use crate::constants::{
-    LEGACY_SCFV1_MAGIC, MAGIC, MAGIC_V2, PUBENC_V2_MAGIC, SALT_LEN, XNONCE_LEN,
+    LEGACY_SCFV1_MAGIC, MAGIC, MAGIC_V2, MAX_IN_MEMORY_CONTAINER_BYTES, MAX_IN_MEMORY_FILE_BYTES,
+    MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES, PUBENC_V2_MAGIC, SALT_LEN, XNONCE_LEN,
 };
 use crate::crypto::{
-    build_pubenc_v2_sig_transcript, derive_pubenc_v2_symmetric_key, unpack_pubenc_v2_blob,
-    unpack_pubenc_v2_inner_payload, PubencSignature,
+    build_pubenc_v2_sig_transcript, derive_pubenc_v2_symmetric_key, unpack_encrypted_blob_ref,
+    unpack_pubenc_v2_blob_ref, unpack_pubenc_v2_inner_payload, validate_argon2_params,
+    PubencSignature,
 };
 use crate::error::CryptError;
 use crate::file_ops::encrypt_file_with_key_in_dir;
 use crate::keystore::{
     generate_and_store_keys_with_label, is_explicit_key_path_syntax, resolve_keystore_dir,
-    scan_keystore, set_key_label, GeneratedKeys,
+    scan_keystore, set_key_label, validate_key_backup_aad, GeneratedKeys,
 };
 use crate::utils::{
     companion_instructions_path, compute_fingerprint, default_decrypt_output_path,
     default_pubenc_output_path, open_regular_file_nonblocking, parse_aad_map,
-    preflight_check_input_file, preflight_check_output_path, write_file_strict_with_options,
+    preflight_check_input_file_bounded, preflight_check_output_path, read_regular_bytes_bounded,
+    read_regular_string_bounded, sanitize_for_terminal, write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use std::{
     fs::File,
-    io::{ErrorKind, Read},
+    io::{ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -167,6 +170,11 @@ fn inspect_pubenc_v2_stream_after_magic(
                 .into(),
         ));
     }
+    if aad_map.len() != 2 {
+        return Err(CryptError::Format(
+            "❌ Header integrity check FAILED — unexpected extra fields in SCFv2 AAD".into(),
+        ));
+    }
 
     Ok(PubencInfo {
         format_version: 2,
@@ -190,6 +198,7 @@ fn inspect_sgpg_stream_after_magic(
     let mem_kib = u32::from_be_bytes([params_buf[0], params_buf[1], params_buf[2], params_buf[3]]);
     let t_cost = u32::from_be_bytes([params_buf[4], params_buf[5], params_buf[6], params_buf[7]]);
     let p_cost = u32::from_be_bytes([params_buf[8], params_buf[9], params_buf[10], params_buf[11]]);
+    validate_argon2_params(mem_kib, t_cost, p_cost).map_err(CryptError::Format)?;
 
     let mut salt_len_buf = [0u8; 1];
     read_exact_or_format(f, &mut salt_len_buf, "missing salt length")?;
@@ -250,17 +259,34 @@ fn inspect_sgpg_stream_after_magic(
 
     let aad_map = parse_aad_map(&aad)
         .map_err(|e| CryptError::Format(format!("Invalid SGPGv{} AAD: {}", format_version, e)))?;
-    if format_version == 1 && aad_map.get("type").map(String::as_str) == Some("file") {
-        return Err(CryptError::Format(
-            "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv2"
-                .into(),
-        ));
+    if format_version == 1 {
+        if aad_map.get("type").map(String::as_str) == Some("file") {
+            return Err(CryptError::Format(
+                "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv2"
+                    .into(),
+            ));
+        }
+        let valid_v1_key =
+            matches!(aad_map.get("type").map(String::as_str), Some("ed25519" | "x25519"))
+                && aad_map
+                    .get("fp")
+                    .is_some_and(|fp| fp.len() == 64 && fp.chars().all(|c| c.is_ascii_hexdigit()))
+                && aad_map.len() == 2;
+        if !valid_v1_key {
+            return Err(CryptError::Format(
+                "Invalid SGPGv1 key backup AAD: expected exact closed keyset 'fp=<64hex>|type=ed25519|x25519'"
+                    .into(),
+            ));
+        }
     }
     if format_version == 2
         && (aad_map.get("type").map(String::as_str) != Some("file")
-            || aad_map.get("v").map(String::as_str) != Some("2"))
+            || aad_map.get("v").map(String::as_str) != Some("2")
+            || aad_map.len() != 2)
     {
-        return Err(CryptError::Format("Invalid SGPGv2 AAD: expected 'type=file|v=2'".into()));
+        return Err(CryptError::Format(
+            "Invalid SGPGv2 AAD: expected exact closed keyset 'type=file|v=2'".into(),
+        ));
     }
 
     Ok(SgpgInfo {
@@ -388,7 +414,7 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
     write_instructions: bool,
     force: bool,
 ) -> Result<ExistingKeyEncryptOutcome, CryptError> {
-    preflight_check_input_file(input, "Input file not found")?;
+    preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
 
     let out_path =
         encrypt_file_with_key_in_dir(input, key_path, output, signing_key, force, keystore_dir)?;
@@ -457,7 +483,7 @@ pub fn encrypt_workflow_with_new_keys_opts(
     write_instructions: bool,
     force: bool,
 ) -> Result<NewKeyEncryptOutcome, CryptError> {
-    preflight_check_input_file(input, "Input file not found")?;
+    preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
 
     let planned_out = match output {
         Some(p) => p.to_path_buf(),
@@ -588,7 +614,11 @@ fn reject_x25519_pubkey_passed_as_signer(
             if let Ok(entries) = scan_keystore(dir_to_check) {
                 for entry in entries {
                     if let Some(ref x_path) = entry.x25519_pub_path {
-                        if let Ok(x_b64) = std::fs::read_to_string(x_path) {
+                        if let Ok(x_b64) = read_regular_string_bounded(
+                            x_path,
+                            MAX_KEY_TEXT_BYTES,
+                            "X25519 public key missing",
+                        ) {
                             if let Ok(x_raw) = general_purpose::STANDARD.decode(x_b64.trim()) {
                                 if x_raw.as_slice() == bytes.as_slice() {
                                     let suggested = entry.ed25519_pub_path.unwrap_or_else(|| {
@@ -617,23 +647,15 @@ fn load_and_verify_signer_ed25519_pubkey(
     expected_fp: Option<&str>,
     keystore_dir: &Path,
 ) -> Result<String, CryptError> {
-    let (f, _) = match open_regular_file_nonblocking(as_path, "Signer key file not found") {
-        Ok(res) => res,
-        Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
-        Err(e) => return Err(e),
-    };
+    let content =
+        match read_regular_string_bounded(as_path, MAX_KEY_TEXT_BYTES, "Signer key file not found")
+        {
+            Ok(s) => s,
+            Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
+            Err(CryptError::Format(msg)) => return Err(CryptError::Key(msg)),
+            Err(e) => return Err(e),
+        };
     reject_x25519_pubkey_passed_as_signer(as_path, None, keystore_dir)?;
-    const MAX_SIGNER_KEY_BYTES: u64 = 64 * 1024;
-    let mut content = String::new();
-    f.take(MAX_SIGNER_KEY_BYTES + 1)
-        .read_to_string(&mut content)
-        .map_err(|e| CryptError::Key(format!("Failed to read signer public key file: {}", e)))?;
-    if content.len() as u64 > MAX_SIGNER_KEY_BYTES {
-        return Err(CryptError::Key(format!(
-            "Signer public key file '{}' exceeds 64 KiB size limit",
-            as_path.display()
-        )));
-    }
     let content_trimmed = content.trim();
     if content_trimmed.starts_with("-----BEGIN YACRYPT PUBLIC KEY BUNDLE") {
         return Err(CryptError::Key(format!(
@@ -805,15 +827,37 @@ pub fn decrypt_workflow_with_password_in_dir(
     require_signature: bool,
     force: bool,
 ) -> Result<DecryptOutcome, CryptError> {
-    let (mut key_file, _) =
-        match open_regular_file_nonblocking(private_key_path, "Private key file not found") {
-            Ok(res) => res,
-            Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
-            Err(e) => return Err(e),
-        };
+    let key_data = match read_regular_bytes_bounded(
+        private_key_path,
+        MAX_KEY_BACKUP_BYTES,
+        "Private key file not found",
+    ) {
+        Ok(bytes) => bytes,
+        Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
+        Err(e) => return Err(e),
+    };
 
-    // 前置流式校验密文头与 AAD 完整性（防 FIFO 阻塞、格式错误或 M-1 签名剥离白跑 Argon2id）
-    inspect_pubenc_file(input)?;
+    // 单句柄打开密文并完成流式头部校验 + 体积上限预检（消除二次按路径 open 的 TOCTOU 窗口，避免超限或格式错误白跑 Argon2id）
+    let (mut in_file, in_len) = open_regular_file_nonblocking(input, "Encrypted file not found")?;
+    let mut magic_buf = [0u8; 5];
+    read_exact_or_format(&mut in_file, &mut magic_buf, "pubenc blob too small")?;
+    if &magic_buf == LEGACY_SCFV1_MAGIC {
+        return Err(CryptError::Format(
+            "Legacy SCFv1 (.pubenc) container format has been retired; re-encrypt with SCFv2"
+                .into(),
+        ));
+    } else if &magic_buf != PUBENC_V2_MAGIC {
+        return Err(CryptError::Format("bad magic — not a valid SCFv2 pubenc file".into()));
+    }
+    inspect_pubenc_v2_stream_after_magic(&mut in_file, in_len)?;
+    if in_len > MAX_IN_MEMORY_CONTAINER_BYTES {
+        return Err(CryptError::Format(format!(
+            "Encrypted file '{}' ({} bytes) exceeds in-memory decryption limit ({} bytes)",
+            sanitize_for_terminal(&input.display().to_string()),
+            in_len,
+            MAX_IN_MEMORY_CONTAINER_BYTES
+        )));
+    }
 
     let out_path = match output {
         Some(p) => p.to_path_buf(),
@@ -827,29 +871,30 @@ pub fn decrypt_workflow_with_password_in_dir(
         None => None,
     };
 
-    // 读取加密的私钥文件
-    let mut key_data = Vec::new();
-    key_file.read_to_end(&mut key_data)?;
-
-    let blob = crate::crypto::unpack_encrypted_blob(&key_data)
+    let blob = unpack_encrypted_blob_ref(&key_data)
         .map_err(|s| CryptError::Format(format!("Invalid private key blob format: {}", s)))?;
 
-    // 解析私钥 AAD，校验密钥类型 (L-5) 并提取配对的 Ed25519 身份指纹作为默认信任锚 (H-1)
-    let key_aad_map = parse_aad_map(&blob.aad)
+    // 强制校验封闭私钥 AAD（`fp` + `type=x25519` + 标准文件名指纹一致性）并提取默认信任锚 (H-1 / L-5)
+    let key_aad_map = parse_aad_map(blob.aad)
         .map_err(|s| CryptError::Format(format!("Invalid private key AAD: {}", s)))?;
-    if key_aad_map.get("type").map(String::as_str) != Some("x25519") {
-        return Err(CryptError::Key(
-            "Invalid private key type: expected X25519 encryption key (x25519_private_<FP>.asc.enc)"
-                .into(),
-        ));
-    }
-    let key_owner_fp = key_aad_map.get("fp").cloned();
+    let key_owner_fp = validate_key_backup_aad(
+        &key_aad_map,
+        "x25519",
+        private_key_path,
+        "x25519_private_",
+        |_| {
+            CryptError::Key(
+                "Invalid private key type: expected X25519 encryption key (x25519_private_<FP>.asc.enc)"
+                    .into(),
+            )
+        },
+    )?;
 
     let key =
-        crate::crypto::derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+        crate::crypto::derive_key(password, blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
 
     let x25519_secret_bytes =
-        crate::crypto::decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad).map_err(
+        crate::crypto::decrypt_with_aad(&key, blob.nonce, blob.ciphertext, blob.aad).map_err(
             |_| {
                 CryptError::Key(
                     "Failed to unlock private key — wrong password or corrupted key backup".into(),
@@ -867,76 +912,92 @@ pub fn decrypt_workflow_with_password_in_dir(
     x25519_secret_bytes_array.zeroize();
     drop(x25519_secret_bytes);
     drop(key);
+    drop(key_data);
 
-    // 读取加密的文件
-    let (mut f, _) = open_regular_file_nonblocking(input, "Encrypted file not found")?;
-    let mut enc_blob = Vec::new();
-    f.read_to_end(&mut enc_blob)?;
+    // 复用已校验的同一文件句柄回绕读取密文（Argon2 64 MiB 块已在此前释放，不与大密文缓冲重叠驻留）
+    in_file.seek(SeekFrom::Start(0))?;
+    let mut enc_blob = Vec::with_capacity(in_len as usize);
+    in_file.take(MAX_IN_MEMORY_CONTAINER_BYTES + 1).read_to_end(&mut enc_blob)?;
+    if enc_blob.len() as u64 > MAX_IN_MEMORY_CONTAINER_BYTES {
+        return Err(CryptError::Format(format!(
+            "Encrypted file '{}' exceeds in-memory decryption limit ({} bytes)",
+            sanitize_for_terminal(&input.display().to_string()),
+            MAX_IN_MEMORY_CONTAINER_BYTES
+        )));
+    }
 
-    let trusted_fp = explicit_signer_fp.as_deref().or(key_owner_fp.as_deref());
+    let trusted_fp = explicit_signer_fp.as_deref().or(Some(key_owner_fp.as_str()));
     let must_have_sig = require_signature || explicit_signer_fp.is_some();
 
-    let pubenc2 = unpack_pubenc_v2_blob(&enc_blob)
-        .map_err(|s| CryptError::Format(format!("Invalid SCFv2 pubenc file format: {}", s)))?;
+    let (ephemeral_pub_bytes, recipient_public_bytes, inner_payload) = {
+        let pubenc2 = unpack_pubenc_v2_blob_ref(&enc_blob)
+            .map_err(|s| CryptError::Format(format!("Invalid SCFv2 pubenc file format: {}", s)))?;
 
-    let aad_map = parse_aad_map(&pubenc2.aad)
-        .map_err(|e| CryptError::Format(format!("Invalid SCFv2 AAD format: {}", e)))?;
-    if aad_map.get("v").map(String::as_str) != Some("2") {
-        return Err(CryptError::Format(
-            "❌ Header integrity check FAILED — missing or invalid SCFv2 AAD version. Decrypted content NOT written to disk."
-                .into(),
-        ));
-    }
-    let expected_eph_hex = hex::encode(pubenc2.ephemeral_pub);
-    match aad_map.get("ephemeral_pub") {
-        Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
-        _ => {
+        let aad_map = parse_aad_map(pubenc2.aad)
+            .map_err(|e| CryptError::Format(format!("Invalid SCFv2 AAD format: {}", e)))?;
+        if aad_map.get("v").map(String::as_str) != Some("2") {
             return Err(CryptError::Format(
-                "❌ Header integrity check FAILED — AAD ephemeral_pub mismatch. Decrypted content NOT written to disk."
+                "❌ Header integrity check FAILED — missing or invalid SCFv2 AAD version. Decrypted content NOT written to disk."
                     .into(),
             ));
         }
-    }
-    if aad_map.contains_key("sig_vk") || aad_map.contains_key("flags") {
-        return Err(CryptError::Format(
-            "❌ Header integrity check FAILED — unexpected plaintext signature field in SCFv2 AAD. Decrypted content NOT written to disk."
-                .into(),
-        ));
-    }
+        let expected_eph_hex = hex::encode(pubenc2.ephemeral_pub);
+        match aad_map.get("ephemeral_pub") {
+            Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
+            _ => {
+                return Err(CryptError::Format(
+                    "❌ Header integrity check FAILED — AAD ephemeral_pub mismatch. Decrypted content NOT written to disk."
+                        .into(),
+                ));
+            }
+        }
+        if aad_map.contains_key("sig_vk") || aad_map.contains_key("flags") {
+            return Err(CryptError::Format(
+                "❌ Header integrity check FAILED — unexpected plaintext signature field in SCFv2 AAD. Decrypted content NOT written to disk."
+                    .into(),
+            ));
+        }
+        if aad_map.len() != 2 {
+            return Err(CryptError::Format(
+                "❌ Header integrity check FAILED — unexpected extra fields in SCFv2 AAD. Decrypted content NOT written to disk."
+                    .into(),
+            ));
+        }
 
-    let ephemeral_public = X25519PublicKey::from(pubenc2.ephemeral_pub);
-    let recipient_public_bytes = X25519PublicKey::from(&static_secret).to_bytes();
+        let ephemeral_public = X25519PublicKey::from(pubenc2.ephemeral_pub);
+        let recipient_pub = X25519PublicKey::from(&static_secret).to_bytes();
 
-    let shared_secret = static_secret.diffie_hellman(&ephemeral_public);
-    if !shared_secret.was_contributory() {
-        return Err(CryptError::Crypto(
-            "Invalid ephemeral X25519 public key in file (non-contributory / low-order point)"
-                .into(),
-        ));
-    }
-    let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
+        let shared_secret = static_secret.diffie_hellman(&ephemeral_public);
+        if !shared_secret.was_contributory() {
+            return Err(CryptError::Crypto(
+                "Invalid ephemeral X25519 public key in file (non-contributory / low-order point)"
+                    .into(),
+            ));
+        }
+        let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
 
-    let sym_key_array = derive_pubenc_v2_symmetric_key(
-        &shared_secret_bytes,
-        &pubenc2.ephemeral_pub,
-        &recipient_public_bytes,
-    );
+        let sym_key_array = derive_pubenc_v2_symmetric_key(
+            &shared_secret_bytes,
+            &pubenc2.ephemeral_pub,
+            &recipient_pub,
+        );
 
-    let mut inner_payload = crate::crypto::decrypt_with_aad(
-        &sym_key_array,
-        &pubenc2.nonce,
-        &pubenc2.ciphertext,
-        &pubenc2.aad,
-    )?;
-
-    drop(shared_secret_bytes);
-    drop(sym_key_array);
+        let decrypted_inner = crate::crypto::decrypt_with_aad(
+            &sym_key_array,
+            &pubenc2.nonce,
+            pubenc2.ciphertext,
+            pubenc2.aad,
+        )?;
+        (pubenc2.ephemeral_pub, recipient_pub, decrypted_inner)
+    };
+    // 立即释放外层密文缓冲，后续验签与落盘阶段仅保留一份已认证的内层明文缓冲
+    drop(enc_blob);
 
     let verified_signer_fingerprint = {
         let (plaintext_slice, inner_sig) = unpack_pubenc_v2_inner_payload(&inner_payload)?;
         match verify_pubenc_v2_signature(
             inner_sig.as_ref(),
-            &pubenc2.ephemeral_pub,
+            &ephemeral_pub_bytes,
             &recipient_public_bytes,
             plaintext_slice,
             trusted_fp,
@@ -948,12 +1009,12 @@ pub fn decrypt_workflow_with_password_in_dir(
                 fp_opt
             }
             Err(err_msg) => {
-                inner_payload.zeroize();
+                drop(inner_payload);
                 return Err(CryptError::Crypto(err_msg));
             }
         }
     };
-    inner_payload.zeroize();
+    drop(inner_payload);
 
     Ok(DecryptOutcome { decrypted_file: out_path, verified_signer_fingerprint })
 }
@@ -1482,6 +1543,104 @@ mod tests {
             std::fs::remove_file(p).unwrap();
         }
         assert!(resolve_signer_fingerprint_in_dir("temp-sender", &ks_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_and_workflows_enforce_closed_aad_argon2_bounds_fp_match_and_size_caps() {
+        use crate::constants::{MAX_ARGON_M_COST_KIB, MAX_IN_MEMORY_FILE_BYTES};
+
+        let dir = std::env::temp_dir().join(format!("yacrypt_wf_hardening_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ks = dir.join("ks");
+        let pw = "wf-hardening-pass-1234";
+        let keys = crate::keystore::generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+        // 1. inspect_file MUST reject SGPG blobs with out-of-range Argon2 parameters or unexpected extra AAD fields
+        let bad_argon_blob = crate::crypto::pack_encrypted_blob_v2(
+            MAX_ARGON_M_COST_KIB + 1024,
+            2,
+            1,
+            &[0x11u8; SALT_LEN],
+            &[0x22u8; XNONCE_LEN],
+            b"type=file|v=2",
+            &[0x33u8; 32],
+        )
+        .unwrap();
+        let bad_argon_path = dir.join("bad_argon.enc");
+        std::fs::write(&bad_argon_path, &bad_argon_blob).unwrap();
+        assert!(inspect_file(&bad_argon_path).is_err());
+
+        let extra_sgpg_aad = crate::crypto::pack_encrypted_blob_v2(
+            256,
+            1,
+            1,
+            &[0x11u8; SALT_LEN],
+            &[0x22u8; XNONCE_LEN],
+            b"type=file|v=2|extra=1",
+            &[0x33u8; 32],
+        )
+        .unwrap();
+        let extra_sgpg_path = dir.join("extra_aad.enc");
+        std::fs::write(&extra_sgpg_path, &extra_sgpg_aad).unwrap();
+        assert!(inspect_file(&extra_sgpg_path).is_err());
+        assert!(crate::file_ops::decrypt_file_symmetric(&extra_sgpg_path, pw, None, false).is_err());
+
+        let eph = [0x55u8; 32];
+        let extra_pub_aad = format!("v=2|ephemeral_pub={}|extra=1", hex::encode(eph));
+        let extra_pub_blob = crate::crypto::pack_pubenc_v2_blob(
+            &eph,
+            &[0x66u8; XNONCE_LEN],
+            extra_pub_aad.as_bytes(),
+            &[0x77u8; 32],
+        )
+        .unwrap();
+        let extra_pub_path = dir.join("extra_aad.pubenc");
+        std::fs::write(&extra_pub_path, &extra_pub_blob).unwrap();
+        assert!(inspect_file(&extra_pub_path).is_err());
+
+        // 2. decrypt_workflow MUST reject x25519_private_<WRONG_FP>.asc.enc filename mismatch
+        let plain = dir.join("msg.txt");
+        std::fs::write(&plain, b"hello").unwrap();
+        let pubenc = crate::file_ops::encrypt_file_with_key(
+            &plain,
+            &keys.x25519_pub_path,
+            None,
+            Some(&keys.signing_key),
+            false,
+        )
+        .unwrap();
+        let renamed_x_priv = dir.join(format!("x25519_private_{}.asc.enc", "D".repeat(64)));
+        std::fs::copy(&keys.x25519_enc_path, &renamed_x_priv).unwrap();
+        assert!(decrypt_workflow_with_password_in_dir(
+            &ks,
+            &pubenc,
+            &renamed_x_priv,
+            pw,
+            Some(&dir.join("never.txt")),
+            None,
+            true,
+            false,
+        )
+        .is_err());
+
+        // 3. Oversized sparse input (> MAX_IN_MEMORY_FILE_BYTES) is rejected preflight before reading into RAM
+        let sparse_huge = dir.join("huge.bin");
+        let f_huge = File::create(&sparse_huge).unwrap();
+        f_huge.set_len(MAX_IN_MEMORY_FILE_BYTES + 1).unwrap();
+        drop(f_huge);
+        assert!(crate::file_ops::encrypt_file_with_key(
+            &sparse_huge,
+            &keys.x25519_pub_path,
+            None,
+            None,
+            false,
+        )
+        .is_err());
+        assert!(crate::file_ops::encrypt_file_symmetric(&sparse_huge, pw, None, false).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

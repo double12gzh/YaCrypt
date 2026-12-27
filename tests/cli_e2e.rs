@@ -701,17 +701,46 @@ fn cli_encrypt_failure_rolls_back_fresh_keypair_and_preflight_blocks_early() {
     assert!(String::from_utf8_lossy(&preflight_conflict.stderr).contains("already exists"));
     assert_eq!(fs::read_dir(&home_ks).unwrap().count(), count1);
 
-    // 3. 步骤 2 失败回滚：目标输出父目录不存在（通过前置 exists 检查，但在步骤 2 落盘时失败），新生成的密钥与 label 均回滚
-    let (code2, sig2, out2) = run_with_pty(
-        &dir,
-        &["encrypt", "f.txt", "--label", "transient-key", "-o", "missing_dir/out.pubenc"],
-        &[("Auto-generate backup encryption password", "y")],
+    // 3a. 前置父目录存在性预检：目标输出父目录不存在时，必须在提示口令与生成密钥之前立即失败！
+    let missing_parent_preflight = isolated_cmd(&dir)
+        .args(["encrypt", "f.txt", "--label", "transient-key", "-o", "missing_dir/out.pubenc"])
+        .output()
+        .unwrap();
+    assert!(!missing_parent_preflight.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_parent_preflight.stderr)
+            .contains("Output directory does not exist"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_parent_preflight.stderr)
     );
-    assert_eq!(sig2, None);
-    assert_ne!(code2, 0, "second encrypt should fail: {}", out2);
-    assert!(out2.contains("rolled back"), "rollback note missing: {}", out2);
-    let count2 = fs::read_dir(&home_ks).unwrap().count();
-    assert_eq!(count2, count1, "fresh keypair files or labels.tsv were not rolled back");
+    assert_eq!(fs::read_dir(&home_ks).unwrap().count(), count1);
+
+    // 3b. 步骤 2 失败回滚：目标输出目录存在但只读（0555，通过父目录存在性预检，但在步骤 2 落盘时失败），新生成的密钥与 label 均回滚
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = dir.join("readonly_out_dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let (code2, sig2, out2) = run_with_pty(
+            &dir,
+            &[
+                "encrypt",
+                "f.txt",
+                "--label",
+                "transient-key",
+                "-o",
+                ro_dir.join("out.pubenc").to_str().unwrap(),
+            ],
+            &[("Auto-generate backup encryption password", "y")],
+        );
+        let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700));
+        assert_eq!(sig2, None);
+        assert_ne!(code2, 0, "second encrypt should fail: {}", out2);
+        assert!(out2.contains("rolled back"), "rollback note missing: {}", out2);
+        let count2 = fs::read_dir(&home_ks).unwrap().count();
+        assert_eq!(count2, count1, "fresh keypair files or labels.tsv were not rolled back");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

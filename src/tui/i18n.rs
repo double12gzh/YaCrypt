@@ -4,7 +4,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::path::Path;
-use yacrypt_core::utils::write_file_strict_with_options;
+use yacrypt_core::utils::write_file_atomic_strict;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiLang {
@@ -85,7 +85,7 @@ impl UiLang {
             UiLang::En => b"en\n",
             UiLang::Zh => b"zh\n",
         };
-        let _ = write_file_strict_with_options(&keystore_dir.join("ui_lang"), content, true);
+        let _ = write_file_atomic_strict(&keystore_dir.join("ui_lang"), content);
     }
 }
 

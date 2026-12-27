@@ -16,6 +16,30 @@ use rand::{rngs::OsRng, Rng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+/// 校验 Argon2id 成本参数边界（供密钥派生与免密 `inspect` 前置校验复用，拒绝恶意超大或过弱参数）
+pub fn validate_argon2_params(mem_kib: u32, t_cost: u32, p_cost: u32) -> Result<Params, String> {
+    if !(MIN_ARGON_M_COST_KIB..=MAX_ARGON_M_COST_KIB).contains(&mem_kib) {
+        return Err(format!(
+            "Argon2 mem_kib {} out of valid range [{}, {}]",
+            mem_kib, MIN_ARGON_M_COST_KIB, MAX_ARGON_M_COST_KIB
+        ));
+    }
+    if t_cost == 0 || t_cost > MAX_ARGON_T_COST {
+        return Err(format!(
+            "Argon2 t_cost {} out of valid range [1, {}]",
+            t_cost, MAX_ARGON_T_COST
+        ));
+    }
+    if p_cost == 0 || p_cost > MAX_ARGON_P_COST {
+        return Err(format!(
+            "Argon2 p_cost {} out of valid range [1, {}]",
+            p_cost, MAX_ARGON_P_COST
+        ));
+    }
+    Params::new(mem_kib, t_cost, p_cost, Some(KEY_LEN))
+        .map_err(|e| format!("Invalid Argon2 params: {}", e))
+}
+
 /// 使用 Argon2id 从密码派生密钥（显式托管并自动清零 64~256 MiB `Block` 工作内存）
 /// 对参数进行范围验证，防止恶意构造的参数导致 OOM 或 panic
 pub fn derive_key(
@@ -32,28 +56,7 @@ pub fn derive_key(
             SALT_LEN
         )));
     }
-    // 验证 Argon2 参数范围，防止恶意 blob 导致 OOM 或过弱参数
-    if !(MIN_ARGON_M_COST_KIB..=MAX_ARGON_M_COST_KIB).contains(&mem_kib) {
-        return Err(CryptError::Key(format!(
-            "Argon2 mem_kib {} out of valid range [{}, {}]",
-            mem_kib, MIN_ARGON_M_COST_KIB, MAX_ARGON_M_COST_KIB
-        )));
-    }
-    if t_cost == 0 || t_cost > MAX_ARGON_T_COST {
-        return Err(CryptError::Key(format!(
-            "Argon2 t_cost {} out of valid range [1, {}]",
-            t_cost, MAX_ARGON_T_COST
-        )));
-    }
-    if p_cost == 0 || p_cost > MAX_ARGON_P_COST {
-        return Err(CryptError::Key(format!(
-            "Argon2 p_cost {} out of valid range [1, {}]",
-            p_cost, MAX_ARGON_P_COST
-        )));
-    }
-
-    let params = Params::new(mem_kib, t_cost, p_cost, Some(KEY_LEN))
-        .map_err(|e| CryptError::Key(format!("Invalid Argon2 params: {}", e)))?;
+    let params = validate_argon2_params(mem_kib, t_cost, p_cost).map_err(CryptError::Key)?;
     let block_count = params.block_count();
     let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut blocks = Zeroizing::new(vec![argon2::Block::default(); block_count]);
@@ -62,6 +65,49 @@ pub fn derive_key(
         .hash_password_into_with_memory(password.as_bytes(), salt, &mut *key, &mut *blocks)
         .map_err(|e| CryptError::Key(format!("Argon2 key derivation failed: {}", e)))?;
     Ok(key)
+}
+
+pub(crate) fn encode_encrypted_blob_header(
+    magic: &[u8; 6],
+    argon_mem_kib: u32,
+    argon_t: u32,
+    argon_p: u32,
+    salt: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    ciphertext_len: usize,
+) -> Result<Vec<u8>, CryptError> {
+    if salt.len() != SALT_LEN {
+        return Err(CryptError::Format(format!(
+            "invalid salt length: expected {}, got {}",
+            SALT_LEN,
+            salt.len()
+        )));
+    }
+    if nonce.len() != XNONCE_LEN {
+        return Err(CryptError::Format(format!(
+            "invalid nonce length: expected {}, got {}",
+            XNONCE_LEN,
+            nonce.len()
+        )));
+    }
+    let aad_len = u16::try_from(aad.len())
+        .map_err(|_| CryptError::Format("AAD length exceeds maximum of 65535 bytes".into()))?;
+
+    let header_len = 6 + 12 + 1 + salt.len() + 1 + nonce.len() + 2 + aad.len() + 8;
+    let mut out = Vec::with_capacity(header_len);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&argon_mem_kib.to_be_bytes());
+    out.extend_from_slice(&argon_t.to_be_bytes());
+    out.extend_from_slice(&argon_p.to_be_bytes());
+    out.push(salt.len() as u8);
+    out.extend_from_slice(salt);
+    out.push(nonce.len() as u8);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&aad_len.to_be_bytes());
+    out.extend_from_slice(aad);
+    out.extend_from_slice(&(ciphertext_len as u64).to_be_bytes());
+    Ok(out)
 }
 
 /// File format (binary) — updated to include AAD:
@@ -81,36 +127,17 @@ fn pack_encrypted_blob_with_magic(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, CryptError> {
-    if salt.len() != SALT_LEN {
-        return Err(CryptError::Format(format!(
-            "invalid salt length: expected {}, got {}",
-            SALT_LEN,
-            salt.len()
-        )));
-    }
-    if nonce.len() != XNONCE_LEN {
-        return Err(CryptError::Format(format!(
-            "invalid nonce length: expected {}, got {}",
-            XNONCE_LEN,
-            nonce.len()
-        )));
-    }
-    let aad_len = u16::try_from(aad.len())
-        .map_err(|_| CryptError::Format("AAD length exceeds maximum of 65535 bytes".into()))?;
-
-    let mut out = Vec::new();
-    out.extend_from_slice(magic);
-    out.extend_from_slice(&argon_mem_kib.to_be_bytes());
-    out.extend_from_slice(&argon_t.to_be_bytes());
-    out.extend_from_slice(&argon_p.to_be_bytes());
-    out.push(salt.len() as u8);
-    out.extend_from_slice(salt);
-    out.push(nonce.len() as u8);
-    out.extend_from_slice(nonce);
-    // AAD length as u16 BE
-    out.extend_from_slice(&aad_len.to_be_bytes());
-    out.extend_from_slice(aad);
-    out.extend_from_slice(&(ciphertext.len() as u64).to_be_bytes());
+    let mut out = encode_encrypted_blob_header(
+        magic,
+        argon_mem_kib,
+        argon_t,
+        argon_p,
+        salt,
+        nonce,
+        aad,
+        ciphertext.len(),
+    )?;
+    out.reserve_exact(ciphertext.len());
     out.extend_from_slice(ciphertext);
     Ok(out)
 }
@@ -169,23 +196,76 @@ pub struct EncryptedBlob {
     pub ciphertext: Vec<u8>,
 }
 
+/// 零拷贝切片视图：直接借用输入缓冲中的 salt / nonce / aad / ciphertext，避免解密时深拷贝整份密文
+#[derive(Debug)]
+pub struct EncryptedBlobRef<'a> {
+    pub mem_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+    pub salt: &'a [u8],
+    pub nonce: &'a [u8],
+    pub aad: &'a [u8],
+    pub ciphertext: &'a [u8],
+}
+
 /// 带版本号的解析后 SGPG blob（v1 或 v2）
 pub struct VersionedEncryptedBlob {
     pub version: u8,
     pub blob: EncryptedBlob,
 }
 
-/// 解析 SGPGv1 加密的 blob 文件格式（私钥备份与遗留容器使用）
-pub fn unpack_encrypted_blob(data: &[u8]) -> Result<EncryptedBlob, CryptError> {
-    let parsed = unpack_encrypted_blob_any(data)?;
+/// 带版本号的零拷贝 SGPG blob 视图（v1 或 v2）
+#[derive(Debug)]
+pub struct VersionedEncryptedBlobRef<'a> {
+    pub version: u8,
+    pub blob: EncryptedBlobRef<'a>,
+}
+
+/// 零拷贝解析 SGPGv1 加密的 blob 文件格式（私钥备份专用）
+pub fn unpack_encrypted_blob_ref(data: &[u8]) -> Result<EncryptedBlobRef<'_>, CryptError> {
+    let parsed = unpack_encrypted_blob_any_ref(data)?;
     if parsed.version != 1 {
         return Err(CryptError::Format("bad magic - invalid file format".into()));
     }
     Ok(parsed.blob)
 }
 
+/// 解析 SGPGv1 加密的 blob 文件格式（私钥备份使用）
+pub fn unpack_encrypted_blob(data: &[u8]) -> Result<EncryptedBlob, CryptError> {
+    let b = unpack_encrypted_blob_ref(data)?;
+    Ok(EncryptedBlob {
+        mem_kib: b.mem_kib,
+        t_cost: b.t_cost,
+        p_cost: b.p_cost,
+        salt: b.salt.to_vec(),
+        nonce: b.nonce.to_vec(),
+        aad: b.aad.to_vec(),
+        ciphertext: b.ciphertext.to_vec(),
+    })
+}
+
 /// 解析 SGPGv1 或 SGPGv2 加密 blob 文件格式
 pub fn unpack_encrypted_blob_any(data: &[u8]) -> Result<VersionedEncryptedBlob, CryptError> {
+    let parsed = unpack_encrypted_blob_any_ref(data)?;
+    let b = parsed.blob;
+    Ok(VersionedEncryptedBlob {
+        version: parsed.version,
+        blob: EncryptedBlob {
+            mem_kib: b.mem_kib,
+            t_cost: b.t_cost,
+            p_cost: b.p_cost,
+            salt: b.salt.to_vec(),
+            nonce: b.nonce.to_vec(),
+            aad: b.aad.to_vec(),
+            ciphertext: b.ciphertext.to_vec(),
+        },
+    })
+}
+
+/// 零拷贝解析 SGPGv1 或 SGPGv2 加密 blob 文件格式（密文与头部切片直接借用自 `data`）
+pub fn unpack_encrypted_blob_any_ref(
+    data: &[u8],
+) -> Result<VersionedEncryptedBlobRef<'_>, CryptError> {
     let mut idx = 0usize;
 
     // 检查 magic (SGPGv1 或 SGPGv2)
@@ -227,10 +307,8 @@ pub fn unpack_encrypted_blob_any(data: &[u8]) -> Result<VersionedEncryptedBlob, 
     let salt_end = idx
         .checked_add(salt_len)
         .ok_or_else(|| CryptError::Format("salt length overflow".into()))?;
-    let salt = data
-        .get(idx..salt_end)
-        .ok_or_else(|| CryptError::Format("missing salt bytes".into()))?
-        .to_vec();
+    let salt =
+        data.get(idx..salt_end).ok_or_else(|| CryptError::Format("missing salt bytes".into()))?;
     idx = salt_end;
 
     // 读取 nonce
@@ -246,10 +324,8 @@ pub fn unpack_encrypted_blob_any(data: &[u8]) -> Result<VersionedEncryptedBlob, 
     let nonce_end = idx
         .checked_add(nonce_len)
         .ok_or_else(|| CryptError::Format("nonce length overflow".into()))?;
-    let nonce = data
-        .get(idx..nonce_end)
-        .ok_or_else(|| CryptError::Format("missing nonce bytes".into()))?
-        .to_vec();
+    let nonce =
+        data.get(idx..nonce_end).ok_or_else(|| CryptError::Format("missing nonce bytes".into()))?;
     idx = nonce_end;
 
     // 读取 AAD
@@ -263,10 +339,8 @@ pub fn unpack_encrypted_blob_any(data: &[u8]) -> Result<VersionedEncryptedBlob, 
     idx = aad_len_end;
     let aad_end =
         idx.checked_add(aad_len).ok_or_else(|| CryptError::Format("AAD length overflow".into()))?;
-    let aad = data
-        .get(idx..aad_end)
-        .ok_or_else(|| CryptError::Format("missing AAD bytes".into()))?
-        .to_vec();
+    let aad =
+        data.get(idx..aad_end).ok_or_else(|| CryptError::Format("missing AAD bytes".into()))?;
     idx = aad_end;
 
     // 读取密文
@@ -286,6 +360,9 @@ pub fn unpack_encrypted_blob_any(data: &[u8]) -> Result<VersionedEncryptedBlob, 
         ct_len_bytes[6],
         ct_len_bytes[7],
     ]);
+    if ct_len_u64 < 16 {
+        return Err(CryptError::Format("ciphertext shorter than 16-byte Poly1305 tag".into()));
+    }
     let ct_len = usize::try_from(ct_len_u64)
         .map_err(|_| CryptError::Format("ciphertext length overflow".into()))?;
     idx = ct_len_end;
@@ -293,19 +370,18 @@ pub fn unpack_encrypted_blob_any(data: &[u8]) -> Result<VersionedEncryptedBlob, 
     let ct_end = idx
         .checked_add(ct_len)
         .ok_or_else(|| CryptError::Format("ciphertext length overflow".into()))?;
-    let ct = data
+    let ciphertext = data
         .get(idx..ct_end)
-        .ok_or_else(|| CryptError::Format("missing ciphertext bytes".into()))?
-        .to_vec();
+        .ok_or_else(|| CryptError::Format("missing ciphertext bytes".into()))?;
     idx = ct_end;
 
     if idx != data.len() {
         return Err(CryptError::Format("unexpected trailing bytes in encrypted blob".into()));
     }
 
-    Ok(VersionedEncryptedBlob {
+    Ok(VersionedEncryptedBlobRef {
         version,
-        blob: EncryptedBlob { mem_kib, t_cost, p_cost, salt, nonce, aad, ciphertext: ct },
+        blob: EncryptedBlobRef { mem_kib, t_cost, p_cost, salt, nonce, aad, ciphertext },
     })
 }
 
@@ -456,6 +532,15 @@ pub struct UnpackedPubencV2 {
     pub ciphertext: Vec<u8>,
 }
 
+/// 零拷贝切片视图：解析后的 SCFv2 文件外层数据（借用输入切片，避免解密时深拷贝整份密文）
+#[derive(Debug)]
+pub struct UnpackedPubencV2Ref<'a> {
+    pub ephemeral_pub: [u8; 32],
+    pub nonce: [u8; 24],
+    pub aad: &'a [u8],
+    pub ciphertext: &'a [u8],
+}
+
 /// 为 SCFv2 派生与临时公钥和接收者公钥绑定的对称 AEAD 密钥
 pub fn derive_pubenc_v2_symmetric_key(
     shared_secret: &[u8; 32],
@@ -591,6 +676,27 @@ pub fn unpack_pubenc_v2_inner_payload(
     Ok((&inner[idx..pt_end], signature))
 }
 
+pub(crate) fn encode_pubenc_v2_header(
+    ephemeral_pub: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    ciphertext_len: usize,
+) -> Result<Vec<u8>, CryptError> {
+    let aad_len = u16::try_from(aad.len())
+        .map_err(|_| CryptError::Format("AAD length exceeds maximum of 65535 bytes".into()))?;
+
+    let header_len = 5 + 1 + 32 + 24 + 2 + aad.len() + 8;
+    let mut out = Vec::with_capacity(header_len);
+    out.extend_from_slice(PUBENC_V2_MAGIC);
+    out.push(0x00);
+    out.extend_from_slice(ephemeral_pub);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&aad_len.to_be_bytes());
+    out.extend_from_slice(aad);
+    out.extend_from_slice(&(ciphertext_len as u64).to_be_bytes());
+    Ok(out)
+}
+
 /// 打包 SCFv2 外层容器（flags 恒为 0x00，绝不在外层暴露签名存在性、签名者公钥或未填充大小）
 /// 格式: MAGIC("SCFv2",5) + flags(1, 0x00) + ephemeral_pub(32) + nonce(24) + aad_len(2) + aad + ct_len(8) + ct
 pub fn pack_pubenc_v2_blob(
@@ -599,23 +705,25 @@ pub fn pack_pubenc_v2_blob(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, CryptError> {
-    let aad_len = u16::try_from(aad.len())
-        .map_err(|_| CryptError::Format("AAD length exceeds maximum of 65535 bytes".into()))?;
-
-    let mut out = Vec::new();
-    out.extend_from_slice(PUBENC_V2_MAGIC);
-    out.push(0x00);
-    out.extend_from_slice(ephemeral_pub);
-    out.extend_from_slice(nonce);
-    out.extend_from_slice(&aad_len.to_be_bytes());
-    out.extend_from_slice(aad);
-    out.extend_from_slice(&(ciphertext.len() as u64).to_be_bytes());
+    let mut out = encode_pubenc_v2_header(ephemeral_pub, nonce, aad, ciphertext.len())?;
+    out.reserve_exact(ciphertext.len());
     out.extend_from_slice(ciphertext);
     Ok(out)
 }
 
 /// 解析 SCFv2 外层容器
 pub fn unpack_pubenc_v2_blob(data: &[u8]) -> Result<UnpackedPubencV2, CryptError> {
+    let v = unpack_pubenc_v2_blob_ref(data)?;
+    Ok(UnpackedPubencV2 {
+        ephemeral_pub: v.ephemeral_pub,
+        nonce: v.nonce,
+        aad: v.aad.to_vec(),
+        ciphertext: v.ciphertext.to_vec(),
+    })
+}
+
+/// 零拷贝解析 SCFv2 外层容器（aad 与 ciphertext 直接借用自 `data`）
+pub fn unpack_pubenc_v2_blob_ref(data: &[u8]) -> Result<UnpackedPubencV2Ref<'_>, CryptError> {
     let mut idx = 0usize;
 
     let magic_slice = data
@@ -652,7 +760,7 @@ pub fn unpack_pubenc_v2_blob(data: &[u8]) -> Result<UnpackedPubencV2, CryptError
         idx.checked_add(24).ok_or_else(|| CryptError::Format("nonce offset overflow".into()))?;
     let nonce_slice =
         data.get(idx..nonce_end).ok_or_else(|| CryptError::Format("missing nonce".into()))?;
-    let mut nonce = [0u8; 24];
+    let mut nonce = [u8::default(); 24];
     nonce.copy_from_slice(nonce_slice);
     idx = nonce_end;
 
@@ -666,10 +774,8 @@ pub fn unpack_pubenc_v2_blob(data: &[u8]) -> Result<UnpackedPubencV2, CryptError
     idx = aad_len_end;
     let aad_end =
         idx.checked_add(aad_len).ok_or_else(|| CryptError::Format("AAD length overflow".into()))?;
-    let aad = data
-        .get(idx..aad_end)
-        .ok_or_else(|| CryptError::Format("missing AAD bytes".into()))?
-        .to_vec();
+    let aad =
+        data.get(idx..aad_end).ok_or_else(|| CryptError::Format("missing AAD bytes".into()))?;
     idx = aad_end;
 
     let ct_len_end = idx
@@ -700,15 +806,14 @@ pub fn unpack_pubenc_v2_blob(data: &[u8]) -> Result<UnpackedPubencV2, CryptError
         .ok_or_else(|| CryptError::Format("ciphertext length overflow".into()))?;
     let ciphertext = data
         .get(idx..ct_end)
-        .ok_or_else(|| CryptError::Format("missing ciphertext bytes".into()))?
-        .to_vec();
+        .ok_or_else(|| CryptError::Format("missing ciphertext bytes".into()))?;
     idx = ct_end;
 
     if idx != data.len() {
         return Err(CryptError::Format("unexpected trailing bytes in pubenc blob".into()));
     }
 
-    Ok(UnpackedPubencV2 { ephemeral_pub, nonce, aad, ciphertext })
+    Ok(UnpackedPubencV2Ref { ephemeral_pub, nonce, aad, ciphertext })
 }
 
 #[cfg(test)]
@@ -1119,5 +1224,41 @@ mod tests {
         sig.zeroize();
         assert_eq!(sig.verifying_key, [0u8; 32]);
         assert_eq!(sig.signature, [0u8; 64]);
+    }
+
+    #[test]
+    fn unpack_zero_copy_views_short_ciphertext_and_argon2_validation() {
+        let salt = [0x11u8; SALT_LEN];
+        let nonce = [0x22u8; XNONCE_LEN];
+        let ct = [0x33u8; 32];
+        let packed =
+            pack_encrypted_blob_v2(256, 1, 1, &salt, &nonce, b"type=file|v=2", &ct).unwrap();
+        let view = unpack_encrypted_blob_any_ref(&packed).unwrap();
+        let ct_offset = packed.len() - ct.len();
+        assert!(
+            std::ptr::eq(view.blob.ciphertext.as_ptr(), packed[ct_offset..].as_ptr()),
+            "SGPG slice unpack must borrow ciphertext directly without allocating"
+        );
+
+        let eph = [0x44u8; 32];
+        let pub_packed = pack_pubenc_v2_blob(&eph, &nonce, b"v=2|ephemeral_pub=00", &ct).unwrap();
+        let pub_view = unpack_pubenc_v2_blob_ref(&pub_packed).unwrap();
+        let pub_ct_offset = pub_packed.len() - ct.len();
+        assert!(
+            std::ptr::eq(pub_view.ciphertext.as_ptr(), pub_packed[pub_ct_offset..].as_ptr()),
+            "SCFv2 slice unpack must borrow ciphertext directly without allocating"
+        );
+
+        // SGPG unpack must also reject ciphertexts shorter than 16-byte Poly1305 tag
+        let too_short =
+            pack_encrypted_blob_v2(256, 1, 1, &salt, &nonce, b"type=file|v=2", &[0xAAu8; 15])
+                .unwrap();
+        assert!(unpack_encrypted_blob_any(&too_short).is_err());
+
+        assert!(validate_argon2_params(256, 1, 1).is_ok());
+        assert!(validate_argon2_params(MIN_ARGON_M_COST_KIB - 1, 1, 1).is_err());
+        assert!(validate_argon2_params(MAX_ARGON_M_COST_KIB + 1, 1, 1).is_err());
+        assert!(validate_argon2_params(256, 0, 1).is_err());
+        assert!(validate_argon2_params(256, 1, MAX_ARGON_P_COST + 1).is_err());
     }
 }

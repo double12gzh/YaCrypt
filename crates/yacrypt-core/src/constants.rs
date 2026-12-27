@@ -22,3 +22,7 @@ pub const MIN_ARGON_M_COST_KIB: u32 = 256; // 256 KiB minimum allowed
 pub const MAX_ARGON_M_COST_KIB: u32 = 1 << 18; // 256 MiB max, prevents OOM/DoS from malicious blobs
 pub const MAX_ARGON_T_COST: u32 = 16;
 pub const MAX_ARGON_P_COST: u32 = 16;
+pub const MAX_KEY_TEXT_BYTES: u64 = 64 * 1024; // 64 KiB cap for .asc public keys and bundles
+pub const MAX_KEY_BACKUP_BYTES: u64 = 256 * 1024; // 256 KiB cap for .asc.enc private key backups & labels.tsv
+pub const MAX_IN_MEMORY_FILE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB cap for single-shot in-memory plaintext encryption
+pub const MAX_IN_MEMORY_CONTAINER_BYTES: u64 = MAX_IN_MEMORY_FILE_BYTES + 64 * 1024 * 1024; // 576 MiB cap for padded single-shot encrypted containers

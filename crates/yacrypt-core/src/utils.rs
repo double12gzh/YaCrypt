@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs, io,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -61,6 +61,15 @@ pub fn write_file_strict(path: &Path, data: &[u8]) -> io::Result<()> {
 /// - `force = false` 时使用 `create_new(true)` 防止静默覆盖既有文件
 /// - `force = true` 时允许覆盖普通文件：先对 fd 执行 `fchmod(0o600)` 收紧权限，再截断写入
 pub fn write_file_strict_with_options(path: &Path, data: &[u8], force: bool) -> io::Result<()> {
+    write_file_slices_strict_with_options(path, &[data], force)
+}
+
+/// 以严格权限分段顺序写入文件（0o600），避免在打包容器头与大密文体时额外拷贝整块密文内存
+pub fn write_file_slices_strict_with_options(
+    path: &Path,
+    slices: &[&[u8]],
+    force: bool,
+) -> io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -102,8 +111,96 @@ pub fn write_file_strict_with_options(path: &Path, data: &[u8], force: bool) -> 
         // 权限收紧之后再截断，避免旧内容与新内容在错误权限下的混写窗口
         f.set_len(0)?;
     }
-    f.write_all(data)?;
+    for chunk in slices {
+        f.write_all(chunk)?;
+    }
     f.sync_all()?; // 确保数据写入磁盘
+    Ok(())
+}
+
+/// 同目录 `0o600` 临时文件 + `sync_all` + `rename` 原子替换（默认允许替换既有普通文件，绝不跟随或覆盖符号链接）
+pub fn write_file_atomic_strict(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_file_atomic_strict_with_options(path, data, true)
+}
+
+/// 同目录 `0o600` 临时文件 + `sync_all` + `rename` 原子写入/替换：
+/// - 始终拒绝符号链接与非普通文件（目录、FIFO、设备等）
+/// - 在目标同目录以 `create_new` + `O_NOFOLLOW` 创建 `0o600` 随机临时文件，写满并 `sync_all` 后原子 `rename`，最后同步父目录项
+/// - 任何错误路径均通过 RAII 守卫自动清理临时文件，保证既有目标文件不会出现半截损坏状态
+pub fn write_file_atomic_strict_with_options(
+    path: &Path,
+    data: &[u8],
+    force: bool,
+) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    struct TempCleanupGuard<'a> {
+        tmp_path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.tmp_path);
+            }
+        }
+    }
+
+    let check_existing_target = |p: &Path| -> io::Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Refusing to write to symlink: {}", p.display()),
+                ));
+            }
+            if !ft.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Refusing to write to non-regular file: {}", p.display()),
+                ));
+            }
+            if !force {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Output file already exists: {}", p.display()),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    check_existing_target(path)?;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp_path = parent.join(format!(".yacrypt_tmp_{}", hex::encode(rnd)));
+
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&tmp_path)?;
+    let mut guard = TempCleanupGuard { tmp_path: &tmp_path, armed: true };
+
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+
+    check_existing_target(path)?;
+    fs::rename(&tmp_path, path)?;
+    guard.armed = false;
+
+    if let Ok(dir_fd) = fs::File::open(parent) {
+        let _ = dir_fd.sync_all();
+    }
     Ok(())
 }
 
@@ -132,12 +229,73 @@ pub fn open_regular_file_nonblocking(
     Ok((f, meta.len()))
 }
 
+/// 以非阻塞方式读取普通文件字节，并强制限制最大字节数（拒绝目录、FIFO、设备节点及超大畸形文件触发内存耗尽）
+pub fn read_regular_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+    not_found_prefix: &str,
+) -> Result<Vec<u8>, CryptError> {
+    let (f, len) = open_regular_file_nonblocking(path, not_found_prefix)?;
+    if len > max_bytes {
+        return Err(CryptError::Format(format!(
+            "File '{}' ({} bytes) exceeds maximum allowed size ({} bytes)",
+            sanitize_for_terminal(&path.display().to_string()),
+            len,
+            max_bytes
+        )));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(CryptError::Format(format!(
+            "File '{}' exceeds maximum allowed size ({} bytes)",
+            sanitize_for_terminal(&path.display().to_string()),
+            max_bytes
+        )));
+    }
+    Ok(buf)
+}
+
+/// 以非阻塞方式读取普通 UTF-8 文本文件，并强制限制最大字节数
+pub fn read_regular_string_bounded(
+    path: &Path,
+    max_bytes: u64,
+    not_found_prefix: &str,
+) -> Result<String, CryptError> {
+    let bytes = read_regular_bytes_bounded(path, max_bytes, not_found_prefix)?;
+    String::from_utf8(bytes).map_err(|_| {
+        CryptError::Format(format!(
+            "File '{}' is not valid UTF-8 text",
+            sanitize_for_terminal(&path.display().to_string())
+        ))
+    })
+}
+
 /// 前置校验输入路径必须为可读普通文件（在提示口令与 Argon2id 派生前拦截不存在路径、目录及 FIFO/设备文件）
 pub fn preflight_check_input_file(path: &Path, not_found_prefix: &str) -> Result<(), CryptError> {
     open_regular_file_nonblocking(path, not_found_prefix).map(|_| ())
 }
 
+/// 前置校验输入普通文件且体积不超过单次内存处理上限（防止超大文件在输入口令和 Argon2id 派生后才触发内存上限报错或 OOM）
+pub fn preflight_check_input_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    not_found_prefix: &str,
+) -> Result<u64, CryptError> {
+    let (_, len) = open_regular_file_nonblocking(path, not_found_prefix)?;
+    if len > max_bytes {
+        return Err(CryptError::Format(format!(
+            "File '{}' ({} bytes) exceeds in-memory processing limit ({} bytes)",
+            sanitize_for_terminal(&path.display().to_string()),
+            len,
+            max_bytes
+        )));
+    }
+    Ok(len)
+}
+
 /// 前置输出冲突与同文件自覆盖预检（在提示口令与 Argon2id 派生之前执行）：
+/// - 校验目标父目录必须存在且为目录
 /// - 拒绝符号链接与非普通文件（目录、FIFO、设备等）
 /// - 无条件比对 `input` 与 `output` 的 Unix `(dev, ino)`，即使 `force = true` 也严禁同文件/硬链接自覆盖
 /// - 当 `!force && output` 已存在时提前返回 `AlreadyExists`
@@ -147,6 +305,26 @@ pub fn preflight_check_output_path(
     force: bool,
 ) -> Result<(), CryptError> {
     use std::os::unix::fs::MetadataExt;
+
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::metadata(parent) {
+            Ok(parent_meta) if parent_meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Output parent path is not a directory: {}", parent.display()),
+                )
+                .into());
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("Output directory does not exist: {}", parent.display()),
+                )
+                .into());
+            }
+        }
+    }
 
     if let Ok(out_meta) = fs::symlink_metadata(output) {
         let ft = out_meta.file_type();
@@ -264,20 +442,41 @@ pub fn compute_fingerprint(pubkey_bytes: &[u8]) -> String {
     hex::encode(digest.as_slice()).to_uppercase()
 }
 
-/// 解析形如 `k1=v1|k2=v2` 的 AAD 键值映射
+/// 转义外部不可信文本中的控制字符（含 ANSI / OSC 终端转义序列、换行与 C1 控制符），防止污染终端或伪造日志
+pub fn sanitize_for_terminal(s: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_control() {
+            let _ = write!(out, "\\x{:02x}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 解析形如 `k1=v1|k2=v2` 的 AAD 键值映射（严格拒绝任何控制字符与重复键）
 pub fn parse_aad_map(aad: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let s = std::str::from_utf8(aad).map_err(|_| "AAD is not valid UTF-8".to_string())?;
+    if s.chars().any(|c| c.is_control()) {
+        return Err("AAD contains forbidden control characters".into());
+    }
     let mut map = BTreeMap::new();
     if s.is_empty() {
         return Ok(map);
     }
     for part in s.split('|') {
-        let (k, v) =
-            part.split_once('=').ok_or_else(|| format!("malformed AAD entry: {}", part))?;
+        let (k, v) = part
+            .split_once('=')
+            .ok_or_else(|| format!("malformed AAD entry: {}", sanitize_for_terminal(part)))?;
         if k.is_empty() {
             return Err("empty AAD key".into());
         }
-        map.insert(k.to_string(), v.to_string());
+        if map.insert(k.to_string(), v.to_string()).is_some() {
+            return Err(format!("duplicate AAD key: {}", sanitize_for_terminal(k)));
+        }
     }
     Ok(map)
 }
@@ -508,5 +707,84 @@ mod tests {
             assert_eq!(lim.rlim_max, 0);
         }
         let _ = try_mlockall();
+    }
+
+    #[test]
+    fn write_file_atomic_strict_replaces_atomically_enforces_0600_and_leaves_no_temp_on_error() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().join(format!("yacrypt_atomic_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("labels.tsv");
+        write_file_atomic_strict_with_options(&target, b"v1\n", false).unwrap();
+        let meta1 = fs::metadata(&target).unwrap();
+        assert_eq!(meta1.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"v1\n");
+
+        // force=false refuses overwrite and cleans up any temp file
+        assert!(write_file_atomic_strict_with_options(&target, b"v2\n", false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"v1\n");
+
+        // force=true atomically swaps via rename (new inode, 0600 even if old file was 0644)
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        write_file_atomic_strict(&target, b"v2_atomic\n").unwrap();
+        let meta2 = fs::metadata(&target).unwrap();
+        assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
+        assert_ne!(meta1.ino(), meta2.ino(), "atomic write must replace via new inode rename");
+        assert_eq!(fs::read(&target).unwrap(), b"v2_atomic\n");
+
+        // Refuses symlink target and leaves zero temporary files behind
+        let sym = dir.join("sym_labels.tsv");
+        std::os::unix::fs::symlink(&target, &sym).unwrap();
+        assert!(write_file_atomic_strict(&sym, b"hijack").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"v2_atomic\n");
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".yacrypt_tmp_"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover temp files: {:?}", leftover_tmps);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_reads_control_char_aad_rejection_and_output_parent_preflight() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_bounded_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("oversized.asc");
+        fs::write(&big, vec![b'A'; 70 * 1024]).unwrap();
+        assert!(read_regular_bytes_bounded(&big, 64 * 1024, "Key not found").is_err());
+        assert!(read_regular_string_bounded(&big, 64 * 1024, "Key not found").is_err());
+
+        let small = dir.join("ok.asc");
+        fs::write(&small, b"hello").unwrap();
+        assert_eq!(read_regular_string_bounded(&small, 64 * 1024, "Not found").unwrap(), "hello");
+
+        // parse_aad_map rejects ANSI/OSC control characters AND duplicate keys, with sanitized errors
+        let err_ctrl = parse_aad_map(b"type=file\x1b]52;c;evil\x07|v=2").unwrap_err();
+        assert!(!err_ctrl.chars().any(|c| c.is_control()));
+        let err_malformed_ctrl = parse_aad_map(b"malformed_\x1b[31mred").unwrap_err();
+        assert!(!err_malformed_ctrl.chars().any(|c| c.is_control()));
+        assert!(parse_aad_map(b"type=ed25519|fp=ABCD|type=file").is_err());
+
+        let sanitized = sanitize_for_terminal("bad\x1b]52;c;pwn\x07\nline");
+        assert!(!sanitized.chars().any(|c| c.is_control()));
+
+        // preflight_check_output_path rejects missing parent directory and file-as-parent
+        assert!(preflight_check_output_path(
+            None,
+            &dir.join("missing_parent").join("out.pubenc"),
+            false
+        )
+        .is_err());
+        assert!(preflight_check_output_path(None, &small.join("out.pubenc"), false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

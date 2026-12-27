@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use yacrypt_core::{
-    constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH},
+    constants::{
+        MAX_IN_MEMORY_CONTAINER_BYTES, MAX_IN_MEMORY_FILE_BYTES, MAX_KEY_BACKUP_BYTES,
+        MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH,
+    },
     file_ops::{
         decrypt_file_symmetric, encrypt_file_symmetric, encrypt_file_with_key_in_dir,
         preflight_validate_recipient_pubkey,
@@ -21,7 +24,8 @@ use yacrypt_core::{
     password::generate_strong_password,
     utils::{
         default_decrypt_output_path, default_der_output_path, default_pubenc_output_path,
-        default_symmetric_output_path, preflight_check_input_file, preflight_check_output_path,
+        default_symmetric_output_path, preflight_check_input_file_bounded,
+        preflight_check_output_path, sanitize_for_terminal,
     },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
@@ -308,7 +312,7 @@ pub fn cmd_inspect_file(
     let info = inspect_file(path)?;
     let keyring = scan_keystore(keystore_dir).unwrap_or_default();
 
-    println!("🔍 File Inspection: {}", path.display());
+    println!("🔍 File Inspection: {}", sanitize_for_terminal(&path.display().to_string()));
     println!("========================================");
     match info {
         InspectedFile::Pubenc(p) => {
@@ -328,11 +332,15 @@ pub fn cmd_inspect_file(
             );
         }
         InspectedFile::Sgpg(s) => {
+            let other_sanitized;
             let kind_desc = match s.blob_type.as_deref() {
                 Some("file") => "Symmetric Password-Encrypted File (type=file)",
                 Some("ed25519") => "Encrypted Ed25519 Signing Private Key Backup (type=ed25519)",
                 Some("x25519") => "Encrypted X25519 Decryption Private Key Backup (type=x25519)",
-                Some(other) => other,
+                Some(other) => {
+                    other_sanitized = sanitize_for_terminal(other);
+                    other_sanitized.as_str()
+                }
                 None => "Unknown SGPG payload",
             };
             println!(
@@ -615,7 +623,11 @@ fn resolve_optional_signing_key(
         }
         Some(sk_arg) => {
             let sk_path = resolve_signing_key_arg(keystore_dir, sk_arg)?;
-            preflight_check_input_file(&sk_path, "Signing key file not found")?;
+            preflight_check_input_file_bounded(
+                &sk_path,
+                MAX_KEY_BACKUP_BYTES,
+                "Signing key file not found",
+            )?;
             Ok(Some(sk_path))
         }
     }
@@ -646,7 +658,11 @@ pub fn cmd_decrypt_backup(
         }
     };
 
-    preflight_check_input_file(&enc_path, "Encrypted file not found")?;
+    preflight_check_input_file_bounded(
+        &enc_path,
+        MAX_KEY_BACKUP_BYTES,
+        "Encrypted file not found",
+    )?;
     match inspect_file(&enc_path)? {
         InspectedFile::Sgpg(s) => match s.blob_type.as_deref() {
             Some("ed25519") => {}
@@ -694,7 +710,7 @@ pub fn cmd_encrypt_file_with_key_cli(
     sign_key: Option<&str>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    preflight_check_input_file(input, "Input file not found")?;
+    preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
 
     let pub_key_path = match public_key.filter(|s| !s.trim().is_empty()) {
         Some(arg) => resolve_recipient_key_arg(keystore_dir, arg)?,
@@ -759,7 +775,7 @@ pub fn cmd_encrypt_workflow(
     write_instructions: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    preflight_check_input_file(input, "Input file not found")?;
+    preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
 
     if symmetric {
         let planned_out = match output {
@@ -945,7 +961,11 @@ pub fn cmd_decrypt_workflow(
     symmetric: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    preflight_check_input_file(input, "Encrypted file not found")?;
+    preflight_check_input_file_bounded(
+        input,
+        MAX_IN_MEMORY_CONTAINER_BYTES,
+        "Encrypted file not found",
+    )?;
 
     // 前置流式头部与 AAD 完整性自检：格式错误、非加密文件或 M-1 签名剥离在选钥/输口令之前直接报错
     let inspected = inspect_file(input)?;
@@ -1027,7 +1047,11 @@ pub fn cmd_decrypt_workflow(
         }
     };
 
-    preflight_check_input_file(&priv_key, "Private key file not found")?;
+    preflight_check_input_file_bounded(
+        &priv_key,
+        MAX_KEY_BACKUP_BYTES,
+        "Private key file not found",
+    )?;
 
     let planned_out = match output {
         Some(p) => p.to_path_buf(),

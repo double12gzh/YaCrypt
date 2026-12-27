@@ -5,24 +5,22 @@
 [keystore.rs](../../crates/yacrypt-core/src/keystore.rs) 的 `generate_and_store_keys_in_dir` /
 `generate_and_store_keys_with_label` 生成 Ed25519 / X25519 密钥，`scan_keystore` 列出配对、完备状态与本地别名；
 `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
-（`--force` 导入时亦禁止将本地已有私钥配对的 `x25519_public_<FP>.asc` 覆盖为不匹配的 X25519 公钥）；
-`change_keypair_password` 使用新随机 salt/nonce 同步轮换两把私钥备份口令。
+（`--force` 导入时若本地存在任一私钥备份，强制以非阻塞有界方式读取并校验既有 `x25519_public_<FP>.asc`，若缺失、不可读、Base64 损坏或公钥字节不一致均 Fail-Closed 拒绝覆盖）；
+`change_keypair_password` 使用新随机 salt/nonce 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
 `resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` >
 `$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录（仅无 `HOME` 时兜底 `keystore`，绝不隐式优先读取当前工作目录 `./keystore` 防信任锚投毒）；`ensure_keystore_dir` 拒绝符号链接目录并以 `0700` 创建/收紧 `.yacrypt` 与 `keystore`。
 裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配，不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止 `.`、`..`、前导 `-` 与 `.asc`/`.enc` 后缀。
 本地密钥别名仅保存在 `keystore/labels.tsv`（`0600`，自动过滤已删除密钥的孤立条目），严守 M-3 绝不写入密文、AAD 或导出的公钥包。
-[utils.rs](../../crates/yacrypt-core/src/utils.rs) 的 `open_regular_file_nonblocking`、`preflight_check_output_path` 与
-`write_file_strict_with_options` 统一检查普通文件输入与敏感输出；调用者负责决定路径与 `force`。
+[utils.rs](../../crates/yacrypt-core/src/utils.rs) 的 `open_regular_file_nonblocking`、`read_regular_bytes_bounded` / `read_regular_string_bounded`、
+`preflight_check_output_path`、`write_file_strict_with_options` 与 `write_file_atomic_strict_with_options` 统一检查有界普通文件输入与敏感输出；调用者负责决定路径与 `force`。
 
 ## 当前写入语义
 
-`preflight_check_output_path` 在提示口令与 Argon2id 派生前检查符号链接/非普通文件、无条件拒绝
+`preflight_check_output_path` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录、拒绝符号链接/非普通文件、无条件拒绝
 `input` 与 `output` 相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝），并在 `!force`
 时提前拦截既有目标文件。
-落盘阶段默认 `create_new` 拒绝覆盖；force 模式打开目标后设置 0600，先截断再写入并 `sync_all`。
-入口检查符号链接/非普通文件，open 使用 O_NOFOLLOW / O_NONBLOCK，随后检查已打开的 fd。
-这些措施不等于所有路径竞态均被消除，也不提供崩溃原子替换：写入/同步中途失败时可能
-留下新建的部分文件，force 模式可能已破坏旧内容。更强保证属于单独设计任务。
+普通加密/解密结果输出默认通过 `write_file_slices_strict_with_options` 使用 `create_new` 拒绝覆盖（`force` 模式打开目标后 `fchmod(0600)`、截断再分段写入并 `sync_all`，不承诺跨进程崩溃原子替换）；
+密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件、`sync_all` 后原子 `rename` 并同步父目录，异常路径由 RAII 守卫清理临时文件，防止中断损坏既有密钥环文件。
 
 密钥目录（含新建的 `~/.yacrypt`）设置 0700，敏感输出与 `labels.tsv` 设置 0600。内存秘密通过
 Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MAC 状态、KDF/AEAD 返回值及预分配 `MAX_PASSWORD_LENGTH` 容量的 TUI 口令缓冲）以及 `RLIMIT_CORE=0` 防核心转储处理；仅凭磁盘权限测试不能证明内存已完全清零。
