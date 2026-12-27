@@ -438,28 +438,29 @@ impl TuiApp {
         self.pw_plain_copy_mode = false;
     }
 
-    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符，避免粘贴换行提前误提交半截口令或触发随机快捷键
+    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符，避免粘贴换行提前误提交半截口令或触发随机快捷键。
+    /// 全路径直接流式迭代字符并写入预分配 `Zeroizing<String>` 或目标字段，严禁在堆上分配未清零的临时明文副本。
     pub fn handle_paste_event(&mut self, pasted: &str) {
-        let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
-        if clean.is_empty() {
+        let mut filtered = pasted.chars().filter(|c| !c.is_control()).peekable();
+        if filtered.peek().is_none() {
             return;
         }
 
         match &self.modal {
             ModalState::PasswordPrompt { .. } => {
-                for c in clean.chars() {
+                for c in filtered {
                     push_secret_char(&mut self.password_buf, c);
                 }
                 self.modal_error = None;
             }
             ModalState::SymmetricPassword { focus_field } => {
                 if *focus_field == 0 {
-                    for c in clean.chars() {
+                    for c in filtered {
                         push_secret_char(&mut self.password_buf, c);
                     }
                     self.modal_error = None;
                 } else if *focus_field == 1 {
-                    for c in clean.chars() {
+                    for c in filtered {
                         push_secret_char(&mut self.confirm_buf, c);
                     }
                     self.modal_error = None;
@@ -467,12 +468,12 @@ impl TuiApp {
             }
             ModalState::NewKeypair { auto_generate: false, focus_field, .. } => {
                 if *focus_field == 1 {
-                    for c in clean.chars() {
+                    for c in filtered {
                         push_secret_char(&mut self.password_buf, c);
                     }
                     self.modal_error = None;
                 } else if *focus_field == 2 {
-                    for c in clean.chars() {
+                    for c in filtered {
                         push_secret_char(&mut self.confirm_buf, c);
                     }
                     self.modal_error = None;
@@ -480,19 +481,19 @@ impl TuiApp {
             }
             ModalState::ChangeKeyPassword { focus_field, .. } => match *focus_field {
                 0 => {
-                    for c in clean.chars() {
+                    for c in filtered {
                         push_secret_char(&mut self.old_password_buf, c);
                     }
                     self.modal_error = None;
                 }
                 1 => {
-                    for c in clean.chars() {
+                    for c in filtered {
                         push_secret_char(&mut self.password_buf, c);
                     }
                     self.modal_error = None;
                 }
                 2 => {
-                    for c in clean.chars() {
+                    for c in filtered {
                         push_secret_char(&mut self.confirm_buf, c);
                     }
                     self.modal_error = None;
@@ -500,26 +501,26 @@ impl TuiApp {
                 _ => {}
             },
             ModalState::SetKeyLabel { .. } => {
-                self.label_input_buf.push_str(&clean);
+                self.label_input_buf.extend(filtered);
                 self.modal_error = None;
             }
             ModalState::None => match self.active_tab {
                 ActiveTab::Encrypt => match self.enc_focus {
-                    0 => self.enc_input_path.push_str(&clean),
-                    1 => self.enc_output_path.push_str(&clean),
+                    0 => self.enc_input_path.extend(filtered),
+                    1 => self.enc_output_path.extend(filtered),
                     3 => {
                         self.enc_key_choice = self.external_recipient_choice_idx();
-                        self.enc_external_pub_path.push_str(&clean);
+                        self.enc_external_pub_path.extend(filtered);
                     }
                     _ => {}
                 },
                 ActiveTab::Decrypt => match self.dec_focus {
                     0 => {
-                        self.dec_input_path.push_str(&clean);
+                        self.dec_input_path.extend(filtered);
                         self.update_decrypt_inspection();
                     }
-                    1 => self.dec_output_path.push_str(&clean),
-                    3 => self.dec_signer_arg.push_str(&clean),
+                    1 => self.dec_output_path.extend(filtered),
+                    3 => self.dec_signer_arg.extend(filtered),
                     _ => {}
                 },
                 ActiveTab::Keyring | ActiveTab::Password => {}
@@ -4079,6 +4080,51 @@ mod tests {
         app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.pw_plain_copy_mode);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paste_into_secret_modals_streams_without_reallocation_and_ignores_control_only() {
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_tui_paste_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = TuiApp::new(dir.clone());
+        let pw_ptr = app.password_buf.as_ptr();
+        let confirm_ptr = app.confirm_buf.as_ptr();
+        let old_ptr = app.old_password_buf.as_ptr();
+
+        // Control-only paste must leave existing modal_error untouched
+        app.modal = ModalState::PasswordPrompt {
+            title: "Unlock".into(),
+            action: PasswordAction::DecryptSymmetricFile,
+        };
+        app.modal_error = Some("keep-me".into());
+        app.handle_paste_event("\r\n\t\x1b");
+        assert!(app.password_buf.is_empty());
+        assert_eq!(app.modal_error.as_deref(), Some("keep-me"));
+
+        // Oversized paste across all three secret buffers must cap at MAX_PASSWORD_LENGTH without reallocation
+        let oversized = format!("A\r\n{}\x1bZ", "x".repeat(MAX_PASSWORD_LENGTH + 64));
+        app.handle_paste_event(&oversized);
+        assert_eq!(app.password_buf.len(), MAX_PASSWORD_LENGTH);
+        assert_eq!(app.password_buf.as_ptr(), pw_ptr);
+        assert!(app.modal_error.is_none());
+
+        app.modal = ModalState::ChangeKeyPassword {
+            fingerprint: "FP".into(),
+            display_name: "FP".into(),
+            focus_field: 0,
+        };
+        app.handle_paste_event("old\r\n-pass\t1");
+        assert_eq!(app.old_password_buf.as_str(), "old-pass1");
+        assert_eq!(app.old_password_buf.as_ptr(), old_ptr);
+
+        app.modal = ModalState::SymmetricPassword { focus_field: 1 };
+        app.handle_paste_event("confirm\n-pw\x07!");
+        assert_eq!(app.confirm_buf.as_str(), "confirm-pw!");
+        assert_eq!(app.confirm_buf.as_ptr(), confirm_ptr);
+
+        app.clear_secret_buffers();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

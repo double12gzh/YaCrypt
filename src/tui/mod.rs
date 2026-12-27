@@ -17,6 +17,7 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
+use zeroize::Zeroize;
 
 type PanicHookBox = Box<dyn Fn(&PanicHookInfo<'_>) + Sync + Send + 'static>;
 
@@ -121,6 +122,25 @@ pub fn run(keystore_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     loop_res
 }
 
+/// 将终端粘贴事件转发给状态机，并通过 RAII 守卫在返回或异常展开时立即擦除事件缓冲，避免口令明文残留堆内存
+fn dispatch_paste_event(app: &mut TuiApp, pasted: &mut String) {
+    struct ZeroizeOnDrop<'a>(&'a mut String);
+    impl Drop for ZeroizeOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.zeroize();
+        }
+    }
+    let guard = ZeroizeOnDrop(pasted);
+    app.handle_paste_event(guard.0.as_str());
+}
+
+/// 擦除在耗时操作排空期间丢弃的粘贴事件内容，防止阻塞期间误粘贴的口令残留堆内存
+fn zeroize_discarded_event(ev: &mut Event) {
+    if let Event::Paste(pasted) = ev {
+        pasted.zeroize();
+    }
+}
+
 fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
@@ -144,12 +164,13 @@ fn run_event_loop(
                     // 耗时密码学运算完成后排空阻塞期间积压的按键，防止误关闭一次性备份口令或结果摘要弹窗
                     if app.take_drain_events_flag() {
                         while event::poll(Duration::ZERO)? {
-                            let _ = event::read()?;
+                            let mut ev = event::read()?;
+                            zeroize_discarded_event(&mut ev);
                         }
                     }
                 }
-                Event::Paste(pasted) => {
-                    app.handle_paste_event(&pasted);
+                Event::Paste(mut pasted) => {
+                    dispatch_paste_event(app, &mut pasted);
                     needs_redraw = true;
                 }
                 Event::Resize(_, _) => {
@@ -256,5 +277,34 @@ mod tests {
             *log.borrow(),
             RecordedCalls { enable_raw: 1, disable_raw: 1, enter_alt: 1, leave_alt: 1 }
         );
+    }
+
+    #[test]
+    fn paste_dispatch_and_discard_zeroize_event_buffers() {
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_tui_paste_zero_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = TuiApp::new(dir.clone());
+        app.modal = app::ModalState::PasswordPrompt {
+            title: "Unlock".into(),
+            action: app::PasswordAction::DecryptSymmetricFile,
+        };
+
+        let mut pasted = String::from("Paste-Secret-99!\r\n");
+        dispatch_paste_event(&mut app, &mut pasted);
+        assert_eq!(app.password_buf.as_str(), "Paste-Secret-99!");
+        assert!(
+            pasted.is_empty(),
+            "pasted buffer must be zeroized/cleared immediately after dispatch"
+        );
+
+        let mut queued = Event::Paste(String::from("Queued-During-Busy-Secret!\n"));
+        zeroize_discarded_event(&mut queued);
+        match queued {
+            Event::Paste(s) => assert!(s.is_empty(), "discarded paste event must be zeroized"),
+            other => panic!("unexpected event variant: {:?}", other),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

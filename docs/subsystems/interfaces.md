@@ -22,7 +22,7 @@ TUI 的 [app.rs](../../src/tui/app.rs) 管理 4 个标签页、弹窗、口令�
 - `[1] Keyring` 与文件浏览器均按视口实际高度切片滚动，保证选中项始终可见，文件浏览器与 `Tab` 补全支持跟随指向普通文件/目录的符号链接并在输出路径浏览器支持按空格选定目录前缀；耗时密码学与大文件加解密前先绘制进度遮罩并在返回后排空积压按键；输错口令立即清零旧缓冲并保留弹窗供重试；路径栏未进入编辑态时防单次误触 `'q'` 直接闪退。
 [tui_viewport.rs](../../tests/tui_viewport.rs) 固化 80×12 等窄小窗口与长 Unicode 路径/名称测试。
 
-[tui/mod.rs](../../src/tui/mod.rs) 开启 `EnableBracketedPaste`（剥离控制符安全粘贴至口令与路径框）、支持 `KeyEventKind::Repeat` 并采用事件驱动重绘，使用 `TerminalSessionGuard`（RAII `Drop` 及同序 Panic Hook）按已成功进入的状态逆序恢复
+[tui/mod.rs](../../src/tui/mod.rs) 开启 `EnableBracketedPaste`（流式剥离控制符写入口令与路径框，无未清零中间堆副本，并在事件分发与排空丢弃时经 RAII/`Zeroize` 立即擦除粘贴缓冲）、支持 `KeyEventKind::Repeat` 并采用事件驱动重绘，使用 `TerminalSessionGuard`（RAII `Drop` 及同序 Panic Hook）按已成功进入的状态逆序恢复
 Bracketed Paste、Alternate Screen、光标可见性、Raw Mode 与 Panic Hook，并通过注入式 `TerminalLifecycleOps` 单测验证初始化半途失败回滚。
 
 验收：单测验证状态、恢复守卫与无头绘制，[cli_e2e.rs](../../tests/cli_e2e.rs) 使用 PTY 驱动口令交互与补全语法校验。
