@@ -70,7 +70,7 @@ pub fn write_file_slices_strict_with_options(
     slices: &[&[u8]],
     force: bool,
 ) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     if let Ok(meta) = fs::symlink_metadata(path) {
         let ft = meta.file_type();
@@ -86,11 +86,21 @@ pub fn write_file_slices_strict_with_options(
                 format!("Refusing to write to non-regular file: {}", path.display()),
             ));
         }
+        if force && meta.nlink() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to overwrite file with multiple hard links (nlink={}): {}",
+                    meta.nlink(),
+                    path.display()
+                ),
+            ));
+        }
     }
 
     let mut opts = fs::OpenOptions::new();
     // O_NOFOLLOW 阻断符号链接；O_NONBLOCK 保证万一检查与 open 之间路径被替换为 FIFO，
-    // open 也不会永久阻塞，随后还会基于已打开的 fd 复核文件类型。
+    // open 也不会永久阻塞，随后还会基于已打开的 fd 复核文件类型与硬链接数。
     opts.write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     if force {
         opts.create(true);
@@ -99,10 +109,21 @@ pub fn write_file_slices_strict_with_options(
     }
 
     let mut f = opts.open(path)?;
-    if !f.metadata()?.file_type().is_file() {
+    let fd_meta = f.metadata()?;
+    if !fd_meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Refusing to write to non-regular file: {}", path.display()),
+        ));
+    }
+    if force && fd_meta.nlink() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing to overwrite file with multiple hard links (nlink={}): {}",
+                fd_meta.nlink(),
+                path.display()
+            ),
         ));
     }
     // 对已打开的文件描述符显式执行 fchmod(0o600)，确保覆盖既有 0644 文件时权限也被收紧为 0600
@@ -194,9 +215,25 @@ pub fn write_file_atomic_strict_with_options(
     f.sync_all()?;
     drop(f);
 
-    check_existing_target(path)?;
-    fs::rename(&tmp_path, path)?;
-    guard.armed = false;
+    if force {
+        check_existing_target(path)?;
+        fs::rename(&tmp_path, path)?;
+        guard.armed = false;
+    } else {
+        // POSIX link(2) 提供内核级原子非覆盖发布语义，彻底消除检查后 rename 的并发覆写 TOCTOU 窗口
+        fs::hard_link(&tmp_path, path).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Output file already exists: {}", path.display()),
+                )
+            } else {
+                e
+            }
+        })?;
+        let _ = fs::remove_file(&tmp_path);
+        guard.armed = false;
+    }
 
     if let Ok(dir_fd) = fs::File::open(parent) {
         let _ = dir_fd.sync_all();
@@ -361,6 +398,17 @@ pub fn preflight_check_output_path(
                 io::ErrorKind::AlreadyExists,
                 format!(
                     "Output file already exists: {} (use --force to overwrite)",
+                    output.display()
+                ),
+            )
+            .into());
+        }
+        if out_meta.nlink() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to overwrite file with multiple hard links (nlink={}): {}",
+                    out_meta.nlink(),
                     output.display()
                 ),
             )
@@ -784,6 +832,66 @@ mod tests {
         )
         .is_err());
         assert!(preflight_check_output_path(None, &small.join("out.pubenc"), false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_strict_rejects_multi_hardlink_on_force_and_atomic_preserves_hardlink_sibling() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_hardlink_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("target.bin");
+        let sibling = dir.join("sibling.bin");
+        fs::write(&target, b"shared-hardlink-content").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::hard_link(&target, &sibling).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().nlink(), 2);
+
+        // 1. Preflight and direct in-place force write MUST refuse nlink > 1 without truncating or chmodding
+        let pre_err = preflight_check_output_path(None, &target, true).unwrap_err();
+        assert!(
+            pre_err.to_string().to_lowercase().contains("hard link"),
+            "unexpected preflight error: {}",
+            pre_err
+        );
+
+        let write_err = write_file_strict_with_options(&target, b"clobber", true).unwrap_err();
+        assert_eq!(write_err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&target).unwrap(), b"shared-hardlink-content");
+        assert_eq!(fs::read(&sibling).unwrap(), b"shared-hardlink-content");
+        assert_eq!(
+            fs::metadata(&sibling).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "refused hardlinked file must not have its permissions mutated"
+        );
+
+        // 2. Atomic force=false creates via hard_link without overwriting existing target, leaving zero temps
+        let fresh = dir.join("fresh_atomic.bin");
+        write_file_atomic_strict_with_options(&fresh, b"v1", false).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"v1");
+        assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        let dup_err = write_file_atomic_strict_with_options(&fresh, b"v2", false).unwrap_err();
+        assert_eq!(dup_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&fresh).unwrap(), b"v1");
+
+        // 3. Atomic force=true swaps via new-inode rename, leaving hardlink sibling completely intact
+        write_file_atomic_strict_with_options(&target, b"new-inode-data", true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-inode-data");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&sibling).unwrap(), b"shared-hardlink-content");
+        assert_eq!(fs::metadata(&sibling).unwrap().permissions().mode() & 0o777, 0o644);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".yacrypt_tmp_"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover temp files: {:?}", leftover_tmps);
 
         let _ = fs::remove_dir_all(&dir);
     }

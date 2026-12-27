@@ -17,10 +17,10 @@
 ## 当前写入语义
 
 `preflight_check_output_path` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录、拒绝符号链接/非普通文件、无条件拒绝
-`input` 与 `output` 相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝），并在 `!force`
+`input` 与 `output` 相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝）、在 `force=true` 遇多硬链接目标（`nlink > 1`）时拒绝原地覆盖以防连带篡改其他硬链接路径，并在 `!force`
 时提前拦截既有目标文件。
-普通加密/解密结果输出默认通过 `write_file_slices_strict_with_options` 使用 `create_new` 拒绝覆盖（`force` 模式打开目标后 `fchmod(0600)`、截断再分段写入并 `sync_all`，不承诺跨进程崩溃原子替换）；
-密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件、`sync_all` 后原子 `rename` 并同步父目录，异常路径由 RAII 守卫清理临时文件，防止中断损坏既有密钥环文件。
+普通加密/解密结果输出默认通过 `write_file_slices_strict_with_options` 使用 `create_new` 拒绝覆盖（`force` 模式打开 fd 后复核普通文件与 `nlink <= 1`，再 `fchmod(0600)`、截断并分段写入后 `sync_all`，不承诺跨进程崩溃原子替换）；
+密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件并 `sync_all`，随后按 `force=true` 原子 `rename` 或 `force=false` 内核级原子 `hard_link` + 删除临时链接并同步父目录，异常路径由 RAII 守卫清理临时文件，防止中断损坏或并发覆写既有密钥环文件。
 
 密钥目录（含新建的 `~/.yacrypt`）设置 0700，敏感输出与 `labels.tsv` 设置 0600。内存秘密通过
 Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MAC 状态、KDF/AEAD 返回值及预分配 `MAX_PASSWORD_LENGTH` 容量的 TUI 口令缓冲）以及 `RLIMIT_CORE=0` 防核心转储处理；仅凭磁盘权限测试不能证明内存已完全清零。
