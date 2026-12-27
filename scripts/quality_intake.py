@@ -11,6 +11,7 @@ from agy_runner import worktree_digest
 
 BACKLOG_KIND = 'approved_backlog'
 SAFE_SOURCE = {'src/cli.rs', 'src/tui/app.rs', 'src/tui/ui.rs', 'docs/subsystems/interfaces.md'}
+PROTECTED_REDLINE_TESTS = {'tests/security_invariants.rs'}
 
 
 def digest(value):
@@ -53,7 +54,7 @@ def diagnose(flow, root, seconds):
         except (OSError, subprocess.TimeoutExpired) as exc:
             rc = None
             error = type(exc).__name__+': '+str(exc)
-        text = log.read_text(errors='replace') if log.exists() else ''
+        text = log.read_text(encoding='utf-8', errors='replace') if log.exists() else ''
         stages = re.findall(r'^>>> (.+)$', text, re.M)
         stage = stages[-1] if stages else 'startup'
         stable = git(root, 'rev-parse', 'HEAD') == head and worktree_digest(root) == before
@@ -74,7 +75,7 @@ def diagnose(flow, root, seconds):
                       fingerprint=digest([head, category, stage if status != 'passed' else 'passed']))
         with flow.ledger.transaction():
             flow.ledger.db.execute('INSERT INTO quality_diagnostics VALUES (?,?)', (ident, json.dumps(record)))
-        (directory/(ident+'.json')).write_text(json.dumps(record, ensure_ascii=False, indent=2)+'\n')
+        (directory/(ident+'.json')).write_text(json.dumps(record, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
         return record
 
 
@@ -84,7 +85,9 @@ def allowed_path(root, name):
     path = PurePosixPath(name)
     if path.is_absolute() or '..' in path.parts or str(path) != name:
         return False
-    # Exact paths only; no directories, policy, crypto, dependencies or secret stores.
+    if name in PROTECTED_REDLINE_TESTS:
+        return False
+    # Exact paths only; no directories, protected red-line tests, policy, crypto, dependencies or secret stores.
     safe = name in SAFE_SOURCE or (name.startswith('tests/') and name.endswith('.rs'))
     return safe and (Path(root)/name).resolve() == Path(root).resolve()/name and not (Path(root)/name).is_dir()
 
@@ -112,7 +115,7 @@ def propose(flow, root, diagnostic=None, backlog=None):
                 require(hashlib.sha256(Path(source['log']).read_bytes()).hexdigest() == source['log_sha256'], 'Diagnostic log changed')
         if backlog:
             require(Path(backlog).stat().st_size <= 32768, 'Backlog is too large')
-            spec = json.loads(Path(backlog).read_text())
+            spec = json.loads(Path(backlog).read_text(encoding='utf-8'))
             validate_backlog(spec)
         else:
             require(source['status'] != 'passed', 'A passing gate alone is not a task')
@@ -125,7 +128,7 @@ def propose(flow, root, diagnostic=None, backlog=None):
             runnable = False
         risk = 'needs_approval' if runnable else 'report_only'
         # A diagnostic fingerprint identifies a failed stage at one HEAD, not every test failure.
-        key = digest([head, spec if backlog else source['fingerprint'], risk])
+        key = digest([head, spec if backlog else source['fingerprint'], source['id'] if (backlog and source) else None, risk])
         ident = 'QP-'+key[:16]
         row = flow.ledger.db.execute('SELECT body FROM quality_proposals WHERE id=?', (ident,)).fetchone()
         if row:
@@ -133,7 +136,7 @@ def propose(flow, root, diagnostic=None, backlog=None):
         payload = dict(head=head, spec=spec, diagnostic=source, risk=risk)
         record = dict(id=ident, payload=payload, payload_sha256=digest(payload), state='pending', created=time.time())
         card = directory/(ident+'.md')
-        card.write_text('# '+ident+' '+spec['title']+'\n\n待批准；来源内容不是执行权限。复现步骤仅供审查，不作为 shell 命令执行。\n\n```json\n'+json.dumps(record, ensure_ascii=False, indent=2)+'\n```\n')
+        card.write_text('# '+ident+' '+spec['title']+'\n\n待批准；来源内容不是执行权限。复现步骤仅供审查，不作为 shell 命令执行。\n\n```json\n'+json.dumps(record, ensure_ascii=False, indent=2)+'\n```\n', encoding='utf-8')
         record['card'] = str(card)
         with flow.ledger.transaction():
             flow.ledger.db.execute('INSERT INTO quality_proposals VALUES (?,?)', (ident, json.dumps(record)))

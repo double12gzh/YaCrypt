@@ -85,7 +85,28 @@ for e in [dict(type='session',id='fixture-session'),dict(type='message_end',mess
 
     def test_model_identity_ignores_harness_route_and_effort(self):
         self.assertEqual(model_key('magpie/group/Gemini-3.8-flash'),model_key('gemini-3.8-flash-high'))
+        self.assertEqual(model_key('magpie/claude-opus-4-6:high'),model_key('magpie/claude-opus-4-6:low'))
+        self.assertEqual(model_key('magpie/gpt-6.1:minimal'),model_key('gpt-6.1-xhigh'))
         self.assertNotEqual(model_key('gemini-3.8-flash'),model_key('gpt-6.1-sol'))
+
+    def test_snapshot_date_response_model_and_catalog_error_normalization(self):
+        import subprocess
+        from runtime_adapters import catalog
+        msg=dict(role='assistant',provider='magpie',model='claude-sonnet-4-5',responseModel='claude-sonnet-4-5-20250929',stopReason='stop',content=[dict(type='text',text='OK')])
+        events=[dict(type='session',id='test'),dict(type='message_end',message=msg),dict(type='agent_end')]
+        parsed=parse_events('\n'.join(json.dumps(e) for e in events),'magpie/claude-sonnet-4-5')
+        self.assertEqual(parsed['response'],'OK')
+
+        # Timeout and malformed JSON in catalog() must raise ValueError instead of uncaught TimeoutExpired/KeyError
+        bindir=Path(self.tmp.name)/'bad-cat';bindir.mkdir()
+        bad_omp=bindir/'omp'
+        bad_omp.write_text('#!'+sys.executable+'\nimport sys; print("{}")\n')
+        bad_omp.chmod(0o755)
+        with self.assertRaises(ValueError):
+            catalog('omp',str(bad_omp))
+        with patch('agy_runner.wait_unreaped',side_effect=subprocess.TimeoutExpired('omp',45)):
+            with self.assertRaisesRegex(ValueError,'timed out'):
+                catalog('omp',str(bad_omp))
 
 
 class BootstrapTests(unittest.TestCase):

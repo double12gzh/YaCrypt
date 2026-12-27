@@ -130,5 +130,28 @@ echo 'VERIFY PASS'
         self.assertEqual(result.returncode,1,result.stderr)
         self.assertEqual(json.loads(result.stdout)['status'],'failed')
 
+    def test_security_invariants_excluded_and_diagnostic_not_dropped_by_dedup(self):
+        (self.root/'tests').mkdir(exist_ok=True)
+        (self.root/'tests/security_invariants.rs').write_text('// protected red-line tests\n')
+        (self.root/'tests/normal_e2e.rs').write_text('// regular integration test\n')
+        git(self.root,'add','.');git(self.root,'commit','-m','add protected and regular test fixtures')
+
+        self.assertFalse(quality.allowed_path(self.root,'tests/security_invariants.rs'))
+        self.assertTrue(quality.allowed_path(self.root,'tests/normal_e2e.rs'))
+
+        self.backlog.write_text(json.dumps(dict(self.spec,allowed_paths=['tests/security_invariants.rs'])))
+        protected_prop=quality.propose(self.flow,self.root,backlog=self.backlog)
+        self.assertEqual(protected_prop['payload']['risk'],'report_only')
+
+        # Proposing the same backlog later WITH a diagnostic must record the diagnostic rather than silently returning the earlier diagnostic-less proposal
+        self.backlog.write_text(json.dumps(self.spec))
+        no_diag=quality.propose(self.flow,self.root,backlog=self.backlog)
+        self.assertIsNone(no_diag['payload']['diagnostic'])
+        with patch.dict(os.environ,{'FAIL_GATE':'1'}):
+            diag=quality.diagnose(self.flow,self.root,30)
+        with_diag=quality.propose(self.flow,self.root,diagnostic=diag['id'],backlog=self.backlog)
+        self.assertNotEqual(with_diag['id'],no_diag['id'])
+        self.assertEqual(with_diag['payload']['diagnostic']['id'],diag['id'])
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

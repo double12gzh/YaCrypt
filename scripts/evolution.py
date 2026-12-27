@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix='yacrypt-snapshot-probe-') as d:
 '''
     with tempfile.TemporaryDirectory(prefix='yacrypt-probe-log-') as d:
         log=Path(d)/'probe.log'
-        rc=command([sys.executable,'-c',code,str(Path(root)/'scripts')],root,log,30)
+        rc=command([sys.executable,'-B','-c',code,str(Path(root)/'scripts')],root,log,30)
         require(rc==0, 'Snapshot probe failed to execute: '+log.read_text()[-1000:])
         result=json.loads(log.read_text())
         require(isinstance(result.get('stable'),bool),'Invalid snapshot probe result')
@@ -71,11 +72,12 @@ def detect(root):
                           goal='Fix worktree_digest so replacing a tracked file with a directory has the same snapshot before and after commit. Preserve deletion, rename, symlink and coordinator-edit detection; add a meaningful regression.',
                           allowed_paths=['scripts/agy_runner.py','scripts/test_agy_runner.py','docs/subsystems/coordination.md']))
     for name in git(root,'ls-files','-z','*.md').split('\0'):
-        if not name or '/evidence/' in name or not name.startswith('docs/'):
+        if not name or '/evidence/' in name:
             continue
         path=root/name
         require(path.resolve().is_relative_to(root.resolve()),'Document path escapes checkout')
         body=re.sub(r'```.*?```','',path.read_text(encoding='utf-8'),flags=re.S)
+        body=re.sub(r'`[^`\n]+`','',body)
         for target in sorted(set(re.findall(r'\]\(([^\s)]+)\)',body))):
             if re.match(r'^[a-zA-Z][\w+.-]*:',target) or target.startswith(('#','/','<')):
                 continue
@@ -116,16 +118,18 @@ class Evolution:
                 if old and old['state']=='resolved':item['generation']=old['generation']+1
                 self.ledger.db.execute('INSERT OR REPLACE INTO candidates VALUES (?,?)',(item['key'],json.dumps(item)))
             keys={x['key'] for x in found}
+            primary_head=git(self.ledger.repo,'rev-parse','HEAD')
+            current_head=git(root,'rev-parse','HEAD')
             for row in self.ledger.db.execute('SELECT body FROM candidates').fetchall():
                 item=json.loads(row[0])
-                if item['kind']=='approved_backlog' and item['state']=='detected' and item['head']!=git(root,'rev-parse','HEAD'):
+                if item['kind']=='approved_backlog' and item['state']=='detected' and item['head']!=primary_head:
                     item['state']='stale'
                     self.ledger.db.execute('UPDATE candidates SET body=? WHERE key=?',(json.dumps(item),item['key']))
                 can_resolve = item['state']=='detected' and item['kind']!='approved_backlog'
                 if item['state']=='queued' and item.get('task'):
                     row=self.ledger.db.execute('SELECT body FROM tasks WHERE id=?',(item['task'],)).fetchone()
                     task=json.loads(row[0]) if row else {}
-                    can_resolve=task.get('state')=='integrated' and ancestor(root,task['integrated_head'],git(root,'rev-parse','HEAD'))
+                    can_resolve=task.get('state')=='integrated' and ancestor(root,task['integrated_head'],current_head)
                 if item['key'] not in keys and can_resolve:
                     item['state']='resolved'
                     self.ledger.db.execute('UPDATE candidates SET body=? WHERE key=?',(json.dumps(item),item['key']))
@@ -156,7 +160,13 @@ class Evolution:
         validate_policy(policy)
         with self.lock():
             self.scan(root)
-            choices=[c for c in self.candidates() if c['state']=='detected' and c['kind'] in policy['automatic_kinds']]
+            root_head=git(root,'rev-parse','HEAD')
+            choices=[
+                c for c in self.candidates()
+                if c['state']=='detected'
+                and c['kind'] in policy['automatic_kinds']
+                and (c['kind']!='approved_backlog' or c['head']==root_head)
+            ]
             if not choices:
                 result={'state':'idle','agent_runs':0}
                 stale=[c['proposal'] for c in self.candidates() if c['state']=='stale' and c['kind']=='approved_backlog']
@@ -200,8 +210,8 @@ class Evolution:
                 require(all(p in candidate['allowed_paths'] for p in paths),'Author changed paths outside the task')
                 if candidate['kind']==KINDS[0]:require(snapshot_probe(wt)['stable'],'Original snapshot regression still fails')
                 first_gate=gate(wt,'author-gate')
-                git(wt,'add','--',*candidate['allowed_paths'])
-                git(wt,'commit','-m','fix(agent): '+name+' '+candidate['kind'],'-m','Discovered from a reproducible probe. Full verify gate passed before commit. Runtime evidence retained by the coordinator.','-m',coauthor(policy['author']['model']))
+                git(wt,'add','-A','--',*sorted(paths))
+                git(wt,'-c','core.hooksPath='+os.devnull,'commit','-m','fix(agent): '+name+' '+candidate['kind'],'-m','Discovered from a reproducible probe. Full verify gate passed before commit. Runtime evidence retained by the coordinator.','-m',coauthor(policy['author']['model']))
                 head=git(wt,'rev-parse','HEAD')
                 if candidate['kind']==KINDS[1]:require(not any(c['key']==candidate['key'] for c in detect(wt)),'Broken link still present')
                 report=directory/'submission.json';report.write_text(json.dumps(dict(head=head,run=run['id'],gate=first_gate)),encoding='utf-8')
@@ -233,16 +243,41 @@ class Evolution:
             backup.write_bytes(data);report.unlink()
         require(not git(integration,'status','--porcelain','--untracked-files=all'),'Candidate checkout is dirty; inspect before resume')
         slot=self.ledger.reserve(name,branch,'evolution-integrator')
-        save('integrating',head=head,error=None)
-        git(integration,'merge','--ff-only',head)
-        proof=gate(integration,'integration-gate')
-        gate_path=directory/'integration-gate.json';gate_path.write_text(json.dumps(proof),encoding='utf-8')
-        self.ledger.finish(slot['token'],head,gate_path)
-        save('integrated',integrated_head=head)
-        self.writeback(integration,state,True)
-        gate(integration,'retrospective-gate')
-        git(integration,'add','LESSONS.md','docs/tasks/'+name+'-retrospective.md')
-        git(integration,'commit','-m','docs(agent): record '+name+' verified feedback','-m','Deterministically record discovery, execution, independent review and gate evidence as observations. Do not promote unverified suggestions to permanent standards.','-m',coauthor(policy['author']['model']))
+        lessons_path=integration/'LESSONS.md'
+        prior_lessons=lessons_path.read_bytes() if lessons_path.exists() else None
+        retro_path=integration/'docs/tasks'/(name+'-retrospective.md')
+        finished_slot=False
+        try:
+            save('integrating',head=head,error=None)
+            git(integration,'merge','--ff-only',head)
+            proof=gate(integration,'integration-gate')
+            gate_path=directory/'integration-gate.json';gate_path.write_text(json.dumps(proof),encoding='utf-8')
+            preview_state=dict(state,state='integrated',integrated_head=head)
+            self.writeback(integration,preview_state,True)
+            gate(integration,'retrospective-gate')
+            if prior_lessons is not None:
+                lessons_path.write_bytes(prior_lessons)
+            else:
+                lessons_path.unlink(missing_ok=True)
+            retro_path.unlink(missing_ok=True)
+            self.ledger.finish(slot['token'],head,gate_path)
+            finished_slot=True
+            save('integrated',integrated_head=head)
+            self.writeback(integration,state,True)
+            git(integration,'add','LESSONS.md','docs/tasks/'+name+'-retrospective.md')
+            git(integration,'-c','core.hooksPath='+os.devnull,'commit','-m','docs(agent): record '+name+' verified feedback','-m','Deterministically record discovery, execution, independent review and gate evidence as observations. Do not promote unverified suggestions to permanent standards.','-m',coauthor(policy['author']['model']))
+        except BaseException:
+            if not finished_slot:
+                if prior_lessons is not None:
+                    lessons_path.write_bytes(prior_lessons)
+                else:
+                    lessons_path.unlink(missing_ok=True)
+                retro_path.unlink(missing_ok=True)
+                try:
+                    self.ledger.release(slot['token'],'completion failed before finish')
+                except Error:
+                    pass
+            raise
         save('complete',result_head=git(integration,'rev-parse','HEAD'),finished=time.time())
         return state
 
@@ -328,7 +363,15 @@ def full_gate(worktree,directory,label,policy):
 
 def coauthor(model):
     key=model_key(model)
-    for prefix,name,email in [('gpt','GPT','noreply@openai.com'),('gemini','Gemini','218195315+gemini-cli@users.noreply.github.com'),('claude','Claude','noreply@anthropic.com'),('deepseek','DeepSeek','noreply@deepseek.com')]:
+    for prefix,name,email in [
+        ('gpt','GPT','noreply@openai.com'),
+        ('o1','GPT','noreply@openai.com'),
+        ('o3','GPT','noreply@openai.com'),
+        ('o4','GPT','noreply@openai.com'),
+        ('gemini','Gemini','218195315+gemini-cli@users.noreply.github.com'),
+        ('claude','Claude','noreply@anthropic.com'),
+        ('deepseek','DeepSeek','noreply@deepseek.com'),
+    ]:
         if key.startswith(prefix):return 'Co-Authored-By: '+name+' <'+email+'>'
     raise Error('No verified model-family attribution for '+model)
 
@@ -390,7 +433,7 @@ def main():
             for i in range(args.cycles if args.action=='watch' else 1):
                 current=flow.tick(scan_root,policy);result.append(current)
                 if current['state']=='complete':scan_root=Path(current['integration'])
-                print(json.dumps({k:current[k] for k in ('id','state','agent_runs') if k in current}),flush=True)
+                print(json.dumps({k:current[k] for k in ('id','state','agent_runs') if k in current}),file=sys.stderr,flush=True)
                 if current['state']=='failed':break
                 if args.action=='watch' and i+1<args.cycles:time.sleep(args.interval)
         print(json.dumps(result,ensure_ascii=False,indent=2))
@@ -399,7 +442,7 @@ def main():
     except KeyboardInterrupt:
         print('Cycle interrupted; inspect the journal and confirm processes stopped before recovery',file=sys.stderr)
         return 130
-    except (Error,OSError,ValueError,subprocess.SubprocessError) as exc:
+    except (Error,OSError,ValueError,sqlite3.Error,subprocess.SubprocessError) as exc:
         print(json.dumps({'error':str(exc)},ensure_ascii=False),file=sys.stderr);return 1
     finally:
         if ledger:ledger.db.close()

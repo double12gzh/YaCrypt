@@ -113,8 +113,12 @@ class Ledger:
             require(isinstance(spec.get(field), list) and spec[field]
                     and all(isinstance(v, str) and v.strip() for v in spec[field]), 'Required list: ' + field)
         for path in spec['allowed_paths']:
-            require(not PurePosixPath(path).is_absolute() and '..' not in PurePosixPath(path).parts
-                    and path not in ('.', '') and '.git' not in PurePosixPath(path).parts, 'Invalid allowed path')
+            stripped = path[:-1] if path.endswith('/') else path
+            p_obj = PurePosixPath(stripped)
+            require(bool(stripped) and '\\' not in path and '//' not in path
+                    and not p_obj.is_absolute() and '..' not in p_obj.parts
+                    and '.' not in p_obj.parts and str(p_obj) == stripped
+                    and '.git' not in p_obj.parts, 'Invalid allowed path')
         deps = spec.get('depends_on', [])
         require(isinstance(deps, list) and all(isinstance(d, str) for d in deps), 'Invalid dependencies')
         attempts = spec.get('max_attempts', 3)
@@ -212,9 +216,14 @@ class Ledger:
             require(self.current_head(task) == head, 'Submission must match current clean worktree HEAD')
             require(head != task['base'] and ancestor(self.repo, task['base'], head), 'Head must extend base')
             files = git(self.repo, 'diff', '--no-renames', '--name-only', '-z', task['base'], head).split('\0')
+            dir_scopes = {
+                p.rstrip('/') for p in task['allowed_paths']
+                if p.endswith('/') or bool(git(self.repo, 'ls-tree', '-d', task['base'], '--', p))
+            }
+            file_scopes = {p for p in task['allowed_paths'] if not p.endswith('/')}
             for path in filter(None, files):
-                require(any(path == p.rstrip('/') or path.startswith(p.rstrip('/') + '/')
-                            for p in task['allowed_paths']), 'Out-of-scope path: ' + path)
+                require(path in file_scopes or any(path.startswith(d + '/') for d in dir_scopes),
+                        'Out-of-scope path: ' + path)
             if task['harness'] == 'agy' or task.get('runtime_managed'):
                 from agy_runner import worktree_digest
                 runs = [r for r in task.get('runs', []) if r['role'] == 'execute'
@@ -374,7 +383,7 @@ def main():
             ensure_supervisor_python()
         ledger = Ledger(args.repo, initialize=args.cmd == 'init')
         if args.cmd == 'init': result = {'database': str(ledger.dbpath), 'version': 1}
-        elif args.cmd == 'add': result = ledger.add(json.loads(args.spec.read_text()))
+        elif args.cmd == 'add': result = ledger.add(json.loads(args.spec.read_text(encoding='utf-8')))
         elif args.cmd == 'list':
             result = [ledger.public(json.loads(r[0])) for r in ledger.db.execute('SELECT body FROM tasks ORDER BY id')]
         elif args.cmd == 'show':

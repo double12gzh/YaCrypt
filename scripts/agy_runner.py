@@ -65,7 +65,10 @@ def ensure_supervisor_python():
 
 
 def model_key(model):
-    return re.sub(r'-(low|medium|high|xhigh|max)$', '', model.rsplit('/', 1)[-1].lower())
+    base = model.rsplit('/', 1)[-1].lower()
+    base = re.sub(r'[-:](minimal|low|medium|high|xhigh|max)$', '', base)
+    base = re.sub(r'[-_]20\d{6}$', '', base)
+    return base
 
 
 def worktree_digest(worktree):

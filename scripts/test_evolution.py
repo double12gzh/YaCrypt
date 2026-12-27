@@ -159,8 +159,106 @@ class EvolutionTests(unittest.TestCase):
         with self.assertRaises(Error):validate_policy(wrong)
         wrong=json.loads(json.dumps(POLICY));wrong['reviewer']['model']='another/route/gpt-6.1-sol'
         with self.assertRaisesRegex(Error,'different'):validate_policy(wrong)
+        colon_same=json.loads(json.dumps(POLICY))
+        colon_same['author']['model']='magpie/claude-sonnet-4-5:high'
+        colon_same['reviewer']['model']='magpie/claude-sonnet-4-5:low'
+        with self.assertRaisesRegex(Error,'different'):validate_policy(colon_same)
         wrong=dict(POLICY,auto_push=True)
         with self.assertRaisesRegex(Error,'Unknown'):validate_policy(wrong)
+
+    def test_uncreated_optional_allowed_path_retrospective_rollback_watch_backlog_and_cli_json(self):
+        import subprocess, sys
+        import quality_intake as quality
+
+        # 1. Root Markdown broken links are detected while inline backtick code spans `[demo](fake.md)` are ignored
+        (self.root/'README.md').write_text('Inline sample `[demo](not_a_real_link.md)` and real [broken](missing_root.md)\n')
+        (self.root/'src').mkdir();(self.root/'src/cli.rs').write_text('v0\n')
+        (self.root/'src/tui').mkdir();(self.root/'src/tui/app.rs').write_text('v0\n')
+        (self.root/'tests').mkdir()
+        (self.root/'scripts').mkdir()
+        for helper in ('agentctl.py','agy_runner.py'):
+            (self.root/'scripts'/helper).write_text((Path(__file__).with_name(helper)).read_text(encoding='utf-8'),encoding='utf-8')
+        (self.root/'scripts/verify.sh').write_text('#!/bin/sh\nif [ "$FAIL_RETRO" = 1 ] && [ -f LESSONS.md ]; then exit 1; fi\nexit 0\n')
+        git(self.root,'add','.');git(self.root,'commit','-m','fixture setup')
+
+        with patch('evolution.snapshot_probe',return_value={'stable':True}):
+            found=detect(self.root)
+        self.assertEqual([item['path'] for item in found],['README.md'])
+        self.assertEqual(found[0]['evidence']['target'],'missing_root.md')
+        (self.root/'README.md').write_text('Clean root doc with `[demo](not_a_real_link.md)` only.\n')
+        git(self.root,'add','README.md');git(self.root,'commit','-m','clean root readme')
+
+        # 2. Approve TWO independent backlogs on main; first allows an optional new test file that author does NOT create
+        flow=Evolution(self.ledger)
+        b1=Path(self.tmp.name)/'b1.json'
+        b1.write_text(json.dumps(dict(
+            title='Fix cli behavior',
+            goal='Fix src/cli.rs; optional new test file allowed.',
+            allowed_paths=['src/cli.rs','tests/optional_new.rs'],
+            acceptance=['Behavior fixed'],
+            reproduction=['cargo test'],
+            evidence='Operator repro 1',
+        )))
+        b2=Path(self.tmp.name)/'b2.json'
+        b2.write_text(json.dumps(dict(
+            title='Fix tui behavior',
+            goal='Fix src/tui/app.rs.',
+            allowed_paths=['src/tui/app.rs'],
+            acceptance=['TUI fixed'],
+            reproduction=['cargo test'],
+            evidence='Operator repro 2',
+        )))
+        p1=quality.propose(flow,self.root,backlog=b1)
+        p2=quality.propose(flow,self.root,backlog=b2)
+        quality.approve(flow,self.root,p1['id'],'operator','approve p1')
+        quality.approve(flow,self.root,p2['id'],'operator','approve p2')
+
+        adapters.AdapterTests.fake_tools(self)
+        policy=dict(POLICY,author=dict(harness='pi',model='magpie/o3-mini'),reviewer=dict(harness='omp',model='magpie/claude-test'))
+        for name in ('pi','omp'):
+            p=Path(self.tmp.name)/'bin'/name
+            p.write_text(
+                p.read_text()
+                .replace(
+                    "Path('docs/result.md').write_text('real fixture subprocess\\n')",
+                    "(Path('src/tui/app.rs') if 'src/tui/app.rs' in a[-1] else Path('src/cli.rs')).write_text('real fixture subprocess\\n')",
+                )
+                .replace("['test-gemini','test-claude']","['o3-mini','claude-test']")
+                .replace("test-gemini","o3-mini")
+                .replace("test-claude","claude-test")
+            )
+
+        # 3. Inject failure during retrospective-gate: MUST rollback LESSONS.md, release integration slot, and allow clean resume!
+        with patch('evolution.snapshot_probe',return_value={'stable':True}),patch.dict(os.environ,{'FAIL_RETRO':'1'}):
+            failed=flow.tick(self.root,policy)
+        self.assertEqual(failed['state'],'failed',failed)
+        self.assertEqual(flow.ledger.task(failed['id'])['state'],'approved')
+        self.assertIsNone(flow.ledger.db.execute('SELECT 1 FROM integration').fetchone())
+        self.assertFalse((Path(failed['integration'])/'LESSONS.md').exists())
+
+        with patch('evolution.snapshot_probe',return_value={'stable':True}):
+            resumed=flow.resume(failed['id'],False,'retry completion after retrospective gate environment recovered')
+        self.assertEqual(resumed['state'],'complete',resumed)
+
+        # 4. Scanning candidate branch (as watch cycle 2 does) MUST NOT poison remaining main backlog into 'stale',
+        #    and CLI `tick` stdout MUST be a single valid JSON document!
+        remaining_id = p2['id'] if resumed['source']['proposal'] == p1['id'] else p1['id']
+        with patch('evolution.snapshot_probe',return_value={'stable':True}):
+            idle_on_cand=flow.tick(Path(resumed['integration']),policy)
+        self.assertEqual(idle_on_cand['state'],'idle')
+        cands={c['proposal']:c['state'] for c in flow.candidates() if c['kind']=='approved_backlog'}
+        self.assertEqual(cands[remaining_id],'detected','watch candidate-branch scan must not mark main backlog stale')
+
+        policy_file=Path(self.tmp.name)/'policy.json'
+        policy_file.write_text(json.dumps(policy))
+        cli_res=subprocess.run(
+            [sys.executable,str(Path(__file__).with_name('evolution.py')),'--repo',str(self.root),'tick','--policy',str(policy_file)],
+            capture_output=True,text=True,
+        )
+        self.assertEqual(cli_res.returncode,0,cli_res.stderr)
+        parsed_stdout=json.loads(cli_res.stdout)
+        self.assertEqual(len(parsed_stdout),1)
+        self.assertEqual(parsed_stdout[0]['state'],'complete')
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

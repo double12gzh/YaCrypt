@@ -186,6 +186,23 @@ class LedgerTests(unittest.TestCase):
     def test_project_dotfiles_are_valid_but_git_metadata_is_not(self):
         self.add(allowed_paths=['.github/', '.gitignore', '.githooks/'])
         with self.assertRaises(Error): self.add('two', allowed_paths=['.git/config'])
+        for bad_path in ('./docs/', 'docs//a.md', 'docs/./a.md', 'a\\b.md'):
+            with self.subTest(bad_path=bad_path):
+                with self.assertRaises(Error):
+                    self.add('bad-' + str(abs(hash(bad_path))), allowed_paths=[bad_path])
+
+        # Single-file allowed_paths ('docs/start.md') MUST NOT permit replacing that file with a directory 'docs/start.md/evil'
+        self.add('single-file', allowed_paths=['docs/start.md'])
+        task = self.claim('single-file')
+        wt = Path(task['worktree'])
+        (wt / 'docs/start.md').unlink()
+        (wt / 'docs/start.md').mkdir()
+        (wt / 'docs/start.md/evil').write_text('escaped single-file scope\n')
+        git(wt, 'add', '-A')
+        git(wt, 'commit', '-m', 'replace file with directory')
+        head = git(wt, 'rev-parse', 'HEAD')
+        with self.assertRaisesRegex(Error, 'Out-of-scope'):
+            self.ledger.submit('single-file', task['token'], head, self.report)
 
     def test_dirty_target_cannot_be_recorded_as_verified(self):
         task, head = self.approved()

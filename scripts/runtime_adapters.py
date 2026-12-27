@@ -13,15 +13,23 @@ def catalog(harness, executable):
         proc = subprocess.Popen(argv, stdout=out, stderr=err, start_new_session=True)
         try:
             wait_unreaped(proc, 45)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f'{harness} model catalog timed out') from exc
         finally:
             stop_group(proc)
         out.seek(0); err.seek(0)
         if proc.returncode:
             raise ValueError('Model catalog failed: ' + err.read().decode('utf-8', 'replace')[-1000:])
-        raw = out.read().decode('utf-8')
+        raw = out.read().decode('utf-8', 'replace')
     if harness == 'omp':
-        models = {m['provider'] + '/' + m['id']: m.get('name', m['id'])
-                  for m in json.loads(raw)['models'] if m.get('kind', 'chat') == 'chat'}
+        try:
+            entries = json.loads(raw)['models']
+            if not isinstance(entries, list):
+                raise ValueError('Malformed omp model catalog')
+            models = {m['provider'] + '/' + m['id']: m.get('name', m['id'])
+                      for m in entries if isinstance(m, dict) and m.get('kind', 'chat') == 'chat'}
+        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise ValueError('Malformed omp model catalog') from exc
     else:
         models = {}
         for line in raw.splitlines():
