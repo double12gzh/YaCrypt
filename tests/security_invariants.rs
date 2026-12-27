@@ -474,8 +474,24 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
     #[cfg(unix)]
     {
         use std::io::{Read, Write};
-        use std::os::fd::FromRawFd;
+        use std::os::fd::{AsRawFd, FromRawFd};
         use std::os::unix::process::CommandExt;
+
+        let wait_for_pty_echo_disabled =
+            |fd: libc::c_int, child: &mut std::process::Child, deadline: std::time::Instant| loop {
+                let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+                if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } == 0 {
+                    let termios = unsafe { termios.assume_init() };
+                    if (termios.c_lflag & libc::ECHO) == 0 {
+                        return true;
+                    }
+                }
+                if std::time::Instant::now() >= deadline || matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
 
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
@@ -529,8 +545,9 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
         let mut sent_pw = false;
         let mut buf = [0u8; 1024];
         let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(20);
         loop {
-            if start.elapsed() > std::time::Duration::from_secs(20) {
+            if std::time::Instant::now() > deadline {
                 let _ = child.kill();
                 panic!("CLI decrypt PTY timed out; transcript:\n{}", transcript);
             }
@@ -538,7 +555,12 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
                 Ok(0) => break,
                 Ok(n) => {
                     transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if !sent_pw && transcript.contains("Enter private key password") {
+                    // 等待 dialoguer::Password 执行完 tcsetattr(TCSAFLUSH, ~ECHO) 再写入口令，
+                    // 防止在关闭回显前过早写入导致明文回显并被 TCSAFLUSH 清空
+                    if !sent_pw
+                        && transcript.contains("Enter private key password")
+                        && wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline)
+                    {
                         let _ = master.write_all(format!("{}\n", pw).as_bytes());
                         let _ = master.flush();
                         sent_pw = true;

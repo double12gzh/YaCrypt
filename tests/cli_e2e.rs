@@ -215,6 +215,26 @@ fn cli_help_does_not_claim_libsodium_i2() {
     assert!(!stdout.to_lowercase().contains("libsodium"));
 }
 
+fn wait_for_pty_echo_disabled(
+    fd: libc::c_int,
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> bool {
+    loop {
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } == 0 {
+            let termios = unsafe { termios.assume_init() };
+            if (termios.c_lflag & libc::ECHO) == 0 {
+                return true;
+            }
+        }
+        if std::time::Instant::now() >= deadline || matches!(child.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Pure-Rust PTY helper to drive interactive `dialoguer` prompts in E2E tests (with isolated HOME)
 fn run_with_pty(
     cwd: &std::path::Path,
@@ -222,7 +242,7 @@ fn run_with_pty(
     prompts_and_replies: &[(&str, &str)],
 ) -> (i32, Option<i32>, String) {
     use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     let home = cwd.join("_test_home");
@@ -276,9 +296,10 @@ fn run_with_pty(
     let mut prompt_idx = 0;
     let mut buf = [0u8; 1024];
     let start = std::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(20);
 
     loop {
-        if start.elapsed() > std::time::Duration::from_secs(20) {
+        if std::time::Instant::now() > deadline {
             let _ = child.kill();
             panic!(
                 "run_with_pty timed out after 20s waiting for prompt {:?}; transcript so far:\n{}",
@@ -294,9 +315,11 @@ fn run_with_pty(
                     let (expected, reply) = prompts_and_replies[prompt_idx];
                     if let Some(rel_pos) = transcript[search_offset..].find(expected) {
                         search_offset += rel_pos + expected.len();
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                        let _ = master.write_all(format!("{}\n", reply).as_bytes());
-                        let _ = master.flush();
+                        // 等待 dialoguer (Password/Confirm/Select) 执行完 tcsetattr(~ECHO) 再写入，避免被 TCSAFLUSH 清空
+                        if wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline) {
+                            let _ = master.write_all(format!("{}\n", reply).as_bytes());
+                            let _ = master.flush();
+                        }
                         prompt_idx += 1;
                     } else {
                         break;
