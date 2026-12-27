@@ -7,15 +7,13 @@
 //! - zeroize secrets
 //! - AAD stored in blob header and used during decrypt
 
-mod cli;
-mod tui;
-
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Commands};
 use std::{
     io::{self, IsTerminal},
     process::ExitCode,
 };
+use yacrypt::{cli, tui};
 use yacrypt_core::keystore::resolve_keystore_dir;
 
 fn main() -> ExitCode {

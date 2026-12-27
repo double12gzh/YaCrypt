@@ -257,6 +257,56 @@ fi
         deny_toml = (ROOT / "deny.toml").read_text(encoding="utf-8")
         self.assertNotIn('"ISC"', deny_toml)
 
+    def test_workspace_dependencies_crypto_opt_level_and_no_duplicate_tui_path_include(self):
+        root_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn("[workspace.dependencies]", root_toml)
+        self.assertIn("[dev-dependencies]", root_toml)
+        self.assertIn('default-features = false, features = ["password"]', root_toml)
+
+        # Production [dependencies] section of root binary crate must not carry redundant crypto crates
+        prod_deps = root_toml.split("\n[dependencies]\n", 1)[1].split("\n[", 1)[0]
+        for redundant in (
+            "argon2",
+            "base64",
+            "chacha20poly1305",
+            "ed25519-dalek",
+            "x25519-dalek",
+            "hex",
+            "hkdf",
+            "pkcs8",
+            "rand",
+            "sha2",
+        ):
+            self.assertNotRegex(prod_deps, rf"(?m)^{redundant}\s*=")
+
+        for crypto_pkg in (
+            "yacrypt-core",
+            "argon2",
+            "blake2",
+            "chacha20",
+            "poly1305",
+            "chacha20poly1305",
+            "sha2",
+            "hkdf",
+            "curve25519-dalek",
+            "ed25519-dalek",
+            "x25519-dalek",
+        ):
+            self.assertTrue(
+                f"[profile.release.package.{crypto_pkg}]" in root_toml
+                or f'[profile.release.package."{crypto_pkg}"]' in root_toml,
+                f"missing opt-level = 3 release override for {crypto_pkg}",
+            )
+
+        self.assertTrue((ROOT / "src/lib.rs").is_file(), "src/lib.rs must exist to share CLI/TUI once")
+        viewport_rs = (ROOT / "tests/tui_viewport.rs").read_text(encoding="utf-8")
+        self.assertNotIn('#[path = "../src/tui/mod.rs"]', viewport_rs)
+        self.assertIn("yacrypt::tui", viewport_rs)
+
+        core_lib = (ROOT / "crates/yacrypt-core/src/lib.rs").read_text(encoding="utf-8")
+        self.assertIn("#[cfg(not(unix))]", core_lib)
+        self.assertIn("compile_error!", core_lib)
+
 
 if __name__ == "__main__":
     import sys

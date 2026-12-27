@@ -12,19 +12,19 @@ keywords = ["encryption", "cryptography", "x25519", "ed25519", "xchacha20poly130
 repository = "https://github.com/double12gzh/YaCrypt"
 
 [dependencies]
-argon2 = { version = "0.5", features = ["zeroize"] }
-base64 = "0.22"
-chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2.1", features = ["pkcs8", "zeroize"] }
-hex = "0.4"
-hkdf = "0.12"
-libc = "0.2"
-pkcs8 = { version = "0.10", features = ["alloc"] }
-poly1305 = { version = "0.8", default-features = false, features = ["zeroize"] }
-rand = "0.8.0"
-sha2 = "0.10"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-zeroize = { version = "1.7", features = ["zeroize_derive"] }
+argon2 = { workspace = true }
+base64 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+hkdf = { workspace = true }
+libc = { workspace = true }
+pkcs8 = { workspace = true }
+poly1305 = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true }
 
 [lints.clippy]
 module_inception = "allow"

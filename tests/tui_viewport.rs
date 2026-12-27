@@ -1,6 +1,5 @@
-// The application is a binary crate. Exercise its real renderer and state machine.
-#[path = "../src/tui/mod.rs"]
-pub mod tui;
+// Exercise the real TUI renderer and state machine via the shared frontend library target.
+use yacrypt::tui;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{

@@ -21,8 +21,9 @@
 ### 1.2 模块依赖流（Hybrid Cargo Workspace）
 
 ```text
-YaCrypt (Workspace Root — Binary Package `yacrypt`)
-  ├── src/main.rs           — 入口：try_mlockall 内存锁 + CLI/TUI 路由分发（无参或 `tui` 启动 TUI）
+YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
+  ├── src/main.rs           — 入口：disable_core_dumps / try_mlockall + CLI/TUI 路由分发（无参或 `tui` 启动 TUI）
+  ├── src/lib.rs            — 前端共享库目标（避免二进制与集成测试重复编译及重复执行 TUI 单元测试）
   ├── src/cli.rs            — Clap CLI 参数定义、dialoguer 终端密码提示与打印回显
   ├── src/tui/              — Ratatui + Crossterm 4 合 1 交互式终端工作台
   │     ├── mod.rs          — Raw Mode 终端守卫、panic 恢复钩子与事件循环
