@@ -1,10 +1,11 @@
 /// 工作流模块
 use crate::constants::{
     LEGACY_SCFV1_MAGIC, MAGIC, MAGIC_V2, MAX_IN_MEMORY_CONTAINER_BYTES, MAX_IN_MEMORY_FILE_BYTES,
-    MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES, PUBENC_V2_MAGIC, SALT_LEN, XNONCE_LEN,
+    MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES, PUBENC_V2_MAGIC,
 };
 use crate::crypto::{
-    build_pubenc_v2_sig_transcript, derive_pubenc_v2_symmetric_key, unpack_encrypted_blob_ref,
+    build_pubenc_v2_sig_transcript, derive_pubenc_v2_symmetric_key,
+    read_pubenc_v2_header_after_magic, read_sgpg_header_after_magic, unpack_encrypted_blob_ref,
     unpack_pubenc_v2_blob_ref, unpack_pubenc_v2_inner_payload, validate_argon2_params,
     PubencSignature,
 };
@@ -98,66 +99,21 @@ fn read_exact_or_format<R: Read>(
     }
 }
 
-/// 流式解析 `SCFv2` 头部（已读出前 5 字节 `PUBENC_V2_MAGIC`），不读取密文载荷
+/// 流式解析 `SCFv2` 头部（复用 `crypto::read_pubenc_v2_header_after_magic` 单一二进制解析器），不读取密文载荷
 fn inspect_pubenc_v2_stream_after_magic(
     f: &mut File,
     file_len: u64,
 ) -> Result<PubencInfo, CryptError> {
-    let mut header_len: u64 = PUBENC_V2_MAGIC.len() as u64;
+    let hdr = read_pubenc_v2_header_after_magic(f, file_len)?;
 
-    let mut flags_buf = [0u8; 1];
-    read_exact_or_format(f, &mut flags_buf, "missing flags byte")?;
-    header_len += 1;
-    let flags = flags_buf[0];
-    if flags != 0x00 {
-        return Err(CryptError::Format(format!("unsupported SCFv2 flags: 0x{:02x}", flags)));
-    }
-
-    let mut eph_buf = [0u8; 32];
-    read_exact_or_format(f, &mut eph_buf, "missing ephemeral public key")?;
-    header_len += 32;
-
-    let mut nonce_buf = [0u8; 24];
-    read_exact_or_format(f, &mut nonce_buf, "missing nonce")?;
-    header_len += 24;
-
-    let mut aad_len_buf = [0u8; 2];
-    read_exact_or_format(f, &mut aad_len_buf, "missing AAD length")?;
-    header_len += 2;
-    let aad_len = u16::from_be_bytes(aad_len_buf) as usize;
-
-    let mut aad = vec![0u8; aad_len];
-    read_exact_or_format(f, &mut aad, "missing AAD bytes")?;
-    header_len += aad_len as u64;
-
-    let mut ct_len_buf = [0u8; 8];
-    read_exact_or_format(f, &mut ct_len_buf, "missing ciphertext length")?;
-    header_len += 8;
-    let ct_len_u64 = u64::from_be_bytes(ct_len_buf);
-    let ciphertext_len = usize::try_from(ct_len_u64)
-        .map_err(|_| CryptError::Format("ciphertext length overflow".into()))?;
-    if ct_len_u64 < 16 {
-        return Err(CryptError::Format("ciphertext shorter than 16-byte Poly1305 tag".into()));
-    }
-
-    let expected_total = header_len
-        .checked_add(ct_len_u64)
-        .ok_or_else(|| CryptError::Format("ciphertext length overflow".into()))?;
-    if file_len < expected_total {
-        return Err(CryptError::Format("missing ciphertext bytes".into()));
-    }
-    if file_len > expected_total {
-        return Err(CryptError::Format("unexpected trailing bytes in pubenc blob".into()));
-    }
-
-    let aad_map = parse_aad_map(&aad)
+    let aad_map = parse_aad_map(&hdr.aad)
         .map_err(|e| CryptError::Format(format!("Invalid SCFv2 AAD format: {}", e)))?;
     if aad_map.get("v").map(String::as_str) != Some("2") {
         return Err(CryptError::Format(
             "❌ Header integrity check FAILED — missing or invalid SCFv2 AAD version".into(),
         ));
     }
-    let expected_eph_hex = hex::encode(eph_buf);
+    let expected_eph_hex = hex::encode(hdr.ephemeral_pub);
     match aad_map.get("ephemeral_pub") {
         Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
         _ => {
@@ -181,85 +137,21 @@ fn inspect_pubenc_v2_stream_after_magic(
     Ok(PubencInfo {
         format_version: 2,
         ephemeral_pub_hex: expected_eph_hex,
-        ciphertext_len,
+        ciphertext_len: hdr.ciphertext_len,
         padding_enabled: true,
     })
 }
 
-/// 流式解析 `SGPGv1` / `SGPGv2` 头部（已读出前 6 字节 magic），不读取密文载荷
+/// 流式解析 `SGPGv1` / `SGPGv2` 头部（复用 `crypto::read_sgpg_header_after_magic` 单一二进制解析器），不读取密文载荷
 fn inspect_sgpg_stream_after_magic(
     f: &mut File,
     file_len: u64,
     format_version: u8,
 ) -> Result<SgpgInfo, CryptError> {
-    let mut header_len: u64 = MAGIC.len() as u64;
+    let hdr = read_sgpg_header_after_magic(f, file_len, format_version)?;
+    validate_argon2_params(hdr.mem_kib, hdr.t_cost, hdr.p_cost).map_err(CryptError::Format)?;
 
-    let mut params_buf = [0u8; 12];
-    read_exact_or_format(f, &mut params_buf, "blob missing Argon2 params")?;
-    header_len += 12;
-    let mem_kib = u32::from_be_bytes([params_buf[0], params_buf[1], params_buf[2], params_buf[3]]);
-    let t_cost = u32::from_be_bytes([params_buf[4], params_buf[5], params_buf[6], params_buf[7]]);
-    let p_cost = u32::from_be_bytes([params_buf[8], params_buf[9], params_buf[10], params_buf[11]]);
-    validate_argon2_params(mem_kib, t_cost, p_cost).map_err(CryptError::Format)?;
-
-    let mut salt_len_buf = [0u8; 1];
-    read_exact_or_format(f, &mut salt_len_buf, "missing salt length")?;
-    header_len += 1;
-    let salt_len = salt_len_buf[0] as usize;
-    if salt_len != SALT_LEN {
-        return Err(CryptError::Format(format!(
-            "invalid salt length: expected {}, got {}",
-            SALT_LEN, salt_len
-        )));
-    }
-    let mut salt = [0u8; SALT_LEN];
-    read_exact_or_format(f, &mut salt, "missing salt bytes")?;
-    header_len += SALT_LEN as u64;
-
-    let mut nonce_len_buf = [0u8; 1];
-    read_exact_or_format(f, &mut nonce_len_buf, "missing nonce length")?;
-    header_len += 1;
-    let nonce_len = nonce_len_buf[0] as usize;
-    if nonce_len != XNONCE_LEN {
-        return Err(CryptError::Format(format!(
-            "invalid nonce length: expected {}, got {}",
-            XNONCE_LEN, nonce_len
-        )));
-    }
-    let mut nonce = [0u8; XNONCE_LEN];
-    read_exact_or_format(f, &mut nonce, "missing nonce bytes")?;
-    header_len += XNONCE_LEN as u64;
-
-    let mut aad_len_buf = [0u8; 2];
-    read_exact_or_format(f, &mut aad_len_buf, "missing AAD length")?;
-    header_len += 2;
-    let aad_len = u16::from_be_bytes(aad_len_buf) as usize;
-
-    let mut aad = vec![0u8; aad_len];
-    read_exact_or_format(f, &mut aad, "missing AAD bytes")?;
-    header_len += aad_len as u64;
-
-    let mut ct_len_buf = [0u8; 8];
-    read_exact_or_format(f, &mut ct_len_buf, "missing ciphertext length")?;
-    header_len += 8;
-    let ct_len_u64 = u64::from_be_bytes(ct_len_buf);
-    let ciphertext_len = usize::try_from(ct_len_u64)
-        .map_err(|_| CryptError::Format("ciphertext length overflow".into()))?;
-    if ct_len_u64 < 16 {
-        return Err(CryptError::Format("ciphertext shorter than 16-byte Poly1305 tag".into()));
-    }
-
-    let expected_total = header_len
-        .checked_add(ct_len_u64)
-        .ok_or_else(|| CryptError::Format("ciphertext length overflow".into()))?;
-    if file_len < expected_total {
-        return Err(CryptError::Format("missing ciphertext bytes".into()));
-    }
-    if file_len > expected_total {
-        return Err(CryptError::Format("unexpected trailing bytes in encrypted blob".into()));
-    }
-
-    let aad_map = parse_aad_map(&aad)
+    let aad_map = parse_aad_map(&hdr.aad)
         .map_err(|e| CryptError::Format(format!("Invalid SGPGv{} AAD: {}", format_version, e)))?;
     if format_version == 1 {
         if aad_map.get("type").map(String::as_str) == Some("file") {
@@ -295,10 +187,10 @@ fn inspect_sgpg_stream_after_magic(
         format_version,
         blob_type: aad_map.get("type").cloned(),
         fingerprint: aad_map.get("fp").cloned(),
-        mem_kib,
-        t_cost,
-        p_cost,
-        ciphertext_len,
+        mem_kib: hdr.mem_kib,
+        t_cost: hdr.t_cost,
+        p_cost: hdr.p_cost,
+        ciphertext_len: hdr.ciphertext_len,
         padding_enabled: format_version >= 2,
     })
 }
@@ -1024,6 +916,7 @@ pub fn decrypt_workflow_with_password_in_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::{SALT_LEN, XNONCE_LEN};
     use crate::crypto::PubencSignature;
     use ed25519_dalek::{Signer, SigningKey};
 
