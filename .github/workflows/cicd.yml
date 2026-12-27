@@ -249,21 +249,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install sigstore CLI
-        run: |
-          set -euo pipefail
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --no-cache-dir sigstore==3.6.1
-
       - name: Sign binaries with Sigstore
-        run: |
-          set -euo pipefail
-          cd artifacts
-          shopt -s nullglob
-          for f in *.tar.gz *.zip *.sha256; do
-            echo "Signing $f"
-            sigstore sign "$f" --bundle "$f.sigstore"
-          done
+        uses: sigstore/gh-action-sigstore-python@5b79a39c381910c090341a2c9b0bf022c8b387e1 # v3.4.0
+        with:
+          inputs: |
+            artifacts/*.tar.gz
+            artifacts/*.sha256
+          release-signing-artifacts: false
 
       - name: Create Release
         id: create_release

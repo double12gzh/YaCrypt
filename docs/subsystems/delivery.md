@@ -20,7 +20,7 @@ Python 回归检查先运行，Cargo 格式、lint、测试、构建和依赖审
 ## 发布交接与边界
 
 当前 CI 的 `check` 在 `ubuntu-24.04` 与 `macos-15` 双平台矩阵上对全量分支 push 与 PR 执行完整门禁（已移除 `docs/**` 和 `*.md` 的 `paths-ignore`，确保文档断链与治理测试始终生效）；`build` 仅在 `v*` tag 发布或手动 `workflow_dispatch` 时运行，使用 `ubuntu-24.04`（`x86_64-unknown-linux-gnu`）与单个 `macos-15` runner（顺序构建 `aarch64-apple-darwin` 与 `x86_64-apple-darwin`）。
-tag 的 `publish-crate`（最小权限 `contents: read`，前置校验 tag 与双 `Cargo.toml` 版本一致并附带 `User-Agent` 请求 `crates.io`）与 `create-release`（均接入 `environment: release` 保护、使用 `merge-multiple: true` 扁平化产物并自校验 `.sha256`、`git-cliff` SHA-512 校验、锁死 `sigstore` 版本、随机分隔符写入 `$GITHUB_OUTPUT`）都依赖 `check`/`build`，彼此独立；
+tag 的 `publish-crate`（最小权限 `contents: read`，前置校验 tag 与双 `Cargo.toml` 版本一致并附带 `User-Agent` 请求 `crates.io`）与 `create-release`（均接入 `environment: release` 保护、使用 `merge-multiple: true` 扁平化产物并自校验 `.sha256`、`git-cliff` SHA-512 校验、按 Commit SHA 锁定的官方 `sigstore/gh-action-sigstore-python` 隔离签名生成 `.sigstore.json`、随机分隔符写入 `$GITHUB_OUTPUT`）都依赖 `check`/`build`，彼此独立；
 GitHub Release 存在不代表 crates.io 发布成功。远端保护规则未在本地验证。
 候选分支集成、main 合并、推送和发布分开记录，后续交付需要对应授权；没有后台调度器。
 当前 [协作闭环](coordination.md) 支持真实多运行器、质量证据提案、显式批准任务及候选反馈；自动循环不获得 main/push/release 权限。

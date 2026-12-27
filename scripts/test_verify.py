@@ -242,14 +242,18 @@ fi
         self.assertIn("crates/yacrypt-core/Cargo.toml", publish_sec)
         self.assertIn("YaCrypt-CI/", publish_sec)
 
-        # 3. create-release environment protection, flat artifact checksums, pinned sigstore, verified git-cliff, random output delimiter
+        # 3. create-release environment protection, flat artifact checksums, SHA-pinned sigstore action (no bare pip PEP 668), verified git-cliff, random output delimiter
         release_sec = cicd.split("create-release:", 1)[1]
         self.assertIn("environment: release", release_sec)
         self.assertIn("merge-multiple: true", release_sec)
         self.assertNotIn("find . -type f", release_sec)
         self.assertIn("sha256sum -c", release_sec)
         self.assertIn("sha512sum -c", release_sec)
-        self.assertIn("sigstore==", release_sec)
+        self.assertNotIn("python3 -m pip install", release_sec)
+        self.assertRegex(
+            release_sec,
+            r"uses:\s+sigstore/gh-action-sigstore-python@[0-9a-f]{40}\b",
+        )
         self.assertIn("openssl rand -hex", release_sec)
 
         # 4. Makefile .PHONY build/release/debug/audit without stale non-PHONY binary targets, and --locked installs
@@ -265,10 +269,14 @@ fi
         self.assertNotIn("cargo-udeps", setup_dev)
         self.assertIn("cargo install cargo-deny --version 0.20.2 --locked", setup_dev)
 
-        # 6. LICENSE, rust-toolchain.toml, rust-version, yacrypt-core package metadata, and clean deny.toml
+        # 6. LICENSE (root + yacrypt-core), rust-toolchain.toml, rust-version, yacrypt-core package metadata, and clean deny.toml
         license_path = ROOT / "LICENSE"
         self.assertTrue(license_path.is_file(), "Root MIT LICENSE file must exist")
-        self.assertIn("Permission is hereby granted, free of charge", license_path.read_text(encoding="utf-8"))
+        license_text = license_path.read_text(encoding="utf-8")
+        self.assertIn("Permission is hereby granted, free of charge", license_text)
+        core_license_path = ROOT / "crates/yacrypt-core/LICENSE"
+        self.assertTrue(core_license_path.is_file(), "crates/yacrypt-core/LICENSE must exist for crate packaging")
+        self.assertEqual(core_license_path.read_text(encoding="utf-8"), license_text)
 
         toolchain_path = ROOT / "rust-toolchain.toml"
         self.assertTrue(toolchain_path.is_file(), "rust-toolchain.toml must exist")
