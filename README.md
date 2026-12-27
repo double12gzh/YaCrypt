@@ -107,7 +107,7 @@ yacrypt decrypt 8f3a1c90e4b27d15.pubenc --private-key alice -o secret.txt
 
 ## 所有命令
 
-> 支持全局 `--keystore-dir <DIR>` 与环境变量 `YACRYPT_KEYSTORE`（若当前目录已存在 `./keystore` 则优先兼容读写，否则默认使用 `0700` 权限的 `~/.yacrypt/keystore`）。
+> 支持全局 `--keystore-dir <DIR>` 与环境变量 `YACRYPT_KEYSTORE`（默认使用 `0700` 权限的 `~/.yacrypt/keystore`，不会隐式读取当前工作目录下的 `./keystore` 以防不受信任目录劫持信任锚）。
 
 ### 1. `tui`（或无参数运行）— 启动交互式终端工作台
 

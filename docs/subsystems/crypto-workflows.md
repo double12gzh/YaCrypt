@@ -20,8 +20,8 @@
   - `preflight_validate_recipient_pubkey` 拦截误传 Ed25519 `public_<FP>.asc`（及重命名副本）、
     未导入的合并公钥包与 L-1 低阶点。
   - `decrypt_workflow_with_password_in_dir` 仅接受 `SCFv2`（前置拒绝已退役的 `SCFv1`）：读取 X25519 私钥备份、认证解密内容，通过 `verify_pubenc_v2_signature` 校验 Ed25519 签名与信任锚后才写明文；共享秘密必须具有贡献性。
-- 签名信任锚优先使用显式 `signer`（支持完整 64 位 hex 指纹、当前有效本地密钥环别名或 `public_<FP>.asc`，
-  拒绝短 hex 前缀、孤立残留别名、未导入公钥包与 `x25519_public_*.asc`），否则取私钥备份身份指纹。
+- 签名信任锚优先使用显式 `signer`（支持完整 64 位 hex 指纹、当前有效且经读取核验 `public_<FP>.asc` 公钥内容与弱公钥检查的本地密钥环别名，或显式 `public_<FP>.asc` 路径；
+  拒绝短 hex 前缀、缺失/被篡改公钥的孤儿别名、未导入公钥包、`x25519_public_*.asc` 及工作目录同名裸文件遮蔽），否则取私钥备份身份指纹。
   有签名时校验签名及信任锚；无签名时仅在未要求签名时接受。
 - `inspect_file` 与 `inspect_pubenc_file` 通过 `O_NONBLOCK` 仅打开普通文件，流式只读容器头部与 `aad_len`，
   支持 `SCFv2`（`.pubenc`）、`SGPGv2`（`type=file` `.enc`）与 `SGPGv1`（`type=ed25519|x25519` `.asc.enc` 私钥备份），明确拒绝已下线的 `SCFv1` 与 `SGPGv1 type=file`：校验头部与 AAD 一致性（含 `SCFv2` `flags=0x00`/禁用外层签名字段检测），结合文件长度核算 `ciphertext_len` 并校验截断/尾随字节，

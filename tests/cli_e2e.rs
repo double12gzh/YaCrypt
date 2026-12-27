@@ -669,10 +669,12 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
 fn cli_encrypt_failure_rolls_back_fresh_keypair_and_preflight_blocks_early() {
     let dir = std::env::temp_dir().join(format!("yacrypt_rollback_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("keystore")).unwrap(); // pre-existing ./keystore takes priority
+    // Planting an untrusted ./keystore in CWD MUST NOT hijack ~/.yacrypt/keystore!
+    fs::create_dir_all(dir.join("keystore")).unwrap();
     fs::write(dir.join("f.txt"), b"rollback test").unwrap();
+    let home_ks = dir.join("_test_home").join(".yacrypt").join("keystore");
 
-    // 1. 第一次运行（默认自动生成强口令：直接回车确认默认 true）：成功，./keystore 写入 5 个文件
+    // 1. 第一次运行（默认自动生成强口令：直接回车确认默认 true）：成功，写入 ~/.yacrypt/keystore（CWD ./keystore 保持为空）
     let (code1, sig1, out1) = run_with_pty(
         &dir,
         &["encrypt", "f.txt"],
@@ -681,7 +683,12 @@ fn cli_encrypt_failure_rolls_back_fresh_keypair_and_preflight_blocks_early() {
     assert_eq!(sig1, None);
     assert_eq!(code1, 0, "first encrypt failed: {}", out1);
     assert!(out1.contains("Backup password generated:"));
-    let count1 = fs::read_dir(dir.join("keystore")).unwrap().count();
+    assert_eq!(
+        fs::read_dir(dir.join("keystore")).unwrap().count(),
+        0,
+        "untrusted CWD ./keystore must never be used implicitly"
+    );
+    let count1 = fs::read_dir(&home_ks).unwrap().count();
     assert_eq!(count1, 5);
     let first_pubenc = find_single_file_with_ext(&dir, "pubenc");
 
@@ -692,7 +699,7 @@ fn cli_encrypt_failure_rolls_back_fresh_keypair_and_preflight_blocks_early() {
         .unwrap();
     assert!(!preflight_conflict.status.success());
     assert!(String::from_utf8_lossy(&preflight_conflict.stderr).contains("already exists"));
-    assert_eq!(fs::read_dir(dir.join("keystore")).unwrap().count(), count1);
+    assert_eq!(fs::read_dir(&home_ks).unwrap().count(), count1);
 
     // 3. 步骤 2 失败回滚：目标输出父目录不存在（通过前置 exists 检查，但在步骤 2 落盘时失败），新生成的密钥与 label 均回滚
     let (code2, sig2, out2) = run_with_pty(
@@ -703,7 +710,7 @@ fn cli_encrypt_failure_rolls_back_fresh_keypair_and_preflight_blocks_early() {
     assert_eq!(sig2, None);
     assert_ne!(code2, 0, "second encrypt should fail: {}", out2);
     assert!(out2.contains("rolled back"), "rollback note missing: {}", out2);
-    let count2 = fs::read_dir(dir.join("keystore")).unwrap().count();
+    let count2 = fs::read_dir(&home_ks).unwrap().count();
     assert_eq!(count2, count1, "fresh keypair files or labels.tsv were not rolled back");
 
     let _ = fs::remove_dir_all(&dir);
@@ -713,7 +720,16 @@ fn cli_encrypt_failure_rolls_back_fresh_keypair_and_preflight_blocks_early() {
 fn cli_inspect_key_list_and_symmetric_mode() {
     let dir = std::env::temp_dir().join(format!("yacrypt_sym_inspect_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("keystore")).unwrap();
+    // Plant an attacker CWD ./keystore AND a rogue CWD directory named "alice-main" to prove neither hijacks ~/.yacrypt/keystore or label resolution
+    let rogue_cwd_ks = dir.join("keystore");
+    fs::create_dir_all(&rogue_cwd_ks).unwrap();
+    let attacker = yacrypt_core::keystore::generate_and_store_keys_with_label(
+        &rogue_cwd_ks,
+        Some("attacker-pass-1234"),
+        Some("alice-main"),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("alice-main")).unwrap();
 
     // 1. Symmetric encrypt (-c)
     fs::write(dir.join("notes.txt"), b"symmetric payload 2026").unwrap();
@@ -799,7 +815,19 @@ fn cli_inspect_key_list_and_symmetric_mode() {
     let kl_stdout = String::from_utf8_lossy(&out_kl.stdout);
     assert!(kl_stdout.contains("1 keypair(s) found"));
     assert!(kl_stdout.contains("[alice-main]"));
+    assert!(!kl_stdout.contains(&attacker.fingerprint), "CWD ./keystore hijacked key-list!");
     assert!(kl_stdout.contains("pub=✅ priv=✅"));
+
+    // Encrypting to label "alice-main" works even though a directory "./alice-main" exists in CWD!
+    let enc_by_lbl = isolated_cmd(&dir)
+        .args(["encrypt", "notes.txt", "--key", "alice-main", "-o", "lbl_out.pubenc"])
+        .output()
+        .unwrap();
+    assert!(
+        enc_by_lbl.status.success(),
+        "CWD directory './alice-main' shadowed keyring label: {}",
+        String::from_utf8_lossy(&enc_by_lbl.stderr)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

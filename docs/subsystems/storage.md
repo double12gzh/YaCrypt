@@ -7,8 +7,9 @@
 `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
 （`--force` 导入时亦禁止将本地已有私钥配对的 `x25519_public_<FP>.asc` 覆盖为不匹配的 X25519 公钥）；
 `change_keypair_password` 使用新随机 salt/nonce 同步轮换两把私钥备份口令。
-`resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` > 当前工作目录已存在的 `./keystore` >
-`$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录。
+`resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` >
+`$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录（仅无 `HOME` 时兜底 `keystore`，绝不隐式优先读取当前工作目录 `./keystore` 防信任锚投毒）；`ensure_keystore_dir` 拒绝符号链接目录并以 `0700` 创建/收紧 `.yacrypt` 与 `keystore`。
+裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配，不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止 `.`、`..`、前导 `-` 与 `.asc`/`.enc` 后缀。
 本地密钥别名仅保存在 `keystore/labels.tsv`（`0600`，自动过滤已删除密钥的孤立条目），严守 M-3 绝不写入密文、AAD 或导出的公钥包。
 [utils.rs](../../crates/yacrypt-core/src/utils.rs) 的 `open_regular_file_nonblocking`、`preflight_check_output_path` 与
 `write_file_strict_with_options` 统一检查普通文件输入与敏感输出；调用者负责决定路径与 `force`。

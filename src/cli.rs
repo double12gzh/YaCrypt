@@ -43,7 +43,7 @@ pub enum CompletionShell {
 #[derive(Parser)]
 #[command(author, version, about)]
 pub struct Cli {
-    /// Custom keystore directory (overrides YACRYPT_KEYSTORE, ./keystore, and ~/.yacrypt/keystore)
+    /// Custom keystore directory (overrides YACRYPT_KEYSTORE and ~/.yacrypt/keystore)
     #[arg(long, global = true, value_name = "DIR")]
     pub keystore_dir: Option<PathBuf>,
 
@@ -628,14 +628,7 @@ pub fn cmd_decrypt_backup(
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let enc_path = match enc_arg.filter(|s| !s.trim().is_empty()) {
-        Some(arg) => {
-            let direct = Path::new(arg);
-            if direct.exists() {
-                direct.to_path_buf()
-            } else {
-                resolve_signing_key_arg(keystore_dir, arg)?
-            }
-        }
+        Some(arg) => resolve_signing_key_arg(keystore_dir, arg)?,
         None if is_interactive_tty() => {
             let entry = select_keyring_entry_interactively(
                 keystore_dir,

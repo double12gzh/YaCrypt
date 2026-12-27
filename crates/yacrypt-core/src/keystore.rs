@@ -82,9 +82,8 @@ impl KeyringEntry {
 /// 解析生效的本地 keystore 目录，优先级：
 /// 1. 显式传入的 `--keystore-dir`
 /// 2. 环境变量 `YACRYPT_KEYSTORE`
-/// 3. 当前工作目录下已存在的 `./keystore`（向后兼容既有脚本与测试）
-/// 4. `$HOME/.yacrypt/keystore`
-/// 5. 兜底 `./keystore`
+/// 3. `$HOME/.yacrypt/keystore`（严禁隐式优先读取不可信的当前工作目录 `./keystore`）
+/// 4. 仅在无 `HOME` 环境变量时兜底 `./keystore`
 pub fn resolve_keystore_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         if !p.as_os_str().is_empty() {
@@ -96,28 +95,58 @@ pub fn resolve_keystore_dir(explicit: Option<&Path>) -> PathBuf {
             return PathBuf::from(env_dir);
         }
     }
-    let cwd_ks = PathBuf::from("keystore");
-    if cwd_ks.exists() {
-        return cwd_ks;
-    }
     if let Some(home) = std::env::var_os("HOME") {
         if !home.is_empty() {
             return PathBuf::from(home).join(".yacrypt").join("keystore");
         }
     }
-    cwd_ks
+    PathBuf::from("keystore")
 }
 
-/// 创建并收紧 keystore 目录权限为 `0700`（若父目录为新建的 `.yacrypt` 也一并设为 `0700`）
+fn ensure_secure_dir_0700(dir: &Path) -> Result<(), CryptError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Refusing to use symlink as keystore directory: {}", dir.display()),
+            )
+            .into());
+        }
+        if !ft.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Keystore path is not a directory: {}", dir.display()),
+            )
+            .into());
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Refusing to use non-regular directory as keystore: {}", dir.display()),
+        )
+        .into());
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// 创建并收紧 keystore 目录权限为 `0700`（拒绝符号链接，新建时即按 `0700` 创建，若父目录为 `.yacrypt` 亦强制收紧为 `0700`）
 pub fn ensure_keystore_dir(keystore_dir: &Path) -> Result<(), CryptError> {
     if let Some(parent) = keystore_dir.parent() {
-        if parent.file_name().and_then(|s| s.to_str()) == Some(".yacrypt") && !parent.exists() {
-            fs::create_dir_all(parent)?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        if parent.file_name().and_then(|s| s.to_str()) == Some(".yacrypt") {
+            ensure_secure_dir_0700(parent)?;
         }
     }
-    fs::create_dir_all(keystore_dir)?;
-    fs::set_permissions(keystore_dir, fs::Permissions::from_mode(0o700))?;
+    ensure_secure_dir_0700(keystore_dir)?;
     Ok(())
 }
 
@@ -128,16 +157,31 @@ pub fn is_contributory_x25519_pubkey(pub_bytes: &[u8; 32]) -> bool {
     probe.diffie_hellman(&pk).was_contributory()
 }
 
-/// 校验本地别名合法性（仅存本地 `0600` 索引，严禁含控制字符/路径分隔符或伪装成 `>=16` 位十六进制指纹前缀）
+/// 判断参数是否显式具有密钥文件路径特征（包含路径分隔符或以 `.asc` / `.enc` 结尾），防止工作目录同名裸文件遮蔽密钥环别名
+pub(crate) fn is_explicit_key_path_syntax(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    arg.contains('/') || arg.contains('\\') || lower.ends_with(".asc") || lower.ends_with(".enc")
+}
+
+/// 校验本地别名合法性（仅存本地 `0600` 索引，严禁含控制字符/路径分隔符、`.`/`..`、前导 `-`、密钥后缀或 `>=16` 位 hex 前缀）
 pub fn validate_key_label(label: &str) -> Result<String, CryptError> {
     let trimmed = label.trim();
     let char_count = trimmed.chars().count();
     if trimmed.is_empty() || char_count > 64 {
         return Err(CryptError::Key("Key label must be between 1 and 64 characters".into()));
     }
+    if matches!(trimmed, "." | "..") || trimmed.starts_with('-') {
+        return Err(CryptError::Key("Key label cannot be '.', '..', or start with '-'".into()));
+    }
     if trimmed.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '|' | '=')) {
         return Err(CryptError::Key(
             "Key label must not contain control characters, '/', '\\', '|', or '='".into(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".asc") || lower.ends_with(".enc") {
+        return Err(CryptError::Key(
+            "Key label cannot end with '.asc' or '.enc' (reserved for key file paths)".into(),
         ));
     }
     if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -641,85 +685,67 @@ pub fn find_keyring_entry(keystore_dir: &Path, selector: &str) -> Result<Keyring
     }
 }
 
-/// 解析 `--key` / `--public-key` 参数（支持既有文件路径、本地别名或 `>= 16` 位十六进制指纹前缀）
+/// 解析 `--key` / `--public-key` 参数（显式路径语法按文件解析，裸选择器仅在密钥环中按别名或 `>= 16` 位指纹前缀匹配，防 CWD 同名文件劫持）
 pub fn resolve_recipient_key_arg(keystore_dir: &Path, arg: &str) -> Result<PathBuf, CryptError> {
-    let p = Path::new(arg.trim());
-    if p.exists() {
-        return Ok(p.to_path_buf());
-    }
-    match find_keyring_entry(keystore_dir, arg) {
-        Ok(entry) => {
-            let disp = entry.display_name();
-            entry.x25519_pub_path.ok_or_else(|| {
-                CryptError::Key(format!(
-                    "Key {} is missing its X25519 encryption public key file in {}",
-                    disp,
-                    keystore_dir.display()
-                ))
-            })
+    let trimmed = arg.trim();
+    if is_explicit_key_path_syntax(trimmed) {
+        let p = Path::new(trimmed);
+        if p.exists() {
+            return Ok(p.to_path_buf());
         }
-        Err(lookup_err) => {
-            if arg.contains('/') || arg.contains('\\') || arg.ends_with(".asc") {
-                Err(CryptError::Key(format!("Public key file not found: {}", arg)))
-            } else {
-                Err(lookup_err)
-            }
-        }
+        return Err(CryptError::Key(format!("Public key file not found: {}", trimmed)));
     }
+    let entry = find_keyring_entry(keystore_dir, trimmed)?;
+    let disp = entry.display_name();
+    entry.x25519_pub_path.ok_or_else(|| {
+        CryptError::Key(format!(
+            "Key {} is missing its X25519 encryption public key file in {}",
+            disp,
+            keystore_dir.display()
+        ))
+    })
 }
 
-/// 解析 `--private-key` 参数（支持既有文件路径、本地别名或 `>= 16` 位十六进制指纹前缀）
+/// 解析 `--private-key` 参数（显式路径语法按文件解析，裸选择器仅在密钥环中按别名或 `>= 16` 位指纹前缀匹配，防 CWD 同名文件劫持）
 pub fn resolve_decrypt_key_arg(keystore_dir: &Path, arg: &str) -> Result<PathBuf, CryptError> {
-    let p = Path::new(arg.trim());
-    if p.exists() {
-        return Ok(p.to_path_buf());
-    }
-    match find_keyring_entry(keystore_dir, arg) {
-        Ok(entry) => {
-            let disp = entry.display_name();
-            entry.x25519_enc_path.ok_or_else(|| {
-                CryptError::Key(format!(
-                    "Key {} only has public key(s) in {}; encrypted X25519 private key backup is not present",
-                    disp,
-                    keystore_dir.display()
-                ))
-            })
+    let trimmed = arg.trim();
+    if is_explicit_key_path_syntax(trimmed) {
+        let p = Path::new(trimmed);
+        if p.exists() {
+            return Ok(p.to_path_buf());
         }
-        Err(lookup_err) => {
-            if arg.contains('/') || arg.contains('\\') || arg.ends_with(".enc") {
-                Err(CryptError::Key(format!("Private key file not found: {}", arg)))
-            } else {
-                Err(lookup_err)
-            }
-        }
+        return Err(CryptError::Key(format!("Private key file not found: {}", trimmed)));
     }
+    let entry = find_keyring_entry(keystore_dir, trimmed)?;
+    let disp = entry.display_name();
+    entry.x25519_enc_path.ok_or_else(|| {
+        CryptError::Key(format!(
+            "Key {} only has public key(s) in {}; encrypted X25519 private key backup is not present",
+            disp,
+            keystore_dir.display()
+        ))
+    })
 }
 
-/// 解析 `--sign-key` 参数（支持既有文件路径、本地别名或 `>= 16` 位十六进制指纹前缀）
+/// 解析 `--sign-key` 参数（显式路径语法按文件解析，裸选择器仅在密钥环中按别名或 `>= 16` 位指纹前缀匹配，防 CWD 同名文件劫持）
 pub fn resolve_signing_key_arg(keystore_dir: &Path, arg: &str) -> Result<PathBuf, CryptError> {
-    let p = Path::new(arg.trim());
-    if p.exists() {
-        return Ok(p.to_path_buf());
-    }
-    match find_keyring_entry(keystore_dir, arg) {
-        Ok(entry) => {
-            let disp = entry.display_name();
-            entry.ed25519_enc_path.ok_or_else(|| {
-                CryptError::Key(format!(
-                    "Key {} only has public key(s) in {}; encrypted Ed25519 signing private key backup is not present",
-                    disp,
-                    keystore_dir.display()
-                ))
-            })
+    let trimmed = arg.trim();
+    if is_explicit_key_path_syntax(trimmed) {
+        let p = Path::new(trimmed);
+        if p.exists() {
+            return Ok(p.to_path_buf());
         }
-        Err(lookup_err) => {
-            if arg.contains('/') || arg.contains('\\') || arg.ends_with(".enc") {
-                Err(CryptError::Key(format!("Signing key file not found: {}", arg)))
-            } else {
-                Err(lookup_err)
-            }
-        }
+        return Err(CryptError::Key(format!("Signing key file not found: {}", trimmed)));
     }
+    let entry = find_keyring_entry(keystore_dir, trimmed)?;
+    let disp = entry.display_name();
+    entry.ed25519_enc_path.ok_or_else(|| {
+        CryptError::Key(format!(
+            "Key {} only has public key(s) in {}; encrypted Ed25519 signing private key backup is not present",
+            disp,
+            keystore_dir.display()
+        ))
+    })
 }
 
 fn build_bundle_signing_payload(ed25519_pub: &[u8; 32], x25519_pub: &[u8; 32]) -> Vec<u8> {
@@ -1322,6 +1348,51 @@ mod tests {
         assert!(load_signing_key_with_password(&sym_enc, old_pw).is_err());
         assert!(decrypt_backup_with_password(&sym_enc, old_pw, Some(&dir.join("out.der")), false)
             .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keystore_anti_hijacking_labels_and_dir_permissions() {
+        // 1. Dangerous / flag-like / file-extension labels must be rejected
+        for bad_lbl in [".", "..", "-f", "--force", "evil.asc", "evil.enc"] {
+            assert!(
+                validate_key_label(bad_lbl).is_err(),
+                "validate_key_label must reject {:?}",
+                bad_lbl
+            );
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_ks_hijack_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 2. ensure_keystore_dir must tighten pre-existing loose .yacrypt parent (0755 -> 0700) and reject symlink keystore_dir
+        let loose_dot = dir.join(".yacrypt");
+        fs::create_dir_all(&loose_dot).unwrap();
+        fs::set_permissions(&loose_dot, fs::Permissions::from_mode(0o755)).unwrap();
+        let nested_ks = loose_dot.join("keystore");
+        ensure_keystore_dir(&nested_ks).unwrap();
+        assert_eq!(fs::metadata(&loose_dot).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&nested_ks).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let sym_target = dir.join("real_ks");
+        fs::create_dir_all(&sym_target).unwrap();
+        let sym_ks = dir.join("symlink_ks");
+        std::os::unix::fs::symlink(&sym_target, &sym_ks).unwrap();
+        assert!(
+            ensure_keystore_dir(&sym_ks).is_err(),
+            "ensure_keystore_dir must refuse symlink directory"
+        );
+
+        // 3. CWD existing entry ("src" always exists in repo root CWD) MUST NOT hijack keyring label "src"
+        let keys =
+            generate_and_store_keys_with_label(&nested_ks, Some("anti-hijack-pw-12"), Some("src"))
+                .unwrap();
+        assert_eq!(resolve_recipient_key_arg(&nested_ks, "src").unwrap(), keys.x25519_pub_path);
+        assert_eq!(resolve_decrypt_key_arg(&nested_ks, "src").unwrap(), keys.x25519_enc_path);
+        assert_eq!(resolve_signing_key_arg(&nested_ks, "src").unwrap(), keys.enc_path);
 
         let _ = fs::remove_dir_all(&dir);
     }

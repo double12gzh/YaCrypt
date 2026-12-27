@@ -9,8 +9,8 @@ use crate::crypto::{
 use crate::error::CryptError;
 use crate::file_ops::encrypt_file_with_key_in_dir;
 use crate::keystore::{
-    generate_and_store_keys_with_label, resolve_keystore_dir, scan_keystore, set_key_label,
-    GeneratedKeys,
+    generate_and_store_keys_with_label, is_explicit_key_path_syntax, resolve_keystore_dir,
+    scan_keystore, set_key_label, GeneratedKeys,
 };
 use crate::utils::{
     companion_instructions_path, compute_fingerprint, default_decrypt_output_path,
@@ -612,66 +612,97 @@ fn reject_x25519_pubkey_passed_as_signer(
     Ok(())
 }
 
-/// 解析用户传入的 `--signer` 参数（支持完整 64 位十六进制指纹、Ed25519 公钥 `.asc` 路径或本地别名；拒绝短 hex 前缀与 `x25519_public_*.asc`）
+fn load_and_verify_signer_ed25519_pubkey(
+    as_path: &Path,
+    expected_fp: Option<&str>,
+    keystore_dir: &Path,
+) -> Result<String, CryptError> {
+    let (f, _) = match open_regular_file_nonblocking(as_path, "Signer key file not found") {
+        Ok(res) => res,
+        Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
+        Err(e) => return Err(e),
+    };
+    reject_x25519_pubkey_passed_as_signer(as_path, None, keystore_dir)?;
+    const MAX_SIGNER_KEY_BYTES: u64 = 64 * 1024;
+    let mut content = String::new();
+    f.take(MAX_SIGNER_KEY_BYTES + 1)
+        .read_to_string(&mut content)
+        .map_err(|e| CryptError::Key(format!("Failed to read signer public key file: {}", e)))?;
+    if content.len() as u64 > MAX_SIGNER_KEY_BYTES {
+        return Err(CryptError::Key(format!(
+            "Signer public key file '{}' exceeds 64 KiB size limit",
+            as_path.display()
+        )));
+    }
+    let content_trimmed = content.trim();
+    if content_trimmed.starts_with("-----BEGIN YACRYPT PUBLIC KEY BUNDLE") {
+        return Err(CryptError::Key(format!(
+            "'{}' is a combined public key bundle; import it first via 'yacrypt key-import {}' or pass its Ed25519 public_<FP>.asc / local label",
+            as_path.display(),
+            as_path.display()
+        )));
+    }
+    let bytes = general_purpose::STANDARD
+        .decode(content_trimmed)
+        .map_err(|e| CryptError::Key(format!("Failed to decode signer public key file: {}", e)))?;
+    let key_bytes: [u8; 32] = bytes.try_into().map_err(|_| {
+        CryptError::Key("Invalid Ed25519 public key length (expected 32 bytes)".into())
+    })?;
+    reject_x25519_pubkey_passed_as_signer(as_path, Some(&key_bytes), keystore_dir)?;
+    let vk = VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|e| CryptError::Key(format!("Invalid Ed25519 public key: {}", e)))?;
+    if vk.is_weak() {
+        return Err(CryptError::Key(
+            "Refusing weak / small-order Ed25519 verifying key as --signer".into(),
+        ));
+    }
+    let computed_fp = compute_fingerprint(&vk.to_bytes());
+    if let Some(exp) = expected_fp {
+        if !computed_fp.eq_ignore_ascii_case(exp) {
+            return Err(CryptError::Key(format!(
+                "Signer public key file '{}' content fingerprint ({}) does not match expected keyring fingerprint ({})",
+                as_path.display(),
+                computed_fp,
+                exp.to_uppercase()
+            )));
+        }
+    }
+    Ok(computed_fp)
+}
+
+/// 解析用户传入的 `--signer` 参数（支持完整 64 位十六进制指纹、已验证公钥完整性的本地别名或显式 Ed25519 公钥路径；防 CWD 同名裸文件劫持）
 pub fn resolve_signer_fingerprint_in_dir(
     signer_arg: &str,
     keystore_dir: &Path,
 ) -> Result<String, CryptError> {
-    // 先按完整 64 位十六进制指纹解析，避免工作目录中同名文件遮蔽显式信任锚
     let trimmed = signer_arg.trim();
     if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Ok(trimmed.to_uppercase());
     }
 
-    let as_path = Path::new(trimmed);
-    match open_regular_file_nonblocking(as_path, "Signer key file not found") {
-        Ok((f, _)) => {
-            reject_x25519_pubkey_passed_as_signer(as_path, None, keystore_dir)?;
-            const MAX_SIGNER_KEY_BYTES: u64 = 64 * 1024;
-            let mut content = String::new();
-            f.take(MAX_SIGNER_KEY_BYTES + 1).read_to_string(&mut content).map_err(|e| {
-                CryptError::Key(format!("Failed to read signer public key file: {}", e))
-            })?;
-            if content.len() as u64 > MAX_SIGNER_KEY_BYTES {
-                return Err(CryptError::Key(format!(
-                    "Signer public key file '{}' exceeds 64 KiB size limit",
-                    as_path.display()
-                )));
-            }
-            let content_trimmed = content.trim();
-            if content_trimmed.starts_with("-----BEGIN YACRYPT PUBLIC KEY BUNDLE") {
-                return Err(CryptError::Key(format!(
-                    "'{}' is a combined public key bundle; import it first via 'yacrypt key-import {}' or pass its Ed25519 public_<FP>.asc / local label",
-                    as_path.display(),
-                    as_path.display()
-                )));
-            }
-            let bytes = general_purpose::STANDARD.decode(content_trimmed).map_err(|e| {
-                CryptError::Key(format!("Failed to decode signer public key file: {}", e))
-            })?;
-            let key_bytes: [u8; 32] = bytes.try_into().map_err(|_| {
-                CryptError::Key("Invalid Ed25519 public key length (expected 32 bytes)".into())
-            })?;
-            reject_x25519_pubkey_passed_as_signer(as_path, Some(&key_bytes), keystore_dir)?;
-            let vk = VerifyingKey::from_bytes(&key_bytes)
-                .map_err(|e| CryptError::Key(format!("Invalid Ed25519 public key: {}", e)))?;
-            if vk.is_weak() {
-                return Err(CryptError::Key(
-                    "Refusing weak / small-order Ed25519 verifying key as --signer".into(),
-                ));
-            }
-            return Ok(compute_fingerprint(&vk.to_bytes()));
-        }
-        Err(CryptError::Crypto(_)) => {}
-        Err(e) => return Err(e),
+    if is_explicit_key_path_syntax(trimmed) {
+        return load_and_verify_signer_ed25519_pubkey(Path::new(trimmed), None, keystore_dir);
     }
 
-    // 精确匹配当前活跃本地 keystore 条目的别名（严禁使用无对应密钥文件的孤儿 label，且严禁对 --signer 启用短 hex 前缀匹配）
+    // 精确匹配本地 keystore 条目的别名，并强制读取和校验其 public_<FP>.asc 公钥内容与指纹（拒绝孤儿条目、弱公钥或篡改文件）
     if let Ok(entries) = scan_keystore(keystore_dir) {
         if let Some(entry) = entries.into_iter().find(|e| {
             e.label.as_deref().map(|lbl| lbl.eq_ignore_ascii_case(trimmed)).unwrap_or(false)
         }) {
-            return Ok(entry.fingerprint);
+            let disp = entry.display_name();
+            let ed_pub_path = entry.ed25519_pub_path.ok_or_else(|| {
+                CryptError::Key(format!(
+                    "Signer key {} in {} is missing its Ed25519 verifying public key file (public_{}.asc)",
+                    disp,
+                    keystore_dir.display(),
+                    entry.fingerprint
+                ))
+            })?;
+            return load_and_verify_signer_ed25519_pubkey(
+                &ed_pub_path,
+                Some(&entry.fingerprint),
+                keystore_dir,
+            );
         }
     }
 
@@ -1029,6 +1060,55 @@ mod tests {
             keys.fingerprint
         );
         assert!(resolve_signer_fingerprint_in_dir(&keys.fingerprint[..16], &ks_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signer_label_verifies_ed25519_pubkey_and_ignores_cwd_bare_entry() {
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_signer_hijack_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ks_dir = dir.join("keystore");
+        // "Cargo.toml" exists as a regular file in the repo root CWD; label "Cargo.toml" MUST resolve from keystore, not CWD file!
+        let keys = crate::keystore::generate_and_store_keys_with_label(
+            &ks_dir,
+            Some("signer-hijack-pw-12"),
+            Some("Cargo.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_signer_fingerprint_in_dir("Cargo.toml", &ks_dir).unwrap(),
+            keys.fingerprint
+        );
+
+        // Tampering public_<FP>.asc content with another Ed25519 key MUST cause --signer <label> to fail closed
+        let other_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+        let saved_pub = std::fs::read(&keys.pub_path).unwrap();
+        std::fs::write(
+            &keys.pub_path,
+            general_purpose::STANDARD.encode(other_sk.verifying_key().to_bytes()),
+        )
+        .unwrap();
+        assert!(
+            resolve_signer_fingerprint_in_dir("Cargo.toml", &ks_dir).is_err(),
+            "--signer <label> must reject tampered public_<FP>.asc"
+        );
+        std::fs::write(&keys.pub_path, &saved_pub).unwrap();
+        assert_eq!(
+            resolve_signer_fingerprint_in_dir("Cargo.toml", &ks_dir).unwrap(),
+            keys.fingerprint
+        );
+
+        // Deleting public_<FP>.asc while leaving recovery_instructions_<FP>.txt intact MUST also fail closed
+        std::fs::remove_file(&keys.pub_path).unwrap();
+        assert!(keys.instr_path.exists());
+        assert!(
+            resolve_signer_fingerprint_in_dir("Cargo.toml", &ks_dir).is_err(),
+            "--signer <label> must reject entry missing public_<FP>.asc"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

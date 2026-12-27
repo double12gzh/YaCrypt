@@ -107,7 +107,7 @@ Enter the backup password set during encryption to decrypt and automatically enf
 
 ## All Commands
 
-> Supports global `--keystore-dir <DIR>` and `YACRYPT_KEYSTORE` (prioritizing an existing `./keystore` in CWD for backward compatibility, otherwise defaulting to `0700` `~/.yacrypt/keystore`).
+> Supports global `--keystore-dir <DIR>` and `YACRYPT_KEYSTORE` (defaults to `0700` `~/.yacrypt/keystore` and never implicitly loads an untrusted `./keystore` from the current working directory).
 
 ### 1. `tui` (or run with no arguments) — Launch Interactive Terminal Workbench
 
