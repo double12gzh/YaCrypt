@@ -5,8 +5,10 @@ members = ["crates/yacrypt-core"]
 name = "yacrypt"
 version = "1.0.0"
 edition = "2021"
+rust-version = "1.88"
 authors = ["double12gzh"]
 license = "MIT"
+readme = "README.md"
 description = "Secure file encryption/decryption CLI tool using Argon2id, XChaCha20-Poly1305, X25519, and Ed25519."
 categories = ["security", "cryptography", "command-line-utilities"]
 keywords = ["encryption", "cryptography", "x25519", "ed25519", "xchacha20poly1305"]
@@ -20,9 +22,11 @@ exclude = [
     "AGENTS.md",
     "CLAUDE.md",
     "LESSONS.md",
+    "Makefile",
     "cliff.toml",
     "deny.toml",
     "docs/",
+    "rust-toolchain.toml",
     "scripts/",
     "setup-dev.sh",
 ]

@@ -197,6 +197,66 @@ fi
         self.assertIn("waitid", failed.stdout)
         self.assertNotIn("VERIFY PASS", failed.stdout)
 
+    def test_delivery_ci_makefile_and_packaging_contracts(self):
+        cicd = (ROOT / ".github/workflows/cicd.yml").read_text(encoding="utf-8")
+        # 1. Least-privilege default permissions, no doc paths-ignore bypass, and Linux + macOS check matrix
+        self.assertIn("\npermissions:\n  contents: read\n", cicd)
+        self.assertNotIn("paths-ignore:", cicd)
+        self.assertIn("macos-15", cicd)
+        self.assertGreaterEqual(cicd.count("macos-15"), 2, "both check and build jobs must include macos-15")
+
+        # 2. publish-crate least privilege, tag-vs-Cargo.toml version check, and crates.io User-Agent
+        publish_sec = cicd.split("publish-crate:", 1)[1].split("create-release:", 1)[0]
+        self.assertNotIn("contents: write", publish_sec)
+        self.assertIn("GITHUB_REF_NAME", publish_sec)
+        self.assertIn("crates/yacrypt-core/Cargo.toml", publish_sec)
+        self.assertIn("YaCrypt-CI/", publish_sec)
+
+        # 3. create-release environment protection, flat artifact checksums, pinned sigstore, verified git-cliff, random output delimiter
+        release_sec = cicd.split("create-release:", 1)[1]
+        self.assertIn("environment: release", release_sec)
+        self.assertIn("merge-multiple: true", release_sec)
+        self.assertNotIn("find . -type f", release_sec)
+        self.assertIn("sha256sum -c", release_sec)
+        self.assertIn("sha512sum -c", release_sec)
+        self.assertIn("sigstore==", release_sec)
+        self.assertIn("openssl rand -hex", release_sec)
+
+        # 4. Makefile .PHONY build/release/debug/audit without stale non-PHONY binary targets, and --locked installs
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        self.assertNotIn("\n$(BINARY):", makefile)
+        self.assertNotIn("\n$(BINARY_DEBUG):", makefile)
+        self.assertIn("cargo build --release --locked", makefile)
+        self.assertIn("cargo build --locked", makefile)
+        self.assertRegex(makefile, r"\.PHONY:[^\n]*\baudit\b")
+
+        # 5. setup-dev.sh mandatory cargo-deny pinned & unswallowed, no nightly cargo-udeps
+        setup_dev = (ROOT / "setup-dev.sh").read_text(encoding="utf-8")
+        self.assertNotIn("cargo-udeps", setup_dev)
+        self.assertIn("cargo install cargo-deny --version 0.20.2 --locked", setup_dev)
+
+        # 6. LICENSE, rust-toolchain.toml, rust-version, yacrypt-core package metadata, and clean deny.toml
+        license_path = ROOT / "LICENSE"
+        self.assertTrue(license_path.is_file(), "Root MIT LICENSE file must exist")
+        self.assertIn("Permission is hereby granted, free of charge", license_path.read_text(encoding="utf-8"))
+
+        toolchain_path = ROOT / "rust-toolchain.toml"
+        self.assertTrue(toolchain_path.is_file(), "rust-toolchain.toml must exist")
+        toolchain_txt = toolchain_path.read_text(encoding="utf-8")
+        self.assertIn('channel = "stable"', toolchain_txt)
+        self.assertIn('"rustfmt"', toolchain_txt)
+        self.assertIn('"clippy"', toolchain_txt)
+
+        root_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        core_toml = (ROOT / "crates/yacrypt-core/Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn('rust-version = "1.88"', root_toml)
+        self.assertIn('rust-version = "1.88"', core_toml)
+        for field in ("repository =", "readme =", "categories =", "keywords ="):
+            self.assertIn(field, core_toml)
+
+        deny_toml = (ROOT / "deny.toml").read_text(encoding="utf-8")
+        self.assertNotIn('"ISC"', deny_toml)
+
 
 if __name__ == "__main__":
     import sys

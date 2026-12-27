@@ -2,9 +2,14 @@
 name = "yacrypt-core"
 version = "1.0.0"
 edition = "2021"
+rust-version = "1.88"
 authors = ["double12gzh"]
 license = "MIT"
+readme = "../../README.md"
 description = "Core cryptographic primitives, keystore management, and encryption workflows for YaCrypt."
+categories = ["security", "cryptography"]
+keywords = ["encryption", "cryptography", "x25519", "ed25519", "xchacha20poly1305"]
+repository = "https://github.com/double12gzh/YaCrypt"
 
 [dependencies]
 argon2 = { version = "0.5", features = ["zeroize"] }

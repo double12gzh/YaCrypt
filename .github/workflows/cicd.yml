@@ -3,16 +3,13 @@ name: Rust CI and Release
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]  # 推送 v 开头的标签时触发发布（GitHub Actions 会自动忽略 tag 推送的 paths-ignore）
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -22,9 +19,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 代码检查和测试
+  # 代码检查与全量质量门禁（Linux + macOS 矩阵）
   check:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, macos-15 ]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -139,7 +140,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: release
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v6
@@ -154,9 +155,17 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
         run: |
           set -euo pipefail
-          VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          ROOT_VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
+          CORE_VERSION=$(grep '^version =' crates/yacrypt-core/Cargo.toml | head -n1 | cut -d'"' -f2)
+          if [ "$ROOT_VERSION" != "$CORE_VERSION" ] || [ "$ROOT_VERSION" != "$TAG_VERSION" ]; then
+            echo "Version mismatch: tag=${TAG_VERSION}, Cargo.toml=${ROOT_VERSION}, crates/yacrypt-core/Cargo.toml=${CORE_VERSION}" >&2
+            exit 1
+          fi
+          VERSION="$ROOT_VERSION"
+          UA="YaCrypt-CI/1.0 (+https://github.com/double12gzh/YaCrypt)"
 
-          if curl -sf "https://crates.io/api/v1/crates/yacrypt-core/${VERSION}" | grep -q '"version"'; then
+          if curl -fsSL -A "$UA" "https://crates.io/api/v1/crates/yacrypt-core/${VERSION}" | grep -q '"version"'; then
             echo "yacrypt-core ${VERSION} already exists on crates.io, skipping"
           else
             echo "Publishing yacrypt-core ${VERSION}..."
@@ -165,7 +174,7 @@ jobs:
             sleep 15
           fi
 
-          if curl -sf "https://crates.io/api/v1/crates/yacrypt/${VERSION}" | grep -q '"version"'; then
+          if curl -fsSL -A "$UA" "https://crates.io/api/v1/crates/yacrypt/${VERSION}" | grep -q '"version"'; then
             echo "yacrypt ${VERSION} already exists on crates.io, skipping"
           else
             echo "Publishing yacrypt ${VERSION}..."
@@ -177,9 +186,10 @@ jobs:
     needs: [check, build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write
-      id-token: write  # 用于签名
+      id-token: write
 
     steps:
       - uses: actions/checkout@v6
@@ -191,54 +201,69 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: artifacts
+          merge-multiple: true
 
       - name: Display structure of downloaded files
-        run: find artifacts -type f
+        run: ls -la artifacts
 
       - name: Create checksums
         run: |
+          set -euo pipefail
           cd artifacts
-          find . -type f \( -name "*.tar.gz" -o -name "*.zip" \) | while read f; do
+          shopt -s nullglob
+          archives=( *.tar.gz *.zip )
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "No release archives found in artifacts/" >&2
+            exit 1
+          fi
+          for f in "${archives[@]}"; do
             sha256sum "$f" > "$f.sha256"
           done
+          sha256sum -c *.sha256
 
       - name: Install git-cliff
         run: |
+          set -euo pipefail
           VERSION=2.11.0
+          SHA512="77e36eb948144542c545c446aef6d064b8116f23bb892245d657cb780b26ace4e06088ae6c135a8ec291ed0804c8b824629c0d44cab0aa779d285043edaee614"
           DOWNLOAD_URL="https://github.com/orhun/git-cliff/releases/download/v${VERSION}/git-cliff-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-          curl -L "$DOWNLOAD_URL" -o git-cliff.tar.gz || { echo "Failed to download git-cliff"; exit 1; }
-          tar -xzf git-cliff.tar.gz || { echo "Failed to extract git-cliff"; exit 1; }
-          if [ ! -f "git-cliff-${VERSION}/git-cliff" ]; then
-            echo "git-cliff binary not found after extraction"
-            exit 1
-          fi
-          sudo mv git-cliff-${VERSION}/git-cliff /usr/local/bin/ || { echo "Failed to install git-cliff"; exit 1; }
-          rm -rf git-cliff.tar.gz git-cliff-${VERSION}
-          git-cliff --version || { echo "git-cliff installation verification failed"; exit 1; }
+          curl -fsSL "$DOWNLOAD_URL" -o git-cliff.tar.gz
+          echo "${SHA512}  git-cliff.tar.gz" | sha512sum -c -
+          tar -xzf git-cliff.tar.gz
+          test -f "git-cliff-${VERSION}/git-cliff"
+          sudo mv "git-cliff-${VERSION}/git-cliff" /usr/local/bin/
+          rm -rf git-cliff.tar.gz "git-cliff-${VERSION}"
+          git-cliff --version
 
       - name: Generate changelog
         id: changelog
         run: |
+          set -euo pipefail
           CHANGELOG=$(git-cliff --config cliff.toml --latest --strip header)
-          echo "content<<EOF" >> $GITHUB_OUTPUT
-          echo "$CHANGELOG" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          DELIM="EOF_$(openssl rand -hex 16)"
+          {
+            echo "content<<${DELIM}"
+            echo "$CHANGELOG"
+            echo "${DELIM}"
+          } >> "$GITHUB_OUTPUT"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install sigstore CLI
         run: |
+          set -euo pipefail
           python3 -m pip install --upgrade pip
-          python3 -m pip install sigstore
+          python3 -m pip install --no-cache-dir sigstore==3.6.1
 
       - name: Sign binaries with Sigstore
         run: |
           set -euo pipefail
           cd artifacts
-          while IFS= read -r f; do
+          shopt -s nullglob
+          for f in *.tar.gz *.zip *.sha256; do
             echo "Signing $f"
             sigstore sign "$f" --bundle "$f.sigstore"
-          done < <(find . -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.sha256" \))
+          done
 
       - name: Create Release
         id: create_release
@@ -250,5 +275,5 @@ jobs:
           prerelease: false
           generate_release_notes: true
           files: |
-            artifacts/**/*
+            artifacts/*
           token: ${{ secrets.GITHUB_TOKEN }}
