@@ -24,7 +24,7 @@
 留下新建的部分文件，force 模式可能已破坏旧内容。更强保证属于单独设计任务。
 
 密钥目录（含新建的 `~/.yacrypt`）设置 0700，敏感输出与 `labels.tsv` 设置 0600。内存秘密通过
-Zeroizing / Zeroize 等路径处理；仅凭磁盘权限测试不能证明内存已完全清零。
+Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MAC 状态、KDF/AEAD 返回值及预分配 `MAX_PASSWORD_LENGTH` 容量的 TUI 口令缓冲）以及 `RLIMIT_CORE=0` 防核心转储处理；仅凭磁盘权限测试不能证明内存已完全清零。
 
 ## 失败与回滚
 

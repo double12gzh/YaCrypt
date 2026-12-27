@@ -213,11 +213,11 @@ pub fn encrypt_file_with_key_in_dir(
     plaintext.zeroize();
 
     // 使用 HKDF 从共享密钥派生与临时公钥、接收者公钥共同绑定的对称加密密钥
-    let sym_key_array = Zeroizing::new(derive_pubenc_v2_symmetric_key(
+    let sym_key_array = derive_pubenc_v2_symmetric_key(
         &shared_secret_bytes,
         &ephemeral_public_bytes,
         &pub_bytes_array,
-    ));
+    );
 
     // 生成随机 nonce
     let mut nonce = [0u8; XNONCE_LEN];
@@ -271,7 +271,7 @@ pub fn encrypt_file_symmetric(
     let mut nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
 
-    let sym_key = Zeroizing::new(derive_key(password, &salt, mem_kib, t_cost, p_cost)?);
+    let sym_key = derive_key(password, &salt, mem_kib, t_cost, p_cost)?;
     // AAD 仅绑定 `type=file|v=2` 实现与私钥备份 (`type=ed25519` / `type=x25519`) 的严格域分离，不泄漏文件名 (M-3)
     let aad_bytes = b"type=file|v=2";
     let ciphertext = encrypt_with_aad(&sym_key, &nonce, &padded_payload, aad_bytes)?;
@@ -334,10 +334,8 @@ pub fn decrypt_file_symmetric(
         return Err(CryptError::Format("Missing or mismatched 'v=2' in SGPGv2 AAD".into()));
     }
 
-    let sym_key =
-        Zeroizing::new(derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?);
-    let mut inner =
-        Zeroizing::new(decrypt_with_aad(&sym_key, &blob.nonce, &blob.ciphertext, &blob.aad)?);
+    let sym_key = derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+    let mut inner = decrypt_with_aad(&sym_key, &blob.nonce, &blob.ciphertext, &blob.aad)?;
 
     let pt_slice = unpad_sgpg_v2_plaintext(&inner)?;
     write_file_strict_with_options(&out_path, pt_slice, force)?;

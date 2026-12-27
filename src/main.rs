@@ -29,9 +29,18 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    yacrypt_core::utils::try_mlockall();
+    let _ = yacrypt_core::utils::disable_core_dumps();
+    let mlock_res = yacrypt_core::utils::try_mlockall();
 
     let cli = Cli::parse();
+    let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let entering_tui =
+        matches!(cli.command, Some(Commands::Tui)) || (cli.command.is_none() && is_tty);
+    if !entering_tui {
+        if let Err(err) = mlock_res {
+            eprintln!("⚠️  mlockall failed ({}). Secrets may be swapped to disk.", err);
+        }
+    }
     let keystore_dir = resolve_keystore_dir(cli.keystore_dir.as_deref());
 
     match &cli.command {

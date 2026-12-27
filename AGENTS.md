@@ -70,7 +70,7 @@ YaCrypt (Workspace Root — Binary Package `yacrypt`)
 3. **最小权限与同步写入**：私钥与敏感输出文件写入必须通过 `write_file_strict` 显式设置权限 `mode(0o600)`、`O_NOFOLLOW` 并调用 `sync_all()`，限制符号链接跟随与权限泄露。当前为直接写入；`sync_all()` 不构成崩溃原子替换保证，详见 [存储契约](docs/subsystems/storage.md)。
 4. **Argon2 参数硬上限校验**：从外部密文解析 Argon2 参数（内存成本 `m_cost`、迭代次数 `t_cost`、并行度 `p_cost`）时，必须在派生前严格校验硬上限，防止恶意构造的密文头触发 OOM 拒绝服务。
 5. **AAD 最小暴露绑定与域分离**：AAD 仅绑定解密必需的安全关键字段（`fp`、`type`、`v`、`ephemeral_pub`），这些字段的篡改或跨类型混用（如拿私钥备份当普通对称文件解密）必须导致失败；`SCFv2` 严禁在明文外层 AAD 暴露 `sig_vk` 或签名标志位；**严禁**将低熵个人信息（姓名、邮箱、文件名等）或其明文哈希写入 AAD——低熵摘要可被字典还原（2026-10-18 复审 M-3 收口）。
-6. **防 Swap 内存锁定**：在 Linux 环境下保持启动时调用 `try_mlockall()`，尝试锁定当前内存页；失败会告警，不能据此承诺全部敏感内存永不交换。
+6. **防 Swap 内存锁定与防 Core Dump**：启动时调用 `disable_core_dumps()`（`RLIMIT_CORE = 0` 及 Linux `PR_SET_DUMPABLE = 0`）阻断崩溃转储泄密，并在 Linux 下调用无终端 I/O 的 `try_mlockall()` 尝试锁定当前内存页（仅非 TUI 模式打印告警，避免污染 TUI Alternate Screen）；不能据此承诺全部敏感内存永不交换。
 7. **默认最高保密与元信息防泄密（Privacy-by-Default，绝对不可静默降级）**：
    - **唯一业务加密容器**：非对称文件加密与解密仅支持 `SCFv2`（Sign-then-Encrypt，Ed25519 签名与签名者公钥移入 AEAD 内层，外层 `flags` 恒为 `0x00`），纯口令对称文件加密与解密仅支持 `SGPGv2`（`SGPGv1` 严格专用于本地私钥备份 `keystore/*.asc.enc`）；已彻底下线 `SCFv1` 与无填充 `SGPGv1 type=file` 的解析和解密支持。
    - **长度混淆填充**：`SCFv2` / `SGPGv2` 默认启用 Padmé + 随机抖动填充（`PADDING_MIN_FLOOR_BYTES = 1024`、`PADDING_MIN_JITTER_BYTES = 64`、`PADDING_MAX_JITTER_CAP_BYTES = 4 * 1024 * 1024`），掩盖原文件精确字节数（尤其是小文件与 tar 包特征）。严禁调小这些下限/上限或关闭默认填充。

@@ -814,23 +814,17 @@ pub fn decrypt_workflow_with_password_in_dir(
     }
     let key_owner_fp = key_aad_map.get("fp").cloned();
 
-    let key = Zeroizing::new(crate::crypto::derive_key(
-        password,
-        &blob.salt,
-        blob.mem_kib,
-        blob.t_cost,
-        blob.p_cost,
-    )?);
+    let key =
+        crate::crypto::derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
 
-    let x25519_secret_bytes = Zeroizing::new(
+    let x25519_secret_bytes =
         crate::crypto::decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad).map_err(
             |_| {
                 CryptError::Key(
                     "Failed to unlock private key — wrong password or corrupted key backup".into(),
                 )
             },
-        )?,
-    );
+        )?;
 
     if x25519_secret_bytes.len() != 32 {
         return Err(CryptError::Key("Invalid X25519 private key length".into()));
@@ -891,18 +885,18 @@ pub fn decrypt_workflow_with_password_in_dir(
     }
     let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
 
-    let sym_key_array = Zeroizing::new(derive_pubenc_v2_symmetric_key(
+    let sym_key_array = derive_pubenc_v2_symmetric_key(
         &shared_secret_bytes,
         &pubenc2.ephemeral_pub,
         &recipient_public_bytes,
-    ));
+    );
 
-    let mut inner_payload = Zeroizing::new(crate::crypto::decrypt_with_aad(
+    let mut inner_payload = crate::crypto::decrypt_with_aad(
         &sym_key_array,
         &pubenc2.nonce,
         &pubenc2.ciphertext,
         &pubenc2.aad,
-    )?);
+    )?;
 
     drop(shared_secret_bytes);
     drop(sym_key_array);

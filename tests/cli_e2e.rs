@@ -575,7 +575,7 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     .unwrap();
     let forged_aad = format!("v=2|ephemeral_pub={}", hex::encode(eph_pub_bytes));
     let forged_nonce = [0x33u8; 24];
-    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&sym_key));
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(sym_key.as_slice()));
     let forged_ct = cipher
         .encrypt(
             XNonce::from_slice(&forged_nonce),

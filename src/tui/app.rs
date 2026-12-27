@@ -196,14 +196,36 @@ fn is_clear_line_key(key: KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U'))
 }
 
-fn pop_secret_char(buf: &mut Zeroizing<String>) {
-    if buf.is_empty() {
-        return;
-    }
-    let mut trimmed = Zeroizing::new(buf.as_str().to_owned());
-    trimmed.pop();
+fn new_secret_buffer() -> Zeroizing<String> {
+    Zeroizing::new(String::with_capacity(MAX_PASSWORD_LENGTH))
+}
+
+fn reset_secret_buffer(buf: &mut Zeroizing<String>) {
     buf.zeroize();
-    *buf = trimmed;
+    let cur_cap = buf.capacity();
+    if cur_cap < MAX_PASSWORD_LENGTH {
+        buf.reserve(MAX_PASSWORD_LENGTH - cur_cap);
+    }
+}
+
+fn push_secret_char(buf: &mut Zeroizing<String>, c: char) {
+    if buf.len().saturating_add(c.len_utf8()) <= MAX_PASSWORD_LENGTH {
+        buf.push(c);
+    }
+}
+
+fn pop_secret_char(buf: &mut Zeroizing<String>) {
+    let Some(last_ch) = buf.chars().next_back() else {
+        return;
+    };
+    let ch_len = last_ch.len_utf8();
+    let new_len = buf.len() - ch_len;
+    buf.truncate(new_len);
+    for _ in 0..ch_len {
+        buf.push('\0');
+    }
+    std::hint::black_box(buf.as_bytes());
+    buf.truncate(new_len);
 }
 
 pub struct TuiApp {
@@ -324,9 +346,9 @@ impl TuiApp {
             modal: ModalState::None,
             modal_error: None,
             busy_message: None,
-            password_buf: Zeroizing::new(String::new()),
-            confirm_buf: Zeroizing::new(String::new()),
-            old_password_buf: Zeroizing::new(String::new()),
+            password_buf: new_secret_buffer(),
+            confirm_buf: new_secret_buffer(),
+            old_password_buf: new_secret_buffer(),
             one_time_backup_pass: None,
             backup_modal_encrypted_file: None,
             pending_post_backup_summary: None,
@@ -355,11 +377,11 @@ impl TuiApp {
         app
     }
 
-    /// 显式擦除所有口令缓冲与临时敏感数据
+    /// 显式擦除所有口令缓冲与临时敏感数据（保留预分配容量以防后续输入动态扩容）
     pub fn clear_secret_buffers(&mut self) {
-        self.password_buf.zeroize();
-        self.confirm_buf.zeroize();
-        self.old_password_buf.zeroize();
+        reset_secret_buffer(&mut self.password_buf);
+        reset_secret_buffer(&mut self.confirm_buf);
+        reset_secret_buffer(&mut self.old_password_buf);
         if let Some(ref mut p) = self.one_time_backup_pass {
             p.zeroize();
         }
@@ -1955,7 +1977,7 @@ impl TuiApp {
             | ModalState::HelpGuide { .. } => {}
             ModalState::PasswordPrompt { title, action } => {
                 if is_clear_line_key(key) {
-                    self.password_buf.zeroize();
+                    reset_secret_buffer(&mut self.password_buf);
                     self.modal_error = None;
                 } else if is_backspace_key(key) {
                     pop_secret_char(&mut self.password_buf);
@@ -1966,7 +1988,7 @@ impl TuiApp {
                     self.modal_error = None;
                     self.execute_password_action(title, action, &pass_copy, pre_heavy_op);
                 } else if let Some(c) = plain_char(key) {
-                    self.password_buf.push(c);
+                    push_secret_char(&mut self.password_buf, c);
                     self.modal_error = None;
                 }
             }
@@ -1979,9 +2001,9 @@ impl TuiApp {
                     self.modal = ModalState::SymmetricPassword { focus_field };
                 } else if is_clear_line_key(key) {
                     if focus_field == 0 {
-                        self.password_buf.zeroize();
+                        reset_secret_buffer(&mut self.password_buf);
                     } else if focus_field == 1 {
-                        self.confirm_buf.zeroize();
+                        reset_secret_buffer(&mut self.confirm_buf);
                     }
                     self.modal_error = None;
                 } else if is_backspace_key(key) {
@@ -1999,10 +2021,10 @@ impl TuiApp {
                     }
                 } else if let Some(c) = plain_char(key) {
                     if focus_field == 0 {
-                        self.password_buf.push(c);
+                        push_secret_char(&mut self.password_buf, c);
                         self.modal_error = None;
                     } else if focus_field == 1 {
-                        self.confirm_buf.push(c);
+                        push_secret_char(&mut self.confirm_buf, c);
                         self.modal_error = None;
                     }
                 }
@@ -2017,17 +2039,17 @@ impl TuiApp {
                 } else if plain_char(key) == Some(' ') && focus_field == 0 {
                     auto_generate = !auto_generate;
                     if auto_generate {
-                        self.password_buf.zeroize();
-                        self.confirm_buf.zeroize();
+                        reset_secret_buffer(&mut self.password_buf);
+                        reset_secret_buffer(&mut self.confirm_buf);
                     }
                     self.modal_error = None;
                     self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
                 } else if is_clear_line_key(key) {
                     if !auto_generate {
                         if focus_field == 1 {
-                            self.password_buf.zeroize();
+                            reset_secret_buffer(&mut self.password_buf);
                         } else if focus_field == 2 {
-                            self.confirm_buf.zeroize();
+                            reset_secret_buffer(&mut self.confirm_buf);
                         }
                     }
                     self.modal_error = None;
@@ -2044,8 +2066,8 @@ impl TuiApp {
                     if focus_field == 0 {
                         auto_generate = !auto_generate;
                         if auto_generate {
-                            self.password_buf.zeroize();
-                            self.confirm_buf.zeroize();
+                            reset_secret_buffer(&mut self.password_buf);
+                            reset_secret_buffer(&mut self.confirm_buf);
                         }
                         self.modal =
                             ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
@@ -2059,10 +2081,10 @@ impl TuiApp {
                 } else if let Some(c) = plain_char(key) {
                     if !auto_generate {
                         if focus_field == 1 {
-                            self.password_buf.push(c);
+                            push_secret_char(&mut self.password_buf, c);
                             self.modal_error = None;
                         } else if focus_field == 2 {
-                            self.confirm_buf.push(c);
+                            push_secret_char(&mut self.confirm_buf, c);
                             self.modal_error = None;
                         }
                     }
@@ -2079,9 +2101,9 @@ impl TuiApp {
                         ModalState::ChangeKeyPassword { fingerprint, display_name, focus_field };
                 } else if is_clear_line_key(key) {
                     match focus_field {
-                        0 => self.old_password_buf.zeroize(),
-                        1 => self.password_buf.zeroize(),
-                        2 => self.confirm_buf.zeroize(),
+                        0 => reset_secret_buffer(&mut self.old_password_buf),
+                        1 => reset_secret_buffer(&mut self.password_buf),
+                        2 => reset_secret_buffer(&mut self.confirm_buf),
                         _ => {}
                     }
                     self.modal_error = None;
@@ -2105,9 +2127,9 @@ impl TuiApp {
                     }
                 } else if let Some(c) = plain_char(key) {
                     match focus_field {
-                        0 => self.old_password_buf.push(c),
-                        1 => self.password_buf.push(c),
-                        2 => self.confirm_buf.push(c),
+                        0 => push_secret_char(&mut self.old_password_buf, c),
+                        1 => push_secret_char(&mut self.password_buf, c),
+                        2 => push_secret_char(&mut self.confirm_buf, c),
                         _ => {}
                     }
                     self.modal_error = None;
@@ -3658,5 +3680,60 @@ mod tests {
         assert!(matches!(app2.modal, ModalState::HelpGuide { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_password_buffers_preallocate_max_capacity_and_never_reallocate_on_type_or_backspace()
+    {
+        let mut app = TuiApp::new(PathBuf::from("non_existent_keystore_for_secret_buf_test"));
+        assert!(
+            app.password_buf.capacity() >= MAX_PASSWORD_LENGTH,
+            "password_buf must preallocate >= MAX_PASSWORD_LENGTH, got {}",
+            app.password_buf.capacity()
+        );
+        assert!(app.confirm_buf.capacity() >= MAX_PASSWORD_LENGTH);
+        assert!(app.old_password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+
+        let initial_ptr = app.password_buf.as_ptr();
+        app.modal = ModalState::PasswordPrompt {
+            title: "Unlock".into(),
+            action: PasswordAction::DecryptSymmetricFile,
+        };
+
+        for ch in ['S', 'e', 'c', '密', '🔑', '!'] {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            assert_eq!(
+                app.password_buf.as_ptr(),
+                initial_ptr,
+                "typing secret char {:?} must never reallocate password_buf",
+                ch
+            );
+        }
+        assert_eq!(app.password_buf.as_str(), "Sec密🔑!");
+
+        // Backspace over multi-byte UTF-8 and ASCII chars must erase in-place without cloning a new buffer
+        app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.password_buf.as_str(), "Sec密🔑");
+        assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.password_buf.as_str(), "Sec密");
+        assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+
+        // Ctrl+U clear and clear_secret_buffers() must preserve preallocated capacity
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(app.password_buf.is_empty());
+        assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+        assert!(app.password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+
+        // Typing past MAX_PASSWORD_LENGTH must be bounded cleanly without heap reallocation
+        for _ in 0..(MAX_PASSWORD_LENGTH + 32) {
+            app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        }
+        assert_eq!(app.password_buf.len(), MAX_PASSWORD_LENGTH);
+        assert_eq!(app.password_buf.as_ptr(), initial_ptr);
+
+        app.clear_secret_buffers();
+        assert!(app.password_buf.capacity() >= MAX_PASSWORD_LENGTH);
     }
 }

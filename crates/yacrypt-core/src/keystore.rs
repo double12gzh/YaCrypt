@@ -8,7 +8,7 @@ use crate::crypto::{
 use crate::error::CryptError;
 use crate::utils::{
     compute_fingerprint, default_der_output_path, open_regular_file_nonblocking, parse_aad_map,
-    preflight_check_output_path, try_mlockall, validate_password_length, write_file_strict,
+    preflight_check_output_path, validate_password_length, write_file_strict,
     write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
@@ -237,8 +237,6 @@ pub fn generate_and_store_keys_in_dir(
     keystore_dir: &Path,
     password: Option<&str>,
 ) -> Result<GeneratedKeys, CryptError> {
-    try_mlockall();
-
     if let Some(pw) = password {
         validate_password_length(pw)?;
     }
@@ -288,7 +286,7 @@ pub fn generate_and_store_keys_in_dir(
     let mut nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut nonce);
 
-    let sym_key = Zeroizing::new(derive_key(&backup_pass, &salt, mem_kib, t_cost, p_cost)?);
+    let sym_key = derive_key(&backup_pass, &salt, mem_kib, t_cost, p_cost)?;
     let aad_str = format!("fp={}|type=ed25519", fingerprint);
     let aad_bytes = aad_str.as_bytes();
     let ciphertext = encrypt_with_aad(&sym_key, &nonce, pkcs8_der, aad_bytes)?;
@@ -299,8 +297,7 @@ pub fn generate_and_store_keys_in_dir(
     let mut x25519_nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut x25519_nonce);
 
-    let x25519_sym_key =
-        Zeroizing::new(derive_key(&backup_pass, &x25519_salt, mem_kib, t_cost, p_cost)?);
+    let x25519_sym_key = derive_key(&backup_pass, &x25519_salt, mem_kib, t_cost, p_cost)?;
     let x25519_aad_str = format!("fp={}|type=x25519", fingerprint);
     let x25519_aad_bytes = x25519_aad_str.as_bytes();
     let x25519_ciphertext =
@@ -404,10 +401,8 @@ pub fn load_signing_key_with_password(
         }
     }
 
-    let key =
-        Zeroizing::new(derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?);
-    let plaintext =
-        Zeroizing::new(decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad)?);
+    let key = derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+    let plaintext = decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad)?;
 
     let signing_key = SigningKey::from_pkcs8_der(&plaintext)
         .map_err(|e| CryptError::Key(format!("Invalid Ed25519 PKCS#8 DER private key: {}", e)))?;
@@ -494,11 +489,9 @@ pub fn decrypt_backup_with_password(
         }
     }
 
-    let key =
-        Zeroizing::new(derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?);
+    let key = derive_key(password, &blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
 
-    let mut plaintext =
-        Zeroizing::new(decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad)?);
+    let mut plaintext = decrypt_with_aad(&key, &blob.nonce, &blob.ciphertext, &blob.aad)?;
 
     if SigningKey::from_pkcs8_der(&plaintext).is_err() {
         plaintext.zeroize();
@@ -1084,38 +1077,19 @@ pub fn change_keypair_password(
         return Err(CryptError::Key("X25519 key backup AAD type/fingerprint mismatch".into()));
     }
 
-    let old_ed_key = Zeroizing::new(derive_key(
-        old_password,
-        &ed_blob.salt,
-        ed_blob.mem_kib,
-        ed_blob.t_cost,
-        ed_blob.p_cost,
-    )?);
-    let ed_plain = Zeroizing::new(decrypt_with_aad(
-        &old_ed_key,
-        &ed_blob.nonce,
-        &ed_blob.ciphertext,
-        &ed_blob.aad,
-    )?);
+    let old_ed_key =
+        derive_key(old_password, &ed_blob.salt, ed_blob.mem_kib, ed_blob.t_cost, ed_blob.p_cost)?;
+    let ed_plain =
+        decrypt_with_aad(&old_ed_key, &ed_blob.nonce, &ed_blob.ciphertext, &ed_blob.aad)?;
     let sk = SigningKey::from_pkcs8_der(&ed_plain)
         .map_err(|e| CryptError::Key(format!("Invalid Ed25519 PKCS#8 DER payload: {}", e)))?;
     if compute_fingerprint(&sk.verifying_key().to_bytes()) != entry.fingerprint {
         return Err(CryptError::Key("Decrypted Ed25519 key does not match fingerprint".into()));
     }
 
-    let old_x_key = Zeroizing::new(derive_key(
-        old_password,
-        &x_blob.salt,
-        x_blob.mem_kib,
-        x_blob.t_cost,
-        x_blob.p_cost,
-    )?);
-    let x_plain = Zeroizing::new(decrypt_with_aad(
-        &old_x_key,
-        &x_blob.nonce,
-        &x_blob.ciphertext,
-        &x_blob.aad,
-    )?);
+    let old_x_key =
+        derive_key(old_password, &x_blob.salt, x_blob.mem_kib, x_blob.t_cost, x_blob.p_cost)?;
+    let x_plain = decrypt_with_aad(&old_x_key, &x_blob.nonce, &x_blob.ciphertext, &x_blob.aad)?;
     if x_plain.len() != 32 {
         return Err(CryptError::Key("Invalid X25519 private key payload length".into()));
     }
@@ -1128,8 +1102,7 @@ pub fn change_keypair_password(
     OsRng.fill_bytes(&mut new_ed_salt);
     let mut new_ed_nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut new_ed_nonce);
-    let new_ed_key =
-        Zeroizing::new(derive_key(new_password, &new_ed_salt, mem_kib, t_cost, p_cost)?);
+    let new_ed_key = derive_key(new_password, &new_ed_salt, mem_kib, t_cost, p_cost)?;
     let new_ed_ct = encrypt_with_aad(&new_ed_key, &new_ed_nonce, &ed_plain, &ed_blob.aad)?;
     let new_ed_packed = pack_encrypted_blob(
         mem_kib,
@@ -1145,7 +1118,7 @@ pub fn change_keypair_password(
     OsRng.fill_bytes(&mut new_x_salt);
     let mut new_x_nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut new_x_nonce);
-    let new_x_key = Zeroizing::new(derive_key(new_password, &new_x_salt, mem_kib, t_cost, p_cost)?);
+    let new_x_key = derive_key(new_password, &new_x_salt, mem_kib, t_cost, p_cost)?;
     let new_x_ct = encrypt_with_aad(&new_x_key, &new_x_nonce, &x_plain, &x_blob.aad)?;
     let new_x_packed = pack_encrypted_blob(
         mem_kib,

@@ -17,11 +17,11 @@ pub fn generate_strong_password(length: usize) -> Result<Zeroizing<String>, Cryp
     let charset_len = PASSWORD_CHARSET.len();
     let mut password = Vec::with_capacity(length);
 
-    // 使用拒绝采样保证均匀分布
+    // 使用拒绝采样保证均匀分布，采样缓冲用 Zeroizing 自动清零
+    let mut byte = Zeroizing::new([0u8; 1]);
     for _ in 0..length {
         loop {
-            let mut byte = [0u8; 1];
-            OsRng.fill_bytes(&mut byte);
+            OsRng.fill_bytes(&mut *byte);
             let idx = byte[0] as usize;
             // 拒绝 >= charset_len * (256 / charset_len) 的值，避免 modulo bias
             if idx < (256 / charset_len) * charset_len {

@@ -12,25 +12,43 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// 尝试锁定当前进程内存页，防止敏感数据被交换到磁盘。
-/// 注意：仅使用 MCL_CURRENT 而不使用 MCL_FUTURE，避免在 Linux 默认 RLIMIT_MEMLOCK (8~64 MiB)
-/// 下导致后续 Argon2id 64 MiB 工作内存分配触发 ENOMEM / SIGABRT (H-2)。
-pub fn try_mlockall() {
-    #[cfg(target_os = "linux")]
+/// 禁止当前进程在崩溃或收到异常信号时生成核心转储（Core Dump），防止残留内存中的敏感密钥落盘。
+/// - Unix 通用：`setrlimit(RLIMIT_CORE, 0)` 将软硬上限同时降为 0；
+/// - Linux 额外加固：`prctl(PR_SET_DUMPABLE, 0)` 阻断 ptrace 附加与核心转储。
+pub fn disable_core_dumps() -> io::Result<()> {
+    #[cfg(unix)]
     {
-        unsafe {
-            let rc = libc::mlockall(libc::MCL_CURRENT);
-            if rc != 0 {
-                eprintln!("⚠️  mlockall failed (perms?). Secrets may be swapped to disk.");
+        let zero_lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `zero_lim` points to a valid `libc::rlimit` initialized to 0.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero_lim) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `PR_SET_DUMPABLE` takes integer argument 0 with remaining args 0.
+            let pr_rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+            if pr_rc != 0 {
+                return Err(io::Error::last_os_error());
             }
         }
     }
-    #[cfg(target_os = "macos")]
+    Ok(())
+}
+
+/// 尝试锁定当前进程内存页，防止敏感数据被交换到磁盘（零终端 I/O，错误交由前端按 CLI/TUI 模式决定是否展示）。
+/// 注意：仅使用 MCL_CURRENT 而不使用 MCL_FUTURE，避免在 Linux 默认 RLIMIT_MEMLOCK (8~64 MiB)
+/// 下导致后续 Argon2id 64 MiB 工作内存分配触发 ENOMEM / SIGABRT (H-2)。
+pub fn try_mlockall() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
     {
-        // macOS 不支持 mlockall，mlock() 可用但需要逐页调用。
-        // 对于 CLI 工具，zeroize 已提供足够的内存保护。
-        // 不打印任何提示 — 用户无法操作此信息。
+        // SAFETY: `mlockall(MCL_CURRENT)` locks currently mapped pages of the calling process.
+        let rc = unsafe { libc::mlockall(libc::MCL_CURRENT) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
     }
+    Ok(())
 }
 
 /// 默认以严格权限安全创建并写入文件（0o600，拒绝覆盖已有文件与符号链接）
@@ -476,5 +494,19 @@ mod tests {
             default_der_output_path(Path::new("keystore/private_ABCD1234.asc.enc")),
             PathBuf::from("private_ABCD1234.der")
         );
+    }
+
+    #[test]
+    fn disable_core_dumps_sets_zero_rlimit_and_try_mlockall_has_no_terminal_io() {
+        disable_core_dumps().unwrap();
+        #[cfg(unix)]
+        {
+            let mut lim = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+            let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) };
+            assert_eq!(rc, 0);
+            assert_eq!(lim.rlim_cur, 0);
+            assert_eq!(lim.rlim_max, 0);
+        }
+        let _ = try_mlockall();
     }
 }

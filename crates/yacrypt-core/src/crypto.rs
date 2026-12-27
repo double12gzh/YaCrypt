@@ -14,9 +14,9 @@ use chacha20poly1305::{
 use hkdf::Hkdf;
 use rand::{rngs::OsRng, Rng, RngCore};
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// 使用 Argon2id 从密码派生密钥
+/// 使用 Argon2id 从密码派生密钥（显式托管并自动清零 64~256 MiB `Block` 工作内存）
 /// 对参数进行范围验证，防止恶意构造的参数导致 OOM 或 panic
 pub fn derive_key(
     password: &str,
@@ -24,7 +24,7 @@ pub fn derive_key(
     mem_kib: u32,
     t_cost: u32,
     p_cost: u32,
-) -> Result<[u8; KEY_LEN], CryptError> {
+) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptError> {
     if salt.len() != SALT_LEN {
         return Err(CryptError::Key(format!(
             "Argon2 salt length {} invalid (expected {})",
@@ -54,14 +54,13 @@ pub fn derive_key(
 
     let params = Params::new(mem_kib, t_cost, p_cost, Some(KEY_LEN))
         .map_err(|e| CryptError::Key(format!("Invalid Argon2 params: {}", e)))?;
+    let block_count = params.block_count();
     let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
-    let mut out = vec![0u8; KEY_LEN];
+    let mut blocks = Zeroizing::new(vec![argon2::Block::default(); block_count]);
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
     argon2
-        .hash_password_into(password.as_bytes(), salt, &mut out)
+        .hash_password_into_with_memory(password.as_bytes(), salt, &mut *key, &mut *blocks)
         .map_err(|e| CryptError::Key(format!("Argon2 key derivation failed: {}", e)))?;
-    let mut key = [0u8; KEY_LEN];
-    key.copy_from_slice(&out);
-    out.zeroize();
     Ok(key)
 }
 
@@ -331,13 +330,13 @@ pub fn encrypt_with_aad(
         .map_err(|e| CryptError::Crypto(format!("Encryption failed: {}", e)))
 }
 
-/// 使用 XChaCha20-Poly1305 解密数据
+/// 使用 XChaCha20-Poly1305 解密数据（返回 `Zeroizing<Vec<u8>>` 确保明文离开作用域自动擦除）
 pub fn decrypt_with_aad(
     key: &[u8; KEY_LEN],
     nonce: &[u8],
     ciphertext: &[u8],
     aad: &[u8],
-) -> Result<Vec<u8>, CryptError> {
+) -> Result<Zeroizing<Vec<u8>>, CryptError> {
     if nonce.len() != XNONCE_LEN {
         return Err(CryptError::Crypto(format!(
             "Invalid nonce length: expected {}, got {}",
@@ -347,9 +346,12 @@ pub fn decrypt_with_aad(
     }
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
     let xnonce = XNonce::from_slice(nonce);
-    cipher.decrypt(xnonce, chacha20poly1305::aead::Payload { msg: ciphertext, aad }).map_err(|_| {
-        CryptError::Crypto("Decryption failed — wrong password or file tampered".into())
-    })
+    cipher
+        .decrypt(xnonce, chacha20poly1305::aead::Payload { msg: ciphertext, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| {
+            CryptError::Crypto("Decryption failed — wrong password or file tampered".into())
+        })
 }
 
 /// 使用 HKDF 从 X25519 共享密钥派生对称加密密钥
@@ -357,14 +359,15 @@ pub fn derive_symmetric_key_from_shared_secret(
     shared_secret: &[u8; 32],
     salt: &[u8],
     info: &[u8],
-) -> [u8; KEY_LEN] {
+) -> Zeroizing<[u8; KEY_LEN]> {
     let hk = Hkdf::<Sha256>::new(Some(salt), shared_secret);
-    let mut okm = [0u8; KEY_LEN];
-    hk.expand(info, &mut okm).expect("HKDF expansion should succeed");
+    let mut okm = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(info, &mut *okm).expect("HKDF expansion should succeed");
     okm
 }
 
-/// SCFv2 内层嵌入的 Ed25519 签名与公钥数据
+/// SCFv2 内层嵌入的 Ed25519 签名与公钥数据（机密身份元数据，析构自动清零）
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct PubencSignature {
     pub verifying_key: [u8; 32],
     pub signature: [u8; 64],
@@ -458,13 +461,11 @@ pub fn derive_pubenc_v2_symmetric_key(
     shared_secret: &[u8; 32],
     ephemeral_pub: &[u8; 32],
     recipient_pub: &[u8; 32],
-) -> [u8; KEY_LEN] {
-    let mut info = Vec::with_capacity(b"yacrypt-file-encryption-v2:".len() + 32);
+) -> Zeroizing<[u8; KEY_LEN]> {
+    let mut info = Zeroizing::new(Vec::with_capacity(b"yacrypt-file-encryption-v2:".len() + 32));
     info.extend_from_slice(b"yacrypt-file-encryption-v2:");
     info.extend_from_slice(recipient_pub);
-    let key = derive_symmetric_key_from_shared_secret(shared_secret, ephemeral_pub, &info);
-    info.zeroize();
-    key
+    derive_symmetric_key_from_shared_secret(shared_secret, ephemeral_pub, &info)
 }
 
 /// 构建 SCFv2 内层 Ed25519 签名转录本：
@@ -898,7 +899,7 @@ mod tests {
         assert_ne!(ct, pt.to_vec());
 
         let dec = decrypt_with_aad(&key, &nonce, &ct, aad).unwrap();
-        assert_eq!(dec, pt.to_vec());
+        assert_eq!(dec.as_slice(), pt);
     }
 
     #[test]
@@ -965,7 +966,7 @@ mod tests {
         let p = unpack_encrypted_blob(&blob).unwrap();
         let k2 = derive_key(pw, &p.salt, p.mem_kib, p.t_cost, p.p_cost).unwrap();
         let dec = decrypt_with_aad(&k2, &p.nonce, &p.ciphertext, &p.aad).unwrap();
-        assert_eq!(dec, pt.to_vec());
+        assert_eq!(dec.as_slice(), pt);
     }
 
     #[test]
@@ -1105,5 +1106,18 @@ mod tests {
         assert_ne!(t1.as_slice(), t2.as_slice());
         assert_ne!(t1.as_slice(), t3.as_slice());
         assert_ne!(t1.as_slice(), t4.as_slice());
+    }
+
+    #[test]
+    fn argon2_blocks_and_pubenc_signature_implement_zeroize() {
+        let mut block = argon2::Block::default();
+        block.as_mut()[0] = 0xDEAD_BEEF_CAFE_BABEu64;
+        block.zeroize();
+        assert!(block.as_ref().iter().all(|&w| w == 0));
+
+        let mut sig = PubencSignature { verifying_key: [0x5Au8; 32], signature: [0xA5u8; 64] };
+        sig.zeroize();
+        assert_eq!(sig.verifying_key, [0u8; 32]);
+        assert_eq!(sig.signature, [0u8; 64]);
     }
 }

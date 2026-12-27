@@ -1,6 +1,6 @@
 # CLI 与 TUI
 
-[main.rs](../../src/main.rs) 调用 `try_mlockall`，解析全局 `--keystore-dir` 并通过 Clap 分发，
+[main.rs](../../src/main.rs) 启动时先调用 `disable_core_dumps`（设置 `RLIMIT_CORE=0` 及 Linux `PR_SET_DUMPABLE=0`）与零终端 I/O 的 `try_mlockall`（仅在非 TUI 模式向 `stderr` 输出失败告警，避免污染 Alternate Screen），解析全局 `--keystore-dir` 并通过 Clap 分发，
 顶层错误统一使用人类可读 `Display` 输出。无参数运行在交互式 TTY 进入 [tui/mod.rs](../../src/tui/mod.rs)，
 在非 TTY 环境自动输出帮助信息并以状态码 `0` 退出；显式 `yacrypt tui` 在非 TTY 返回可读错误。
 其他子命令进入 [cli.rs](../../src/cli.rs)（含 `key-export`、`key-import`、`change-key-password`、

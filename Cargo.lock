@@ -78,6 +78,7 @@ dependencies = [
  "blake2",
  "cpufeatures",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -721,6 +722,7 @@ dependencies = [
  "cpufeatures",
  "opaque-debug",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -1279,6 +1281,7 @@ dependencies = [
  "hkdf",
  "libc",
  "pkcs8",
+ "poly1305",
  "rand",
  "sha2",
  "x25519-dalek",
