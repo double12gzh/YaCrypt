@@ -229,18 +229,23 @@ fi
 
     def test_delivery_ci_makefile_and_packaging_contracts(self):
         cicd = (ROOT / ".github/workflows/cicd.yml").read_text(encoding="utf-8")
-        # 1. Least-privilege default permissions, no doc paths-ignore bypass, and unified Linux + macOS check/build matrix
+        # 1. Least-privilege default permissions, no doc paths-ignore bypass, unconditional Linux check, and PR/tag/dispatch-only macOS check+build
         self.assertIn("\npermissions:\n  contents: read\n", cicd)
         self.assertNotIn("paths-ignore:", cicd)
         check_sec = cicd.split("publish-crate:", 1)[0]
-        self.assertIn("os: ubuntu-24.04", check_sec)
-        self.assertIn("os: macos-15", check_sec)
+        self.assertIn("\n  check-linux:\n", check_sec)
+        self.assertIn("runs-on: ubuntu-24.04", check_sec)
+        self.assertIn("\n  check-macos:\n", check_sec)
+        self.assertIn("if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')", check_sec)
+        self.assertIn("runs-on: ${{ inputs.macos_runner || 'macos-15' }}", check_sec)
+        self.assertIn("macos-15-intel", check_sec)
         self.assertNotIn("\n  build:\n", check_sec, "release build should share the check runner to avoid a second macos-15 queue")
-        self.assertIn("aarch64-apple-darwin, x86_64-apple-darwin", check_sec)
+        self.assertIn("aarch64-apple-darwin x86_64-apple-darwin", check_sec)
         self.assertIn("actions/upload-artifact@", check_sec)
 
         # 2. publish-crate least privilege, tag-vs-Cargo.toml version check, and crates.io User-Agent
         publish_sec = cicd.split("publish-crate:", 1)[1].split("create-release:", 1)[0]
+        self.assertIn("needs: [check-linux, check-macos]", publish_sec)
         self.assertNotIn("contents: write", publish_sec)
         self.assertIn("GITHUB_REF_NAME", publish_sec)
         self.assertIn("crates/yacrypt-core/Cargo.toml", publish_sec)
