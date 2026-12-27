@@ -229,11 +229,15 @@ fi
 
     def test_delivery_ci_makefile_and_packaging_contracts(self):
         cicd = (ROOT / ".github/workflows/cicd.yml").read_text(encoding="utf-8")
-        # 1. Least-privilege default permissions, no doc paths-ignore bypass, and Linux + macOS check matrix
+        # 1. Least-privilege default permissions, no doc paths-ignore bypass, and unified Linux + macOS check/build matrix
         self.assertIn("\npermissions:\n  contents: read\n", cicd)
         self.assertNotIn("paths-ignore:", cicd)
-        self.assertIn("macos-15", cicd)
-        self.assertGreaterEqual(cicd.count("macos-15"), 2, "both check and build jobs must include macos-15")
+        check_sec = cicd.split("publish-crate:", 1)[0]
+        self.assertIn("os: ubuntu-24.04", check_sec)
+        self.assertIn("os: macos-15", check_sec)
+        self.assertNotIn("\n  build:\n", check_sec, "release build should share the check runner to avoid a second macos-15 queue")
+        self.assertIn("aarch64-apple-darwin, x86_64-apple-darwin", check_sec)
+        self.assertIn("actions/upload-artifact@", check_sec)
 
         # 2. publish-crate least privilege, tag-vs-Cargo.toml version check, and crates.io User-Agent
         publish_sec = cicd.split("publish-crate:", 1)[1].split("create-release:", 1)[0]
