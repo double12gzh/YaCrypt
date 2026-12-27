@@ -490,7 +490,16 @@ pub fn compute_fingerprint(pubkey_bytes: &[u8]) -> String {
     hex::encode(digest.as_slice()).to_uppercase()
 }
 
-/// 转义外部不可信文本中的控制字符（含 ANSI / OSC 终端转义序列、换行与 C1 控制符），防止污染终端或伪造日志
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// 转义外部不可信文本中的控制字符（含 ANSI / OSC 终端转义序列、换行与 C1 控制符）
+/// 及 Unicode BiDi 双向欺骗控制符（U+061C、U+200E..U+200F、U+202A..U+202E、U+2066..U+2069），
+/// 防止污染终端、伪造日志或倒序伪装文件名
 pub fn sanitize_for_terminal(s: &str) -> String {
     use std::fmt::Write as _;
 
@@ -498,6 +507,8 @@ pub fn sanitize_for_terminal(s: &str) -> String {
     for ch in s.chars() {
         if ch.is_control() {
             let _ = write!(out, "\\x{:02x}", ch as u32);
+        } else if is_bidi_control(ch) {
+            let _ = write!(out, "\\u{{{:04x}}}", ch as u32);
         } else {
             out.push(ch);
         }
@@ -505,10 +516,10 @@ pub fn sanitize_for_terminal(s: &str) -> String {
     out
 }
 
-/// 解析形如 `k1=v1|k2=v2` 的 AAD 键值映射（严格拒绝任何控制字符与重复键）
+/// 解析形如 `k1=v1|k2=v2` 的 AAD 键值映射（严格拒绝任何控制字符、BiDi 欺骗符与重复键）
 pub fn parse_aad_map(aad: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let s = std::str::from_utf8(aad).map_err(|_| "AAD is not valid UTF-8".to_string())?;
-    if s.chars().any(|c| c.is_control()) {
+    if s.chars().any(|c| c.is_control() || is_bidi_control(c)) {
         return Err("AAD contains forbidden control characters".into());
     }
     let mut map = BTreeMap::new();
@@ -823,6 +834,16 @@ mod tests {
 
         let sanitized = sanitize_for_terminal("bad\x1b]52;c;pwn\x07\nline");
         assert!(!sanitized.chars().any(|c| c.is_control()));
+
+        // Unicode BiDi spoofing controls (RLO, isolates, marks) must be escaped in terminal output and rejected in AAD
+        let bidi =
+            sanitize_for_terminal("invoice_\u{202e}txt.exe\u{2066}x\u{2069}\u{200f}\u{061c}");
+        assert!(!bidi.contains('\u{202e}'), "RLO must be escaped: {}", bidi);
+        assert!(!bidi.contains('\u{2066}'), "LRI must be escaped: {}", bidi);
+        assert!(!bidi.contains('\u{200f}'), "RLM must be escaped: {}", bidi);
+        assert!(!bidi.contains('\u{061c}'), "ALM must be escaped: {}", bidi);
+        assert!(bidi.contains("\\u{202e}"), "expected escaped RLO notation: {}", bidi);
+        assert!(parse_aad_map("type=file\u{202e}|v=2".as_bytes()).is_err());
 
         // preflight_check_output_path rejects missing parent directory and file-as-parent
         assert!(preflight_check_output_path(

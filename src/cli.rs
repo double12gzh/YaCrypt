@@ -277,6 +277,10 @@ pub fn prompt_password_confirm(prompt: &str) -> Option<Zeroizing<String>> {
 }
 
 /// 在提示口令前免密校验私钥备份文件头，确保其为指定密钥角色的 SGPGv1 私钥备份（`ed25519` 或 `x25519`）
+fn safe_path(path: &Path) -> String {
+    sanitize_for_terminal(&path.display().to_string())
+}
+
 fn preflight_expect_key_backup_type(
     path: &Path,
     expected_type: &str,
@@ -293,7 +297,7 @@ fn preflight_expect_key_backup_type(
             Some(other) => Err(format!(
                 "Invalid {} '{}': expected SGPGv1 key backup with type={}, got type={}",
                 role_desc,
-                sanitize_for_terminal(&path.display().to_string()),
+                safe_path(path),
                 expected_type,
                 sanitize_for_terminal(other)
             )
@@ -301,14 +305,14 @@ fn preflight_expect_key_backup_type(
             None => Err(format!(
                 "Invalid {} '{}': missing key type={} in SGPGv1 AAD",
                 role_desc,
-                sanitize_for_terminal(&path.display().to_string()),
+                safe_path(path),
                 expected_type
             )
             .into()),
         },
         InspectedFile::Sgpg(s) => Err(format!(
             "'{}' is an SGPGv{} symmetric data container, not an encrypted {} backup (expected SGPGv1 type={})",
-            sanitize_for_terminal(&path.display().to_string()),
+            safe_path(path),
             s.format_version,
             role_desc,
             expected_type
@@ -316,7 +320,7 @@ fn preflight_expect_key_backup_type(
         .into()),
         InspectedFile::Pubenc(p) => Err(format!(
             "'{}' is a public-key encrypted data file (SCFv{} / .pubenc), not an encrypted {} backup (expected SGPGv1 type={})",
-            sanitize_for_terminal(&path.display().to_string()),
+            safe_path(path),
             p.format_version,
             role_desc,
             expected_type
@@ -362,7 +366,7 @@ pub fn cmd_inspect_file(
     let info = inspect_file(path)?;
     let keyring = scan_keystore(keystore_dir).unwrap_or_default();
 
-    println!("🔍 File Inspection: {}", sanitize_for_terminal(&path.display().to_string()));
+    println!("🔍 File Inspection: {}", safe_path(path));
     println!("========================================");
     match info {
         InspectedFile::Pubenc(p) => {
@@ -425,11 +429,14 @@ pub fn cmd_inspect_file(
                     match matched.label {
                         Some(ref lbl) => println!(
                             "Local Keyring:      ✅ Present [{}] in {}",
-                            lbl,
-                            keystore_dir.display()
+                            sanitize_for_terminal(lbl),
+                            safe_path(keystore_dir)
                         ),
                         None => {
-                            println!("Local Keyring:      ✅ Present in {}", keystore_dir.display())
+                            println!(
+                                "Local Keyring:      ✅ Present in {}",
+                                safe_path(keystore_dir)
+                            )
                         }
                     }
                 }
@@ -442,7 +449,7 @@ pub fn cmd_inspect_file(
 pub fn cmd_key_list(keystore_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let entries = scan_keystore(keystore_dir)?;
     if entries.is_empty() {
-        println!("📭 No keypairs found in {} directory.", keystore_dir.display());
+        println!("📭 No keypairs found in {} directory.", safe_path(keystore_dir));
         println!("   Run 'yacrypt gen-keypair --label <alias>' to generate one.");
         return Ok(());
     }
@@ -450,13 +457,18 @@ pub fn cmd_key_list(keystore_dir: &Path) -> Result<(), Box<dyn std::error::Error
     println!(
         "🔑 Local Keystore ({} keypair(s) found in {}):",
         entries.len(),
-        keystore_dir.display()
+        safe_path(keystore_dir)
     );
     println!("========================================");
     for (idx, entry) in entries.iter().enumerate() {
         match entry.label {
             Some(ref lbl) => {
-                println!("[{}] Label: [{}]  Fingerprint: {}", idx + 1, lbl, entry.fingerprint)
+                println!(
+                    "[{}] Label: [{}]  Fingerprint: {}",
+                    idx + 1,
+                    sanitize_for_terminal(lbl),
+                    entry.fingerprint
+                )
             }
             None => println!("[{}] Fingerprint: {}", idx + 1, entry.fingerprint),
         }
@@ -472,7 +484,7 @@ pub fn cmd_key_list(keystore_dir: &Path) -> Result<(), Box<dyn std::error::Error
             mark(&entry.x25519_enc_path)
         );
         if let Some(ref x_enc) = entry.x25519_enc_path {
-            println!("    Decrypt Private Key:   {}", x_enc.display());
+            println!("    Decrypt Private Key:   {}", safe_path(x_enc));
         }
     }
     Ok(())
@@ -535,7 +547,7 @@ pub fn cmd_key_export(
         return Err(format!(
             "Cannot export public key bundle for {}: missing Ed25519 or X25519 public key file in {}",
             entry.display_name(),
-            keystore_dir.display()
+            safe_path(keystore_dir)
         )
         .into());
     }
@@ -558,11 +570,11 @@ pub fn cmd_key_export(
 
     let (fp, out_path) =
         export_public_key_bundle(keystore_dir, &entry.fingerprint, &pass, output, force)?;
-    println!("✅ Signed Ed25519 + X25519 public key bundle exported: {}", out_path.display());
+    println!("✅ Signed Ed25519 + X25519 public key bundle exported: {}", safe_path(&out_path));
     println!("   Fingerprint: {}", fp);
     println!(
         "   Share this file with peers; they can run: yacrypt key-import {}",
-        out_path.display()
+        safe_path(&out_path)
     );
     Ok(())
 }
@@ -576,11 +588,11 @@ pub fn cmd_key_import(
     let fp = import_public_key_bundle(keystore_dir, bundle, label, force)?;
     println!(
         "✅ Verified self-signature and imported peer public keys into {}",
-        keystore_dir.display()
+        safe_path(keystore_dir)
     );
     println!("   Fingerprint: {}", fp);
     if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
-        println!("   Local Label: [{}]", lbl);
+        println!("   Local Label: [{}]", sanitize_for_terminal(lbl));
     }
     Ok(())
 }
@@ -611,7 +623,7 @@ pub fn cmd_change_key_password(
         return Err(format!(
             "Key {} does not have both encrypted private keys in {}",
             entry.display_name(),
-            keystore_dir.display()
+            safe_path(keystore_dir)
         )
         .into());
     };
@@ -654,44 +666,58 @@ pub fn cmd_generate_protected_key(
 
     println!(
         "✅ Ed25519 keypair generated and encrypted backup written to: {}",
-        keys.enc_path.display()
+        safe_path(&keys.enc_path)
     );
-    println!("✅ Ed25519 public key written to: {}", keys.pub_path.display());
+    println!("✅ Ed25519 public key written to: {}", safe_path(&keys.pub_path));
     println!("✅ X25519 keypair generated for encryption");
-    println!("✅ X25519 public key written to: {}", keys.x25519_pub_path.display());
-    println!("✅ X25519 private key encrypted: {}", keys.x25519_enc_path.display());
+    println!("✅ X25519 public key written to: {}", safe_path(&keys.x25519_pub_path));
+    println!("✅ X25519 private key encrypted: {}", safe_path(&keys.x25519_enc_path));
     println!("Fingerprint: {}", keys.fingerprint);
 
     Ok(())
+}
+
+fn resolve_optional_signing_key_with<F>(
+    keystore_dir: &Path,
+    sign_key: Option<&str>,
+    select_interactive: F,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>>
+where
+    F: FnOnce() -> Result<KeyringEntry, Box<dyn std::error::Error>>,
+{
+    let sk_path = match sign_key {
+        None => return Ok(None),
+        Some(raw) if raw.trim().is_empty() => {
+            let entry = select_interactive()?;
+            let Some(path) = entry.ed25519_enc_path else {
+                return Ok(None);
+            };
+            path
+        }
+        Some(sk_arg) => resolve_signing_key_arg(keystore_dir, sk_arg)?,
+    };
+    preflight_expect_key_backup_type(&sk_path, "ed25519", "Signing key")?;
+    Ok(Some(sk_path))
 }
 
 fn resolve_optional_signing_key(
     keystore_dir: &Path,
     sign_key: Option<&str>,
 ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    match sign_key {
-        None => Ok(None),
-        Some(raw) if raw.trim().is_empty() => {
-            if !is_interactive_tty() {
-                return Err(
-                    "Missing value for --sign-key <path|label|fingerprint>; specify one or run on an interactive TTY"
-                        .into(),
-                );
-            }
-            let entry = select_keyring_entry_interactively(
-                keystore_dir,
-                "Select own Ed25519 signing key",
-                "No Ed25519 signing private keys found in keystore",
-                |e| e.ed25519_enc_path.is_some(),
-            )?;
-            Ok(entry.ed25519_enc_path)
+    resolve_optional_signing_key_with(keystore_dir, sign_key, || {
+        if !is_interactive_tty() {
+            return Err(
+                "Missing value for --sign-key <path|label|fingerprint>; specify one or run on an interactive TTY"
+                    .into(),
+            );
         }
-        Some(sk_arg) => {
-            let sk_path = resolve_signing_key_arg(keystore_dir, sk_arg)?;
-            preflight_expect_key_backup_type(&sk_path, "ed25519", "Signing key")?;
-            Ok(Some(sk_path))
-        }
-    }
+        select_keyring_entry_interactively(
+            keystore_dir,
+            "Select own Ed25519 signing key",
+            "No Ed25519 signing private keys found in keystore",
+            |e| e.ed25519_enc_path.is_some(),
+        )
+    })
 }
 
 pub fn cmd_decrypt_backup(
@@ -730,7 +756,7 @@ pub fn cmd_decrypt_backup(
             Some(other) => {
                 return Err(format!(
                     "Cannot export '{}' key as PKCS#8 DER — only Ed25519 signing keys are supported",
-                    other
+                    sanitize_for_terminal(other)
                 )
                 .into());
             }
@@ -743,7 +769,7 @@ pub fn cmd_decrypt_backup(
         InspectedFile::Pubenc(p) => {
             return Err(format!(
                 "'{}' is a public-key encrypted data file (SCFv{} / .pubenc), not an Ed25519 private key backup; use 'yacrypt decrypt' instead",
-                enc_path.display(),
+                safe_path(&enc_path),
                 p.format_version
             )
             .into());
@@ -759,7 +785,7 @@ pub fn cmd_decrypt_backup(
     let pass = Zeroizing::new(Password::new().with_prompt("Enter backup password").interact()?);
     let out_path = decrypt_backup_with_password(&enc_path, &pass, out, force)?;
 
-    println!("✅ Decrypted private key written to: {}", out_path.display());
+    println!("✅ Decrypted private key written to: {}", safe_path(&out_path));
     Ok(())
 }
 
@@ -820,7 +846,7 @@ pub fn cmd_encrypt_file_with_key_cli(
         force,
         Some(keystore_dir),
     )?;
-    println!("✅ File encrypted with public key: {}", out_path.display());
+    println!("✅ File encrypted with public key: {}", safe_path(&out_path));
     Ok(())
 }
 
@@ -851,8 +877,8 @@ pub fn cmd_encrypt_workflow(
             None => return Err("Failed to read encryption password".into()),
         };
         let out_path = encrypt_file_symmetric(input, &pass, Some(planned_out.as_path()), force)?;
-        println!("✅ File symmetrically encrypted: {}", out_path.display());
-        println!("📋 To decrypt, run: yacrypt decrypt {}", out_path.display());
+        println!("✅ File symmetrically encrypted: {}", safe_path(&out_path));
+        println!("📋 To decrypt, run: yacrypt decrypt {}", safe_path(&out_path));
         return Ok(());
     }
 
@@ -894,7 +920,7 @@ pub fn cmd_encrypt_workflow(
             None => None,
         };
 
-        println!("🔐 Encrypting file with existing key: {}", key_path.display());
+        println!("🔐 Encrypting file with existing key: {}", safe_path(&key_path));
         let outcome = encrypt_workflow_with_existing_key_in_dir(
             Some(keystore_dir),
             input,
@@ -904,7 +930,7 @@ pub fn cmd_encrypt_workflow(
             write_instructions,
             force,
         )?;
-        println!("✅ File encrypted with public key: {}", outcome.encrypted_file.display());
+        println!("✅ File encrypted with public key: {}", safe_path(&outcome.encrypted_file));
 
         if !outcome.instructions_skipped && !outcome.instructions_written {
             let reason = outcome
@@ -913,8 +939,8 @@ pub fn cmd_encrypt_workflow(
                 .unwrap_or("already exists? use --force to overwrite");
             eprintln!(
                 "⚠️  Failed to write decryption instructions to {}: {}",
-                outcome.instructions_file.display(),
-                reason
+                safe_path(&outcome.instructions_file),
+                sanitize_for_terminal(reason)
             );
         }
 
@@ -927,13 +953,13 @@ pub fn cmd_encrypt_workflow(
         println!("📋 To decrypt, you need the corresponding encrypted private key:");
         println!(
             "   yacrypt decrypt {} --private-key <x25519_private_*.asc.enc | label>",
-            outcome.encrypted_file.display()
+            safe_path(&outcome.encrypted_file)
         );
         println!();
         if outcome.instructions_written {
             println!(
                 "📄 Decryption instructions saved to: {}",
-                outcome.instructions_file.display()
+                safe_path(&outcome.instructions_file)
             );
         }
     } else {
@@ -954,7 +980,7 @@ pub fn cmd_encrypt_workflow(
         print_generated_keys_notice(&outcome.keys, label);
         println!("✅ Keys generated and encrypted. Fingerprint: {}", outcome.keys.fingerprint);
         println!("🔐 Step 2/2: Signing and encrypting file...");
-        println!("✅ File encrypted with public key: {}", outcome.encrypted_file.display());
+        println!("✅ File encrypted with public key: {}", safe_path(&outcome.encrypted_file));
 
         if !outcome.instructions_skipped && !outcome.instructions_written {
             let reason = outcome
@@ -963,27 +989,27 @@ pub fn cmd_encrypt_workflow(
                 .unwrap_or("already exists? use --force to overwrite");
             eprintln!(
                 "⚠️  Failed to write decryption instructions to {}: {}",
-                outcome.instructions_file.display(),
-                reason
+                safe_path(&outcome.instructions_file),
+                sanitize_for_terminal(reason)
             );
         }
 
         println!("✅ Complete encryption workflow finished!");
         println!();
         println!("📦 Generated files:");
-        println!("   - Encrypted file:        {}", outcome.encrypted_file.display());
-        println!("   - Public key:            {}", outcome.keys.x25519_pub_path.display());
-        println!("   - Encrypted private key: {}", outcome.keys.x25519_enc_path.display());
+        println!("   - Encrypted file:        {}", safe_path(&outcome.encrypted_file));
+        println!("   - Public key:            {}", safe_path(&outcome.keys.x25519_pub_path));
+        println!("   - Encrypted private key: {}", safe_path(&outcome.keys.x25519_enc_path));
         println!("   - Fingerprint:           {}", outcome.keys.fingerprint);
         println!();
         println!("📋 To decrypt this file, run:");
-        println!("   yacrypt decrypt {} \\", outcome.encrypted_file.display());
-        println!("       --private-key {}", outcome.keys.x25519_enc_path.display());
+        println!("   yacrypt decrypt {} \\", safe_path(&outcome.encrypted_file));
+        println!("       --private-key {}", safe_path(&outcome.keys.x25519_enc_path));
         println!();
         if outcome.instructions_written {
             println!(
                 "📄 Decryption instructions saved to: {}",
-                outcome.instructions_file.display()
+                safe_path(&outcome.instructions_file)
             );
         }
         println!("⚠️  Keep your encryption password safe! It is required for decryption.");
@@ -993,29 +1019,30 @@ pub fn cmd_encrypt_workflow(
 }
 
 fn sgpg_non_file_guidance(input: &Path, version: u8, blob_type: Option<&str>) -> String {
+    let safe_in = safe_path(input);
     match blob_type {
         Some("ed25519") => format!(
             "'{}' is an encrypted Ed25519 signing private key backup (SGPGv{} type=ed25519), not an encrypted data file. To export raw PKCS#8 DER, run: yacrypt decrypt-private-key {}",
-            input.display(),
+            safe_in,
             version,
-            input.display()
+            safe_in
         ),
         Some("x25519") => format!(
             "'{}' is an encrypted X25519 decryption private key backup (SGPGv{} type=x25519), not an encrypted data file. Pass it via '--private-key {}' when decrypting a .pubenc file.",
-            input.display(),
+            safe_in,
             version,
-            input.display()
+            safe_in
         ),
         Some(other) => format!(
             "Refusing to decrypt SGPGv{} container '{}' with type='{}' as a regular file (expected type=file)",
             version,
-            input.display(),
-            other
+            safe_in,
+            sanitize_for_terminal(other)
         ),
         None => format!(
             "Invalid SGPGv{} container '{}': missing 'type=file' domain tag in AAD",
             version,
-            input.display()
+            safe_in
         ),
     }
 }
@@ -1054,17 +1081,18 @@ pub fn cmd_decrypt_workflow(
             if require_signature || signer.is_some() {
                 return Err(format!(
                     "❌ Signature verification FAILED — '{}' is a symmetric password-encrypted file (SGPGv{} type=file) which carries no Ed25519 signature, but --require-signature / --signer was specified. Decrypted content NOT written to disk.",
-                    input.display(),
+                    safe_path(input),
                     s.format_version
                 )
                 .into());
             }
             if private_key_arg.is_some() && !symmetric {
+                let safe_in = safe_path(input);
                 return Err(format!(
                     "'{}' is a symmetric password-encrypted file (SGPGv{} type=file); omit --private-key and run: yacrypt decrypt {}",
-                    input.display(),
+                    safe_in,
                     s.format_version,
-                    input.display()
+                    safe_in
                 )
                 .into());
             }
@@ -1081,13 +1109,13 @@ pub fn cmd_decrypt_workflow(
             );
             let out_path = decrypt_file_symmetric(input, &pass, output, force)?;
             println!("✅ Complete decryption workflow finished!");
-            println!("   - Decrypted file: {}", out_path.display());
+            println!("   - Decrypted file: {}", safe_path(&out_path));
             return Ok(());
         }
         InspectedFile::Pubenc(ref p) if symmetric => {
             return Err(format!(
                 "'{}' is a public-key encrypted file (SCFv{} / .pubenc), not a symmetric SGPGv2 file; omit --symmetric and provide --private-key",
-                input.display(),
+                safe_path(input),
                 p.format_version
             )
             .into());
@@ -1158,7 +1186,7 @@ pub fn cmd_decrypt_workflow(
     }
 
     println!("✅ Complete decryption workflow finished!");
-    println!("   - Decrypted file: {}", outcome.decrypted_file.display());
+    println!("   - Decrypted file: {}", safe_path(&outcome.decrypted_file));
 
     Ok(())
 }
@@ -1574,6 +1602,42 @@ mod tests {
         assert!(fish.contains("-l 'output' -r"));
         assert!(fish.contains("-l 'signer' -r"));
         assert!(!fish.contains("-l 'force' -r"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_sanitizes_bidi_and_ansi_in_guidance_and_preflights_interactive_signing_key() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_cli_step3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. sgpg_non_file_guidance must strip raw ANSI escapes and Unicode BiDi RLO from paths & types
+        let evil_path = PathBuf::from("/tmp/evil\x1b[31m\u{202e}gpj.exe");
+        let msg = sgpg_non_file_guidance(&evil_path, 2, Some("weird\x1b]0;pwn\x07\u{202e}"));
+        assert!(!msg.contains('\x1b'), "raw ESC leaked in guidance: {:?}", msg);
+        assert!(!msg.contains('\u{202e}'), "raw RLO leaked in guidance: {:?}", msg);
+
+        // 2. Interactive signing-key selection branch MUST also run preflight_expect_key_backup_type
+        let ks = dir.join("ks");
+        let keys = yacrypt_core::keystore::generate_and_store_keys_in_dir(
+            &ks,
+            Some("cli-interactive-pw-1234"),
+        )
+        .unwrap();
+        // Corrupt the ed25519 private key file with an x25519 blob to simulate swapped key file in keystore
+        std::fs::copy(&keys.x25519_enc_path, &keys.enc_path).unwrap();
+
+        let err = resolve_optional_signing_key_with(&ks, Some(""), || {
+            let entry = yacrypt_core::keystore::scan_keystore(&ks)?.into_iter().next().unwrap();
+            Ok(entry)
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("ed25519"),
+            "interactive signing key branch must reject non-ed25519 backup before password prompt: {}",
+            err
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
