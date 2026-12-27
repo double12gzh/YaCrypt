@@ -285,7 +285,7 @@ pub fn encrypt_file_symmetric(
     Ok(out_path)
 }
 
-/// 解密使用 `encrypt_file_symmetric` 加密的 `SGPGv2` 或遗留 `SGPGv1` 对称文件（强制校验 AAD `type=file`）
+/// 解密使用 `encrypt_file_symmetric` 加密的 `SGPGv2` 对称文件（强制校验 AAD `type=file|v=2`；拒绝私钥备份与已下线的无填充 `SGPGv1 type=file`）
 pub fn decrypt_file_symmetric(
     input: &Path,
     password: &str,
@@ -324,11 +324,14 @@ pub fn decrypt_file_symmetric(
         }
     }
 
-    if parsed.version == 2 && aad_map.get("v").map(String::as_str) != Some("2") {
-        return Err(CryptError::Format("Missing or mismatched 'v=2' in SGPGv2 AAD".into()));
+    if parsed.version != 2 {
+        return Err(CryptError::Format(
+            "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv2"
+                .into(),
+        ));
     }
-    if parsed.version == 1 && aad_map.get("v").is_some_and(|v| v != "1") {
-        return Err(CryptError::Format("Unexpected format version marker in SGPGv1 AAD".into()));
+    if aad_map.get("v").map(String::as_str) != Some("2") {
+        return Err(CryptError::Format("Missing or mismatched 'v=2' in SGPGv2 AAD".into()));
     }
 
     let sym_key =
@@ -336,12 +339,8 @@ pub fn decrypt_file_symmetric(
     let mut inner =
         Zeroizing::new(decrypt_with_aad(&sym_key, &blob.nonce, &blob.ciphertext, &blob.aad)?);
 
-    if parsed.version == 2 {
-        let pt_slice = unpad_sgpg_v2_plaintext(&inner)?;
-        write_file_strict_with_options(&out_path, pt_slice, force)?;
-    } else {
-        write_file_strict_with_options(&out_path, &inner, force)?;
-    }
+    let pt_slice = unpad_sgpg_v2_plaintext(&inner)?;
+    write_file_strict_with_options(&out_path, pt_slice, force)?;
     inner.zeroize();
 
     Ok(out_path)
@@ -398,7 +397,7 @@ mod tests {
         assert_eq!(got_out, dec_out);
         assert_eq!(std::fs::read(&dec_out).unwrap(), b"symmetric secret payload");
 
-        // Backward compatibility: legacy SGPGv1 (unpadded type=file) MUST still decrypt cleanly
+        // Retired format: legacy unpadded SGPGv1 (type=file) MUST be rejected by both inspect_file and decrypt_file_symmetric
         let legacy_salt = [0x44u8; SALT_LEN];
         let legacy_nonce = [0x55u8; XNONCE_LEN];
         let legacy_key = crate::crypto::derive_key(pw, &legacy_salt, 256, 1, 1).unwrap();
@@ -422,8 +421,20 @@ mod tests {
         let legacy_enc = dir.join("legacy.enc");
         let legacy_dec = dir.join("legacy_dec.txt");
         std::fs::write(&legacy_enc, &legacy_blob).unwrap();
-        decrypt_file_symmetric(&legacy_enc, pw, Some(&legacy_dec), false).unwrap();
-        assert_eq!(std::fs::read(&legacy_dec).unwrap(), b"legacy sgpgv1 content");
+        let err_insp_leg = crate::workflow::inspect_file(&legacy_enc).unwrap_err();
+        assert!(
+            err_insp_leg.to_string().contains("retired"),
+            "inspect_file must reject retired SGPGv1 type=file, got: {}",
+            err_insp_leg
+        );
+        let err_dec_leg =
+            decrypt_file_symmetric(&legacy_enc, pw, Some(&legacy_dec), false).unwrap_err();
+        assert!(
+            err_dec_leg.to_string().contains("retired"),
+            "decrypt_file_symmetric must reject retired SGPGv1 type=file, got: {}",
+            err_dec_leg
+        );
+        assert!(!legacy_dec.exists());
 
         // Domain separation: an SGPGv1 key backup (type=ed25519) MUST be rejected by decrypt_file_symmetric
         let ks_dir = dir.join("keystore");

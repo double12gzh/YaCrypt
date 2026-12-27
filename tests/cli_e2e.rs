@@ -325,8 +325,6 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
         XChaCha20Poly1305, XNonce,
     };
     use ed25519_dalek::{Signer, SigningKey};
-    use hkdf::Hkdf;
-    use sha2::Sha256;
 
     let dir = std::env::temp_dir().join(format!("yacrypt_pty_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -488,7 +486,7 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert_eq!(fs::read(&dec_out).unwrap(), b"top secret doc 2");
 
     // 3. Verify SCFv2 outer privacy invariants (hidden signature, hidden signer fingerprint, padded size)
-    //    AND preserve explicit legacy SCFv1 roundtrip + M-1 PoC (poc_strip)
+    //    AND verify retired SCFv1 containers are rejected preflight BEFORE prompting for password
     let signed_bytes = fs::read(&pubenc_file).unwrap();
     assert_eq!(&signed_bytes[..5], b"SCFv2");
     assert_eq!(signed_bytes[5], 0x00);
@@ -513,80 +511,35 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert!(insp_v2_out.contains("Enabled (Length-Hiding Random + Padme)"));
     assert!(!insp_v2_out.contains(&fp));
 
-    // Legacy SCFv1 backward-compatibility roundtrip + M-1 PoC (poc_strip)
-    let x_pub_b64_v1 =
-        fs::read_to_string(default_ks.join(format!("x25519_public_{}.asc", fp))).unwrap();
-    let bob_pub_v1: [u8; 32] =
-        general_purpose::STANDARD.decode(x_pub_b64_v1.trim()).unwrap().try_into().unwrap();
-    let bob_ed_sk = yacrypt_core::keystore::load_signing_key_with_password(
-        &default_ks.join(format!("private_{}.asc.enc", fp)),
-        &pw,
-    )
-    .unwrap();
-    let v1_eph_sec = StaticSecret::from([0x42u8; 32]);
-    let v1_eph_pub = X25519PublicKey::from(&v1_eph_sec);
-    let v1_shared = v1_eph_sec.diffie_hellman(&X25519PublicKey::from(bob_pub_v1));
-    let v1_sym = yacrypt_core::crypto::derive_symmetric_key_from_shared_secret(
-        v1_shared.as_bytes(),
-        &v1_eph_pub.to_bytes(),
-        b"yacrypt-file-encryption-v1",
-    );
-    let v1_nonce = [0x19u8; 24];
-    let v1_payload = b"legacy scfv1 plaintext";
-    let v1_sig = ed25519_dalek::Signer::sign(&bob_ed_sk, v1_payload);
-    let v1_vk = bob_ed_sk.verifying_key().to_bytes();
-    let v1_aad = format!(
-        "flags=01|ephemeral_pub={}|sig_vk={}",
-        hex::encode(v1_eph_pub.to_bytes()),
-        hex::encode(v1_vk)
-    );
-    let v1_ct =
-        yacrypt_core::crypto::encrypt_with_aad(&v1_sym, &v1_nonce, v1_payload, v1_aad.as_bytes())
-            .unwrap();
-    let v1_signed_bytes = yacrypt_core::crypto::pack_pubenc_blob(
-        &v1_eph_pub.to_bytes(),
-        &v1_nonce,
-        v1_aad.as_bytes(),
-        &v1_ct,
-        Some(&yacrypt_core::crypto::PubencSignature {
-            verifying_key: v1_vk,
-            signature: v1_sig.to_bytes(),
-        }),
-    )
-    .unwrap();
-    fs::write(dir.join("legacy_v1.pubenc"), &v1_signed_bytes).unwrap();
-    let (code_v1, sig_v1, out_v1) = run_with_pty(
-        &dir,
-        &[
+    // Retired SCFv1 container MUST be rejected immediately by `inspect` and `decrypt` without prompting for a password
+    let mut retired_v1 = Vec::new();
+    retired_v1.extend_from_slice(b"SCFv1\x00");
+    retired_v1.extend_from_slice(&[0x11u8; 32 + 24]);
+    retired_v1.extend_from_slice(&0u16.to_be_bytes());
+    retired_v1.extend_from_slice(&32u64.to_be_bytes());
+    retired_v1.extend_from_slice(&[0x22u8; 32]);
+    fs::write(dir.join("legacy_v1.pubenc"), &retired_v1).unwrap();
+
+    let v1_insp = isolated_cmd(&dir).args(["inspect", "legacy_v1.pubenc"]).output().unwrap();
+    assert!(!v1_insp.status.success(), "inspect must reject retired SCFv1");
+    assert!(String::from_utf8_lossy(&v1_insp.stderr).contains("retired"));
+
+    let v1_dec = isolated_cmd(&dir)
+        .args([
             "decrypt",
             "legacy_v1.pubenc",
             "--private-key",
             "BobSecretAlias",
             "-o",
             "legacy_v1_out.txt",
-        ],
-        &[("Enter private key password", &pw)],
-    );
-    assert_eq!(sig_v1, None);
-    assert_eq!(code_v1, 0, "legacy SCFv1 decrypt failed: {}", out_v1);
-    assert_eq!(fs::read(dir.join("legacy_v1_out.txt")).unwrap(), v1_payload);
+        ])
+        .output()
+        .unwrap();
+    assert!(!v1_dec.status.success(), "decrypt must reject retired SCFv1 preflight");
+    assert!(String::from_utf8_lossy(&v1_dec.stderr).contains("retired"));
+    assert!(!dir.join("legacy_v1_out.txt").exists());
 
-    let mut stripped_bytes = Vec::new();
-    stripped_bytes.extend_from_slice(b"SCFv1\x00");
-    stripped_bytes.extend_from_slice(&v1_signed_bytes[6 + 96..]);
-    fs::write(dir.join("f2strip.pubenc"), &stripped_bytes).unwrap();
-
-    let (code_strip, sig_strip, out_strip) = run_with_pty(
-        &dir,
-        &["decrypt", "f2strip.pubenc", "--private-key", x_priv_path.to_str().unwrap()],
-        &[("Enter private key password", &pw)],
-    );
-    assert_eq!(sig_strip, None);
-    assert_ne!(code_strip, 0, "stripped file should be rejected: {}", out_strip);
-    assert!(out_strip.contains("Signature stripped"));
-    assert!(!dir.join("f2strip").exists());
-
-    // 4. H-1 PoC (poc_forge): Attacker knows ONLY victim's X25519 public key and signs with attacker's Ed25519 key -> MUST REJECT!
+    // 4. H-1 PoC (poc_forge on SCFv2): Attacker knows ONLY victim's X25519 public key and signs inner SCFv2 transcript with attacker's Ed25519 key -> MUST REJECT!
     let x_pub_b64 =
         fs::read_to_string(default_ks.join(format!("x25519_public_{}.asc", fp))).unwrap();
     let victim_pub_bytes: [u8; 32] =
@@ -595,39 +548,47 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
 
     let eph_sec = StaticSecret::from([0x55u8; 32]);
     let eph_pub = X25519PublicKey::from(&eph_sec);
+    let eph_pub_bytes = eph_pub.to_bytes();
     let shared = eph_sec.diffie_hellman(&victim_pub);
-    let hk = Hkdf::<Sha256>::new(Some(&eph_pub.to_bytes()), shared.as_bytes());
-    let mut sym_key = [0u8; 32];
-    hk.expand(b"yacrypt-file-encryption-v1", &mut sym_key).unwrap();
+    let sym_key = yacrypt_core::crypto::derive_pubenc_v2_symmetric_key(
+        shared.as_bytes(),
+        &eph_pub_bytes,
+        &victim_pub_bytes,
+    );
 
     let attacker_sk = SigningKey::from_bytes(&[0x77u8; 32]);
     let attacker_vk = attacker_sk.verifying_key().to_bytes();
     let forged_payload = b"FORGED CONTENT: attacker payload";
-    let attacker_sig = attacker_sk.sign(forged_payload).to_bytes();
-    let forged_aad = format!(
-        "file=forged.txt|ephemeral_pub={}|sig_vk={}",
-        hex::encode(eph_pub.to_bytes()),
-        hex::encode(attacker_vk)
+    let forged_transcript = yacrypt_core::crypto::build_pubenc_v2_sig_transcript(
+        &eph_pub_bytes,
+        &victim_pub_bytes,
+        forged_payload,
     );
+    let attacker_sig = attacker_sk.sign(&*forged_transcript).to_bytes();
+    let forged_inner = yacrypt_core::crypto::pack_pubenc_v2_inner_payload(
+        forged_payload,
+        Some(&yacrypt_core::crypto::PubencSignature {
+            verifying_key: attacker_vk,
+            signature: attacker_sig,
+        }),
+    )
+    .unwrap();
+    let forged_aad = format!("v=2|ephemeral_pub={}", hex::encode(eph_pub_bytes));
     let forged_nonce = [0x33u8; 24];
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&sym_key));
     let forged_ct = cipher
         .encrypt(
             XNonce::from_slice(&forged_nonce),
-            chacha20poly1305::aead::Payload { msg: forged_payload, aad: forged_aad.as_bytes() },
+            chacha20poly1305::aead::Payload { msg: &forged_inner, aad: forged_aad.as_bytes() },
         )
         .unwrap();
-
-    let mut forged_blob = Vec::new();
-    forged_blob.extend_from_slice(b"SCFv1\x01");
-    forged_blob.extend_from_slice(&attacker_vk);
-    forged_blob.extend_from_slice(&attacker_sig);
-    forged_blob.extend_from_slice(&eph_pub.to_bytes());
-    forged_blob.extend_from_slice(&forged_nonce);
-    forged_blob.extend_from_slice(&(forged_aad.len() as u16).to_be_bytes());
-    forged_blob.extend_from_slice(forged_aad.as_bytes());
-    forged_blob.extend_from_slice(&(forged_ct.len() as u64).to_be_bytes());
-    forged_blob.extend_from_slice(&forged_ct);
+    let forged_blob = yacrypt_core::crypto::pack_pubenc_v2_blob(
+        &eph_pub_bytes,
+        &forged_nonce,
+        forged_aad.as_bytes(),
+        &forged_ct,
+    )
+    .unwrap();
     fs::write(dir.join("forged.pubenc"), &forged_blob).unwrap();
 
     let (code_forge, sig_forge, out_forge) = run_with_pty(
@@ -640,7 +601,7 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert!(out_forge.contains("untrusted signer fingerprint"));
     assert!(!dir.join("forged").exists());
 
-    // 5. M-2(a) & M-2(b): Malformed nonce_len=23 and ct_len=u64::MAX must exit cleanly with code != 0 and NO signal/abort
+    // 5. M-2(a) & M-2(b): Malformed nonce_len=23 and SCFv2 ct_len=u64::MAX must exit cleanly with code != 0 and NO signal/abort
     let mut bad_nonce = Vec::new();
     bad_nonce.extend_from_slice(b"SGPGv1");
     bad_nonce.extend_from_slice(&256u32.to_be_bytes());
@@ -664,7 +625,7 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert_ne!(code_bn, 0);
 
     let mut bad_ctlen = Vec::new();
-    bad_ctlen.extend_from_slice(b"SCFv1\x00");
+    bad_ctlen.extend_from_slice(b"SCFv2\x00");
     bad_ctlen.extend_from_slice(&[0u8; 32]);
     bad_ctlen.extend_from_slice(&[0u8; 24]);
     bad_ctlen.extend_from_slice(&0u16.to_be_bytes());
@@ -791,7 +752,7 @@ fn cli_inspect_key_list_and_symmetric_mode() {
     assert_eq!(code_dec, 0, "symmetric decrypt failed: {}", out_dec);
     assert_eq!(fs::read(dir.join("notes_recovered.txt")).unwrap(), b"symmetric payload 2026");
 
-    // 3b. Legacy SGPGv1 symmetric file backward compatibility (inspect + decrypt)
+    // 3b. Retired unpadded SGPGv1 symmetric file (type=file) MUST be rejected preflight by both `inspect` and `decrypt`
     let legacy_salt = [0x61u8; 16];
     let legacy_nonce = [0x72u8; 24];
     let legacy_k = yacrypt_core::crypto::derive_key(sym_pw, &legacy_salt, 256, 1, 1).unwrap();
@@ -814,17 +775,15 @@ fn cli_inspect_key_list_and_symmetric_mode() {
     .unwrap();
     fs::write(dir.join("legacy_sym.enc"), &legacy_blob).unwrap();
     let leg_insp = isolated_cmd(&dir).args(["inspect", "legacy_sym.enc"]).output().unwrap();
-    assert!(leg_insp.status.success());
-    assert!(String::from_utf8_lossy(&leg_insp.stdout)
-        .contains("SGPGv1 (Password-Based Encrypted Container)"));
-    let (code_leg, sig_leg, out_leg) = run_with_pty(
-        &dir,
-        &["decrypt", "legacy_sym.enc", "-o", "legacy_sym_recovered.txt"],
-        &[("Enter decryption password", sym_pw)],
-    );
-    assert_eq!(sig_leg, None);
-    assert_eq!(code_leg, 0, "legacy SGPGv1 decrypt failed: {}", out_leg);
-    assert_eq!(fs::read(dir.join("legacy_sym_recovered.txt")).unwrap(), b"legacy sgpgv1 doc");
+    assert!(!leg_insp.status.success(), "inspect must reject retired SGPGv1 type=file");
+    assert!(String::from_utf8_lossy(&leg_insp.stderr).contains("retired"));
+    let leg_dec = isolated_cmd(&dir)
+        .args(["decrypt", "legacy_sym.enc", "-o", "legacy_sym_recovered.txt"])
+        .output()
+        .unwrap();
+    assert!(!leg_dec.status.success(), "decrypt must reject retired SGPGv1 type=file preflight");
+    assert!(String::from_utf8_lossy(&leg_dec.stderr).contains("retired"));
+    assert!(!dir.join("legacy_sym_recovered.txt").exists());
 
     // 4. Generate a keypair with --label and verify `key-list`
     let (code_kp, sig_kp, out_kp) = run_with_pty(
@@ -1347,65 +1306,28 @@ fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
     );
 
     // Verify `msg_pubenc` is SCFv2 (hides signature & signer identity from outer bytes)
-    // AND keep real M-1 signature-stripping attack coverage on an SCFv1 signed container
+    // AND verify SCFv1 headers (even forged/stripped) are rejected preflight BEFORE prompting for password
     let signed_bytes = fs::read(&msg_pubenc).unwrap();
     assert_eq!(&signed_bytes[..5], b"SCFv2");
     assert_eq!(signed_bytes[5], 0x00);
 
-    let bob_pub_path = yacrypt_core::keystore::resolve_recipient_key_arg(&ks, "alpha").unwrap();
-    let bob_pub_b64 = fs::read_to_string(&bob_pub_path).unwrap();
-    let bob_pub_arr: [u8; 32] =
-        general_purpose::STANDARD.decode(bob_pub_b64.trim()).unwrap().try_into().unwrap();
-    let alpha_sk = ed25519_dalek::SigningKey::from_bytes(&[0x31u8; 32]);
-    let alpha_vk = alpha_sk.verifying_key().to_bytes();
-    let m1_eph = StaticSecret::from([0x21u8; 32]);
-    let m1_eph_pub = X25519PublicKey::from(&m1_eph).to_bytes();
-    let m1_shared = m1_eph.diffie_hellman(&X25519PublicKey::from(bob_pub_arr));
-    let m1_sym = yacrypt_core::crypto::derive_symmetric_key_from_shared_secret(
-        m1_shared.as_bytes(),
-        &m1_eph_pub,
-        b"yacrypt-file-encryption-v1",
-    );
-    let m1_nonce = [0x11u8; 24];
-    let m1_sig = ed25519_dalek::Signer::sign(&alpha_sk, b"signed v1 msg");
-    let m1_aad = format!(
-        "flags=01|ephemeral_pub={}|sig_vk={}",
-        hex::encode(m1_eph_pub),
-        hex::encode(alpha_vk)
-    );
-    let m1_ct = yacrypt_core::crypto::encrypt_with_aad(
-        &m1_sym,
-        &m1_nonce,
-        b"signed v1 msg",
-        m1_aad.as_bytes(),
-    )
-    .unwrap();
-    let v1_msg_bytes = yacrypt_core::crypto::pack_pubenc_blob(
-        &m1_eph_pub,
-        &m1_nonce,
-        m1_aad.as_bytes(),
-        &m1_ct,
-        Some(&yacrypt_core::crypto::PubencSignature {
-            verifying_key: alpha_vk,
-            signature: m1_sig.to_bytes(),
-        }),
-    )
-    .unwrap();
-
     let mut stripped = Vec::new();
     stripped.extend_from_slice(b"SCFv1\x00");
-    stripped.extend_from_slice(&v1_msg_bytes[6 + 96..]);
+    stripped.extend_from_slice(&[0x33u8; 32 + 24]);
+    stripped.extend_from_slice(&0u16.to_be_bytes());
+    stripped.extend_from_slice(&32u64.to_be_bytes());
+    stripped.extend_from_slice(&[0x44u8; 32]);
     fs::write(dir.join("stripped_m1.pubenc"), &stripped).unwrap();
 
     let m1_insp = isolated_cmd(&dir).args(["inspect", "stripped_m1.pubenc"]).output().unwrap();
-    assert!(!m1_insp.status.success(), "inspect must reject M-1 stripped SCFv1 header");
+    assert!(!m1_insp.status.success(), "inspect must reject retired SCFv1 header");
     assert!(
-        String::from_utf8_lossy(&m1_insp.stderr).contains("Signature stripped"),
+        String::from_utf8_lossy(&m1_insp.stderr).contains("retired"),
         "stderr was: {}",
         String::from_utf8_lossy(&m1_insp.stderr)
     );
 
-    // `decrypt` on M-1 stripped file must also fail preflight BEFORE prompting for password
+    // `decrypt` on retired SCFv1 file must also fail preflight BEFORE prompting for password
     let m1_dec = isolated_cmd(&dir)
         .args([
             "--keystore-dir",
@@ -1418,7 +1340,7 @@ fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
         .output()
         .unwrap();
     assert!(!m1_dec.status.success());
-    assert!(String::from_utf8_lossy(&m1_dec.stderr).contains("Signature stripped"));
+    assert!(String::from_utf8_lossy(&m1_dec.stderr).contains("retired"));
 
     // 7. Orphan `labels.tsv` pruning: deleting a key's `.asc` files invalidates its label as `--signer`
     //    and allows reusing that label on `gen-keypair`

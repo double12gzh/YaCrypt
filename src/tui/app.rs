@@ -1667,23 +1667,7 @@ impl TuiApp {
             }
         }
 
-        // 仅当遗留 SCFv1 在外层明确标记为“无签名” (`Some(false)`) 时才免密前置拦截；
-        // SCFv2 (`None`) 将签名隐藏在 AEAD 密文内层，须解密后再做先验签后落盘校验
-        if let InspectedFile::Pubenc(ref p) = inspected {
-            if p.has_signature == Some(false)
-                && (self.dec_require_sig
-                    || self.dec_signer_choice > 0
-                    || !self.dec_signer_arg.trim().is_empty())
-            {
-                let msg = self.lang.pick(
-                    "❌ Signature verification FAILED — file has no embedded Ed25519 signature, but signature verification is required.",
-                    "❌ 签名校验失败 — 该文件未携带 Ed25519 数字签名，但当前已开启强制验签。",
-                );
-                self.set_status(StatusKind::Error, msg);
-                return;
-            }
-        }
-
+        // SCFv2 将签名隐藏在 AEAD 密文内层，须在 AEAD 认证解密后严格执行先验签后落盘校验
         let Some(entry) = self.own_decrypt_keys().get(self.dec_key_idx).copied().cloned() else {
             let msg = self.lang.pick(
                 "No own decryption keypair (with X25519 private key) in keystore — generate a keypair first.",
@@ -3401,7 +3385,7 @@ mod tests {
         // 2. Symmetric encrypt -> OperationSummary(EncryptSymmetric)
         let sym_out = dir.join("memo_sym.enc");
         app.enc_output_path = sym_out.to_string_lossy().to_string();
-        app.enc_key_choice = 1; // Symmetric SGPGv1
+        app.enc_key_choice = 1; // Symmetric SGPGv2
         app.trigger_encrypt_action();
         assert!(matches!(app.modal, ModalState::SymmetricPassword { .. }));
         app.password_buf = Zeroizing::new("sym-pass-phrase-999".into());
@@ -3477,10 +3461,7 @@ mod tests {
         assert!(matches!(
             app.dec_inspected,
             Some(Ok(InspectedFile::Pubenc(ref p)))
-                if p.format_version == 2
-                    && p.has_signature.is_none()
-                    && p.signer_fingerprint.is_none()
-                    && p.padding_enabled
+                if p.format_version == 2 && p.padding_enabled
         ));
         let fresh_dec_idx = app
             .own_decrypt_keys()

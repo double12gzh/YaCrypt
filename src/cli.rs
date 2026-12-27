@@ -191,7 +191,7 @@ pub enum Commands {
         /// Allow decrypting an unsigned .pubenc file (not recommended)
         #[arg(long, conflicts_with = "require_signature")]
         allow_unsigned: bool,
-        /// Force symmetric password decryption mode (auto-detected for SGPGv1/SGPGv2 type=file .enc files)
+        /// Force symmetric password decryption mode (auto-detected for SGPGv2 type=file .enc files)
         #[arg(short = 'c', long)]
         symmetric: bool,
         /// Overwrite output file if it already exists
@@ -319,50 +319,13 @@ pub fn cmd_inspect_file(
             println!("Algorithm Suite:    X25519 ECDH + HKDF-SHA256 + XChaCha20-Poly1305");
             println!(
                 "Length Padding:     {}",
-                if p.padding_enabled {
-                    "Enabled (Length-Hiding Random + Padme)"
-                } else {
-                    "None (Legacy SCFv1)"
-                }
+                if p.padding_enabled { "Enabled (Length-Hiding Random + Padme)" } else { "None" }
             );
             println!("Ephemeral X25519:   {}", p.ephemeral_pub_hex);
             println!("Ciphertext Size:    {} bytes", p.ciphertext_len);
-            match p.has_signature {
-                None => {
-                    println!(
-                        "Embedded Signature: 🔒 Concealed inside AEAD payload (verified upon decryption)"
-                    );
-                }
-                Some(true) => {
-                    if let Some(fp) = p.signer_fingerprint {
-                        println!("Embedded Signature: ✅ Present (Ed25519)");
-                        println!("Signer Fingerprint: {}", fp);
-                        if let Some(matched) =
-                            keyring.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(&fp))
-                        {
-                            match matched.label {
-                                Some(ref lbl) => println!(
-                                    "Local Keyring:      ✅ Matching key found [{}] in {}",
-                                    lbl,
-                                    keystore_dir.display()
-                                ),
-                                None => println!(
-                                    "Local Keyring:      ✅ Matching keypair found in {}",
-                                    keystore_dir.display()
-                                ),
-                            }
-                        } else {
-                            println!(
-                                "Local Keyring:      ℹ️  No matching keypair in {}",
-                                keystore_dir.display()
-                            );
-                        }
-                    }
-                }
-                Some(false) => {
-                    println!("Embedded Signature: ⚠️  None (Unsigned)");
-                }
-            }
+            println!(
+                "Embedded Signature: 🔒 Concealed inside AEAD payload (verified upon decryption)"
+            );
         }
         InspectedFile::Sgpg(s) => {
             let kind_desc = match s.blob_type.as_deref() {
@@ -383,7 +346,7 @@ pub fn cmd_inspect_file(
                 if s.padding_enabled {
                     "Enabled (Length-Hiding Random + Padme)"
                 } else {
-                    "None (Legacy SGPGv1)"
+                    "None (SGPGv1 Key Backup)"
                 }
             );
             println!(
@@ -1039,7 +1002,7 @@ pub fn cmd_decrypt_workflow(
         }
         InspectedFile::Pubenc(ref p) if symmetric => {
             return Err(format!(
-                "'{}' is a public-key encrypted file (SCFv{} / .pubenc), not a symmetric SGPGv1/SGPGv2 file; omit --symmetric and provide --private-key",
+                "'{}' is a public-key encrypted file (SCFv{} / .pubenc), not a symmetric SGPGv2 file; omit --symmetric and provide --private-key",
                 input.display(),
                 p.format_version
             )

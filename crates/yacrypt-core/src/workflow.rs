@@ -1,11 +1,10 @@
 /// 工作流模块
 use crate::constants::{
-    MAGIC, MAGIC_V2, PUBENC_FLAG_HAS_SIGNATURE, PUBENC_MAGIC, PUBENC_V2_MAGIC, SALT_LEN, XNONCE_LEN,
+    LEGACY_SCFV1_MAGIC, MAGIC, MAGIC_V2, PUBENC_V2_MAGIC, SALT_LEN, XNONCE_LEN,
 };
 use crate::crypto::{
-    build_pubenc_v2_sig_transcript, derive_pubenc_v2_symmetric_key,
-    derive_symmetric_key_from_shared_secret, unpack_pubenc_blob, unpack_pubenc_v2_blob,
-    unpack_pubenc_v2_inner_payload, PubencSignature, UnpackedPubenc,
+    build_pubenc_v2_sig_transcript, derive_pubenc_v2_symmetric_key, unpack_pubenc_v2_blob,
+    unpack_pubenc_v2_inner_payload, PubencSignature,
 };
 use crate::error::CryptError;
 use crate::file_ops::encrypt_file_with_key_in_dir;
@@ -19,7 +18,7 @@ use crate::utils::{
     preflight_check_input_file, preflight_check_output_path, write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
-use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use std::{
     fs::File,
     io::{ErrorKind, Read},
@@ -28,13 +27,10 @@ use std::{
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
-/// 免密解析 `.pubenc` (`SCFv1` / `SCFv2`) 文件头部所得的元信息
+/// 免密解析 `.pubenc` (`SCFv2`) 文件头部所得的元信息（签名与签名者公钥均加密隐藏于 AEAD 内层）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PubencInfo {
     pub format_version: u8,
-    /// 外层可见签名状态：`SCFv1` 返回 `Some(true/false)`；`SCFv2` 签名隐藏于 AEAD 密文内层，返回 `None`
-    pub has_signature: Option<bool>,
-    pub signer_fingerprint: Option<String>,
     pub ephemeral_pub_hex: String,
     pub ciphertext_len: usize,
     pub padding_enabled: bool,
@@ -95,118 +91,6 @@ fn read_exact_or_format<R: Read>(
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(CryptError::Format(eof_msg.into())),
         Err(e) => Err(CryptError::Io(e)),
     }
-}
-
-/// 流式解析 `SCFv1` 头部（已读出前 5 字节 `PUBENC_MAGIC`），不读取密文载荷
-fn inspect_pubenc_stream_after_magic(
-    f: &mut File,
-    file_len: u64,
-) -> Result<PubencInfo, CryptError> {
-    let mut header_len: u64 = PUBENC_MAGIC.len() as u64;
-
-    let mut flags_buf = [0u8; 1];
-    read_exact_or_format(f, &mut flags_buf, "missing flags byte")?;
-    header_len += 1;
-    let flags = flags_buf[0];
-    if flags & !PUBENC_FLAG_HAS_SIGNATURE != 0 {
-        return Err(CryptError::Format(format!("unsupported pubenc flags: 0x{:02x}", flags)));
-    }
-
-    let (sig_vk, signer_fingerprint) = if flags & PUBENC_FLAG_HAS_SIGNATURE != 0 {
-        let mut sig_buf = [0u8; 32 + 64];
-        read_exact_or_format(f, &mut sig_buf, "missing signature data")?;
-        header_len += 96;
-        let mut vk = [0u8; 32];
-        vk.copy_from_slice(&sig_buf[..32]);
-        let fp = compute_fingerprint(&vk);
-        (Some(vk), Some(fp))
-    } else {
-        (None, None)
-    };
-
-    let mut eph_buf = [0u8; 32];
-    read_exact_or_format(f, &mut eph_buf, "missing ephemeral public key")?;
-    header_len += 32;
-
-    let mut nonce_buf = [0u8; 24];
-    read_exact_or_format(f, &mut nonce_buf, "missing nonce")?;
-    header_len += 24;
-
-    let mut aad_len_buf = [0u8; 2];
-    read_exact_or_format(f, &mut aad_len_buf, "missing AAD length")?;
-    header_len += 2;
-    let aad_len = u16::from_be_bytes(aad_len_buf) as usize;
-
-    let mut aad = vec![0u8; aad_len];
-    read_exact_or_format(f, &mut aad, "missing AAD bytes")?;
-    header_len += aad_len as u64;
-
-    let mut ct_len_buf = [0u8; 8];
-    read_exact_or_format(f, &mut ct_len_buf, "missing ciphertext length")?;
-    header_len += 8;
-    let ct_len_u64 = u64::from_be_bytes(ct_len_buf);
-    let ciphertext_len = usize::try_from(ct_len_u64)
-        .map_err(|_| CryptError::Format("ciphertext length overflow".into()))?;
-    if ct_len_u64 < 16 {
-        return Err(CryptError::Format("ciphertext shorter than 16-byte Poly1305 tag".into()));
-    }
-
-    let expected_total = header_len
-        .checked_add(ct_len_u64)
-        .ok_or_else(|| CryptError::Format("ciphertext length overflow".into()))?;
-    if file_len < expected_total {
-        return Err(CryptError::Format("missing ciphertext bytes".into()));
-    }
-    if file_len > expected_total {
-        return Err(CryptError::Format("unexpected trailing bytes in pubenc blob".into()));
-    }
-
-    // 免密阶段同步校验 AAD 完整性与签名块一致性，提前拦截 M-1 签名剥离与头部篡改
-    let aad_map = parse_aad_map(&aad)
-        .map_err(|e| CryptError::Format(format!("Invalid pubenc AAD format: {}", e)))?;
-    let expected_eph_hex = hex::encode(eph_buf);
-    match aad_map.get("ephemeral_pub") {
-        Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
-        _ => {
-            return Err(CryptError::Format(
-                "❌ Header integrity check FAILED — AAD ephemeral_pub mismatch".into(),
-            ));
-        }
-    }
-    if let Some(vk_bytes) = sig_vk {
-        if let Some(fl) = aad_map.get("flags") {
-            if fl != "01" {
-                return Err(CryptError::Format(
-                    "❌ Header integrity check FAILED — AAD flags mismatch for signed file".into(),
-                ));
-            }
-        }
-        let expected_vk_hex = hex::encode(vk_bytes);
-        match aad_map.get("sig_vk") {
-            Some(vk_hex) if vk_hex.eq_ignore_ascii_case(&expected_vk_hex) => {}
-            _ => {
-                return Err(CryptError::Format(
-                    "❌ Header integrity check FAILED — AAD sig_vk missing or mismatched".into(),
-                ));
-            }
-        }
-    } else if aad_map.contains_key("sig_vk")
-        || aad_map.get("flags").map(String::as_str) == Some("01")
-    {
-        return Err(CryptError::Format(
-            "❌ Signature stripped — AAD indicates file was signed, but signature block is missing!"
-                .into(),
-        ));
-    }
-
-    Ok(PubencInfo {
-        format_version: 1,
-        has_signature: Some(signer_fingerprint.is_some()),
-        signer_fingerprint,
-        ephemeral_pub_hex: expected_eph_hex,
-        ciphertext_len,
-        padding_enabled: false,
-    })
 }
 
 /// 流式解析 `SCFv2` 头部（已读出前 5 字节 `PUBENC_V2_MAGIC`），不读取密文载荷
@@ -286,8 +170,6 @@ fn inspect_pubenc_v2_stream_after_magic(
 
     Ok(PubencInfo {
         format_version: 2,
-        has_signature: None,
-        signer_fingerprint: None,
         ephemeral_pub_hex: expected_eph_hex,
         ciphertext_len,
         padding_enabled: true,
@@ -368,6 +250,12 @@ fn inspect_sgpg_stream_after_magic(
 
     let aad_map = parse_aad_map(&aad)
         .map_err(|e| CryptError::Format(format!("Invalid SGPGv{} AAD: {}", format_version, e)))?;
+    if format_version == 1 && aad_map.get("type").map(String::as_str) == Some("file") {
+        return Err(CryptError::Format(
+            "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv2"
+                .into(),
+        ));
+    }
     if format_version == 2
         && (aad_map.get("type").map(String::as_str) != Some("file")
             || aad_map.get("v").map(String::as_str) != Some("2"))
@@ -387,17 +275,20 @@ fn inspect_sgpg_stream_after_magic(
     })
 }
 
-/// 免密流式读取并校验 `.pubenc` (`SCFv1` / `SCFv2`) 头部结构（不读取密文体）
+/// 免密流式读取并校验 `.pubenc` (`SCFv2`) 头部结构（不读取密文体；明确拒绝已下线的 `SCFv1`）
 pub fn inspect_pubenc_file(path: &Path) -> Result<PubencInfo, CryptError> {
     let (mut f, file_len) = open_regular_file_nonblocking(path, "Encrypted file not found")?;
     let mut magic_buf = [0u8; 5];
     read_exact_or_format(&mut f, &mut magic_buf, "pubenc blob too small")?;
-    if &magic_buf == PUBENC_MAGIC {
-        inspect_pubenc_stream_after_magic(&mut f, file_len)
+    if &magic_buf == LEGACY_SCFV1_MAGIC {
+        Err(CryptError::Format(
+            "Legacy SCFv1 (.pubenc) container format has been retired; re-encrypt with SCFv2"
+                .into(),
+        ))
     } else if &magic_buf == PUBENC_V2_MAGIC {
         inspect_pubenc_v2_stream_after_magic(&mut f, file_len)
     } else {
-        Err(CryptError::Format("bad magic — not a valid pubenc file".into()))
+        Err(CryptError::Format("bad magic — not a valid SCFv2 pubenc file".into()))
     }
 }
 
@@ -410,15 +301,18 @@ pub fn inspect_file(path: &Path) -> Result<InspectedFile, CryptError> {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
             return Err(CryptError::Format(
-                "Unrecognized file magic: expected SCFv1/SCFv2 (.pubenc) or SGPGv1/SGPGv2 (.enc / .asc.enc)"
+                "Unrecognized file magic: expected SCFv2 (.pubenc), SGPGv2 (.enc), or SGPGv1 key backup (.asc.enc)"
                     .into(),
             ));
         }
         Err(e) => return Err(CryptError::Io(e)),
     }
 
-    if &prefix5 == PUBENC_MAGIC {
-        Ok(InspectedFile::Pubenc(inspect_pubenc_stream_after_magic(&mut f, file_len)?))
+    if &prefix5 == LEGACY_SCFV1_MAGIC {
+        Err(CryptError::Format(
+            "Legacy SCFv1 (.pubenc) container format has been retired; re-encrypt with SCFv2"
+                .into(),
+        ))
     } else if &prefix5 == PUBENC_V2_MAGIC {
         Ok(InspectedFile::Pubenc(inspect_pubenc_v2_stream_after_magic(&mut f, file_len)?))
     } else if prefix5 == MAGIC[..5] {
@@ -431,18 +325,19 @@ pub fn inspect_file(path: &Path) -> Result<InspectedFile, CryptError> {
                 Ok(InspectedFile::Sgpg(inspect_sgpg_stream_after_magic(&mut f, file_len, 2)?))
             }
             Ok(()) => Err(CryptError::Format(
-                "Unrecognized file magic: expected SCFv1/SCFv2 (.pubenc) or SGPGv1/SGPGv2 (.enc / .asc.enc)"
+                "Unrecognized file magic: expected SCFv2 (.pubenc), SGPGv2 (.enc), or SGPGv1 key backup (.asc.enc)"
                     .into(),
             )),
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(CryptError::Format(
-                "Unrecognized file magic: expected SCFv1/SCFv2 (.pubenc) or SGPGv1/SGPGv2 (.enc / .asc.enc)"
+                "Unrecognized file magic: expected SCFv2 (.pubenc), SGPGv2 (.enc), or SGPGv1 key backup (.asc.enc)"
                     .into(),
             )),
             Err(e) => Err(CryptError::Io(e)),
         }
     } else {
         Err(CryptError::Format(
-            "Unrecognized file magic: expected SCFv1/SCFv2 (.pubenc) or SGPGv1/SGPGv2 (.enc / .asc.enc)".into(),
+            "Unrecognized file magic: expected SCFv2 (.pubenc), SGPGv2 (.enc), or SGPGv1 key backup (.asc.enc)"
+                .into(),
         ))
     }
 }
@@ -792,96 +687,6 @@ pub fn resolve_signer_fingerprint(signer_arg: &str) -> Result<String, CryptError
     resolve_signer_fingerprint_in_dir(signer_arg, &ks_dir)
 }
 
-/// 校验 `.pubenc` 的 AAD 与头部字段一致性（防签名剥离 M-1），并在写盘前验证 Ed25519 签名与信任锚指纹（H-1）。
-/// 返回验证通过的签名者指纹 `Some(fp)`，若文件无签名且允许跳过则返回 `None`。
-pub fn verify_pubenc_aad_and_signature(
-    pubenc: &UnpackedPubenc,
-    plaintext: &[u8],
-    trusted_fp: Option<&str>,
-    require_signature: bool,
-) -> Result<Option<String>, String> {
-    let aad_map =
-        parse_aad_map(&pubenc.aad).map_err(|e| format!("Invalid pubenc AAD format: {}", e))?;
-
-    // 1. 强制校验 AAD 中的 ephemeral_pub 与二进制头一致
-    let expected_eph_hex = hex::encode(pubenc.ephemeral_pub);
-    match aad_map.get("ephemeral_pub") {
-        Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
-        _ => {
-            return Err(
-                "❌ Header integrity check FAILED — AAD ephemeral_pub mismatch. Decrypted content NOT written to disk."
-                    .into(),
-            );
-        }
-    }
-
-    // 2. 校验签名存在性与 AAD (sig_vk / flags) 一致性，彻底阻断签名剥离降级攻击 (M-1)
-    if let Some(ref sig_data) = pubenc.signature {
-        if let Some(fl) = aad_map.get("flags") {
-            if fl != "01" {
-                return Err(
-                    "❌ Header integrity check FAILED — AAD flags mismatch for signed file. Decrypted content NOT written to disk."
-                        .into(),
-                );
-            }
-        }
-        let expected_vk_hex = hex::encode(sig_data.verifying_key);
-        match aad_map.get("sig_vk") {
-            Some(vk_hex) if vk_hex.eq_ignore_ascii_case(&expected_vk_hex) => {}
-            _ => {
-                return Err(
-                    "❌ Header integrity check FAILED — AAD sig_vk missing or mismatched. Decrypted content NOT written to disk."
-                        .into(),
-                );
-            }
-        }
-
-        // 3. 验证 Ed25519 签名本身
-        let verifying_key = VerifyingKey::from_bytes(&sig_data.verifying_key)
-            .map_err(|e| format!("Invalid Ed25519 verifying key in file: {}", e))?;
-        let signature = Signature::from_bytes(&sig_data.signature);
-        if verifying_key.verify(plaintext, &signature).is_err() {
-            return Err(
-                "❌ Signature verification FAILED — file may have been tampered with. Decrypted content NOT written to disk."
-                    .into(),
-            );
-        }
-
-        // 4. 验证签名公钥信任锚指纹 (H-1)
-        let actual_fp = compute_fingerprint(&sig_data.verifying_key);
-        match trusted_fp {
-            Some(expected_fp) if actual_fp.eq_ignore_ascii_case(expected_fp) => Ok(Some(actual_fp)),
-            Some(expected_fp) => Err(format!(
-                "❌ Signature verification FAILED — untrusted signer fingerprint {} (expected {}). Decrypted content NOT written to disk.",
-                actual_fp,
-                expected_fp.to_uppercase()
-            )),
-            None => Err(format!(
-                "❌ Signature verification FAILED — no trusted signer anchor available for signer {}. Specify --signer <fingerprint>. Decrypted content NOT written to disk.",
-                actual_fp
-            )),
-        }
-    } else {
-        // 文件头部 flags 显示无签名：若 AAD 中存在 sig_vk 或 flags=01，说明签名块被剥离！(M-1)
-        if aad_map.contains_key("sig_vk") || aad_map.get("flags").map(String::as_str) == Some("01")
-        {
-            return Err(
-                "❌ Signature stripped — AAD indicates file was signed, but signature block is missing! Decrypted content NOT written to disk."
-                    .into(),
-            );
-        }
-
-        if require_signature {
-            return Err(
-                "❌ Signature verification FAILED — file has no embedded signature, but signature verification was required. Decrypted content NOT written to disk."
-                    .into(),
-            );
-        }
-
-        Ok(None)
-    }
-}
-
 /// 在 AEAD 解密之后、明文落盘之前验证 SCFv2 内层 Ed25519 签名与信任锚指纹
 fn verify_pubenc_v2_signature(
     signature_opt: Option<&PubencSignature>,
@@ -1046,132 +851,86 @@ pub fn decrypt_workflow_with_password_in_dir(
     let trusted_fp = explicit_signer_fp.as_deref().or(key_owner_fp.as_deref());
     let must_have_sig = require_signature || explicit_signer_fp.is_some();
 
-    if enc_blob.starts_with(PUBENC_V2_MAGIC) {
-        let pubenc2 = unpack_pubenc_v2_blob(&enc_blob)
-            .map_err(|s| CryptError::Format(format!("Invalid SCFv2 pubenc file format: {}", s)))?;
+    let pubenc2 = unpack_pubenc_v2_blob(&enc_blob)
+        .map_err(|s| CryptError::Format(format!("Invalid SCFv2 pubenc file format: {}", s)))?;
 
-        let aad_map = parse_aad_map(&pubenc2.aad)
-            .map_err(|e| CryptError::Format(format!("Invalid SCFv2 AAD format: {}", e)))?;
-        if aad_map.get("v").map(String::as_str) != Some("2") {
+    let aad_map = parse_aad_map(&pubenc2.aad)
+        .map_err(|e| CryptError::Format(format!("Invalid SCFv2 AAD format: {}", e)))?;
+    if aad_map.get("v").map(String::as_str) != Some("2") {
+        return Err(CryptError::Format(
+            "❌ Header integrity check FAILED — missing or invalid SCFv2 AAD version. Decrypted content NOT written to disk."
+                .into(),
+        ));
+    }
+    let expected_eph_hex = hex::encode(pubenc2.ephemeral_pub);
+    match aad_map.get("ephemeral_pub") {
+        Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
+        _ => {
             return Err(CryptError::Format(
-                "❌ Header integrity check FAILED — missing or invalid SCFv2 AAD version. Decrypted content NOT written to disk."
+                "❌ Header integrity check FAILED — AAD ephemeral_pub mismatch. Decrypted content NOT written to disk."
                     .into(),
             ));
         }
-        let expected_eph_hex = hex::encode(pubenc2.ephemeral_pub);
-        match aad_map.get("ephemeral_pub") {
-            Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
-            _ => {
-                return Err(CryptError::Format(
-                    "❌ Header integrity check FAILED — AAD ephemeral_pub mismatch. Decrypted content NOT written to disk."
-                        .into(),
-                ));
-            }
-        }
-        if aad_map.contains_key("sig_vk") || aad_map.contains_key("flags") {
-            return Err(CryptError::Format(
-                "❌ Header integrity check FAILED — unexpected plaintext signature field in SCFv2 AAD. Decrypted content NOT written to disk."
-                    .into(),
-            ));
-        }
+    }
+    if aad_map.contains_key("sig_vk") || aad_map.contains_key("flags") {
+        return Err(CryptError::Format(
+            "❌ Header integrity check FAILED — unexpected plaintext signature field in SCFv2 AAD. Decrypted content NOT written to disk."
+                .into(),
+        ));
+    }
 
-        let ephemeral_public = X25519PublicKey::from(pubenc2.ephemeral_pub);
-        let recipient_public_bytes = X25519PublicKey::from(&static_secret).to_bytes();
+    let ephemeral_public = X25519PublicKey::from(pubenc2.ephemeral_pub);
+    let recipient_public_bytes = X25519PublicKey::from(&static_secret).to_bytes();
 
-        let shared_secret = static_secret.diffie_hellman(&ephemeral_public);
-        if !shared_secret.was_contributory() {
-            return Err(CryptError::Crypto(
-                "Invalid ephemeral X25519 public key in file (non-contributory / low-order point)"
-                    .into(),
-            ));
-        }
-        let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
+    let shared_secret = static_secret.diffie_hellman(&ephemeral_public);
+    if !shared_secret.was_contributory() {
+        return Err(CryptError::Crypto(
+            "Invalid ephemeral X25519 public key in file (non-contributory / low-order point)"
+                .into(),
+        ));
+    }
+    let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
 
-        let sym_key_array = Zeroizing::new(derive_pubenc_v2_symmetric_key(
-            &shared_secret_bytes,
+    let sym_key_array = Zeroizing::new(derive_pubenc_v2_symmetric_key(
+        &shared_secret_bytes,
+        &pubenc2.ephemeral_pub,
+        &recipient_public_bytes,
+    ));
+
+    let mut inner_payload = Zeroizing::new(crate::crypto::decrypt_with_aad(
+        &sym_key_array,
+        &pubenc2.nonce,
+        &pubenc2.ciphertext,
+        &pubenc2.aad,
+    )?);
+
+    drop(shared_secret_bytes);
+    drop(sym_key_array);
+
+    let verified_signer_fingerprint = {
+        let (plaintext_slice, inner_sig) = unpack_pubenc_v2_inner_payload(&inner_payload)?;
+        match verify_pubenc_v2_signature(
+            inner_sig.as_ref(),
             &pubenc2.ephemeral_pub,
             &recipient_public_bytes,
-        ));
-
-        let mut inner_payload = Zeroizing::new(crate::crypto::decrypt_with_aad(
-            &sym_key_array,
-            &pubenc2.nonce,
-            &pubenc2.ciphertext,
-            &pubenc2.aad,
-        )?);
-
-        drop(shared_secret_bytes);
-        drop(sym_key_array);
-
-        let verified_signer_fingerprint = {
-            let (plaintext_slice, inner_sig) = unpack_pubenc_v2_inner_payload(&inner_payload)?;
-            match verify_pubenc_v2_signature(
-                inner_sig.as_ref(),
-                &pubenc2.ephemeral_pub,
-                &recipient_public_bytes,
-                plaintext_slice,
-                trusted_fp,
-                must_have_sig,
-            ) {
-                Ok(fp_opt) => {
-                    // 仅在签名与信任锚验证全部通过后才将明文落盘
-                    write_file_strict_with_options(&out_path, plaintext_slice, force)?;
-                    fp_opt
-                }
-                Err(err_msg) => {
-                    inner_payload.zeroize();
-                    return Err(CryptError::Crypto(err_msg));
-                }
+            plaintext_slice,
+            trusted_fp,
+            must_have_sig,
+        ) {
+            Ok(fp_opt) => {
+                // 仅在签名与信任锚验证全部通过后才将明文落盘
+                write_file_strict_with_options(&out_path, plaintext_slice, force)?;
+                fp_opt
             }
-        };
-        inner_payload.zeroize();
-
-        Ok(DecryptOutcome { decrypted_file: out_path, verified_signer_fingerprint })
-    } else {
-        let pubenc = unpack_pubenc_blob(&enc_blob)
-            .map_err(|s| CryptError::Format(format!("Invalid pubenc file format: {}", s)))?;
-
-        let ephemeral_public = X25519PublicKey::from(pubenc.ephemeral_pub);
-
-        let shared_secret = static_secret.diffie_hellman(&ephemeral_public);
-        if !shared_secret.was_contributory() {
-            return Err(CryptError::Crypto(
-                "Invalid ephemeral X25519 public key in file (non-contributory / low-order point)"
-                    .into(),
-            ));
+            Err(err_msg) => {
+                inner_payload.zeroize();
+                return Err(CryptError::Crypto(err_msg));
+            }
         }
-        let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
+    };
+    inner_payload.zeroize();
 
-        let sym_key_array = Zeroizing::new(derive_symmetric_key_from_shared_secret(
-            &shared_secret_bytes,
-            &pubenc.ephemeral_pub,
-            b"yacrypt-file-encryption-v1",
-        ));
-
-        let mut plaintext = Zeroizing::new(crate::crypto::decrypt_with_aad(
-            &sym_key_array,
-            &pubenc.nonce,
-            &pubenc.ciphertext,
-            &pubenc.aad,
-        )?);
-
-        drop(shared_secret_bytes);
-        drop(sym_key_array);
-
-        let verified_signer_fingerprint =
-            match verify_pubenc_aad_and_signature(&pubenc, &plaintext, trusted_fp, must_have_sig) {
-                Ok(fp_opt) => fp_opt,
-                Err(err_msg) => {
-                    plaintext.zeroize();
-                    return Err(CryptError::Crypto(err_msg));
-                }
-            };
-
-        write_file_strict_with_options(&out_path, &plaintext, force)?;
-        plaintext.zeroize();
-
-        Ok(DecryptOutcome { decrypted_file: out_path, verified_signer_fingerprint })
-    }
+    Ok(DecryptOutcome { decrypted_file: out_path, verified_signer_fingerprint })
 }
 
 #[cfg(test)]
@@ -1181,79 +940,46 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
-    fn verify_rejects_forged_signer_fingerprint_h1() {
+    fn verify_scfv2_rejects_forged_signer_fingerprint_h1_and_unsigned_when_required() {
         let eph = [0x11u8; 32];
-        let nonce = [0x22u8; 24];
+        let recipient = [0x22u8; 32];
         let payload = b"FORGED CONTENT";
 
         let attacker_sk = SigningKey::from_bytes(&[0x99u8; 32]);
         let attacker_vk = attacker_sk.verifying_key().to_bytes();
-        let sig = attacker_sk.sign(payload).to_bytes();
-
-        let aad = format!(
-            "flags=01|ephemeral_pub={}|sig_vk={}",
-            hex::encode(eph),
-            hex::encode(attacker_vk)
-        );
-        let pubenc = UnpackedPubenc {
-            ephemeral_pub: eph,
-            nonce,
-            aad: aad.into_bytes(),
-            ciphertext: vec![],
-            signature: Some(PubencSignature { verifying_key: attacker_vk, signature: sig }),
-        };
+        let transcript = build_pubenc_v2_sig_transcript(&eph, &recipient, payload);
+        let sig = attacker_sk.sign(&*transcript).to_bytes();
+        let sig_block = PubencSignature { verifying_key: attacker_vk, signature: sig };
 
         let victim_fp = "A".repeat(64);
-        let res = verify_pubenc_aad_and_signature(&pubenc, payload, Some(&victim_fp), false);
+        let res = verify_pubenc_v2_signature(
+            Some(&sig_block),
+            &eph,
+            &recipient,
+            payload,
+            Some(&victim_fp),
+            false,
+        );
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("untrusted signer fingerprint"));
 
         let attacker_fp = compute_fingerprint(&attacker_vk);
-        let ok_res =
-            verify_pubenc_aad_and_signature(&pubenc, payload, Some(&attacker_fp), true).unwrap();
+        let ok_res = verify_pubenc_v2_signature(
+            Some(&sig_block),
+            &eph,
+            &recipient,
+            payload,
+            Some(&attacker_fp),
+            true,
+        )
+        .unwrap();
         assert_eq!(ok_res, Some(attacker_fp));
-    }
-
-    #[test]
-    fn verify_rejects_stripped_signature_m1() {
-        let eph = [0x11u8; 32];
-        let nonce = [0x22u8; 24];
-        let payload = b"secret document";
-        let vk = [0x33u8; 32];
-
-        let aad =
-            format!("file=f2.txt|ephemeral_pub={}|sig_vk={}", hex::encode(eph), hex::encode(vk));
-        let stripped_pubenc = UnpackedPubenc {
-            ephemeral_pub: eph,
-            nonce,
-            aad: aad.into_bytes(),
-            ciphertext: vec![],
-            signature: None,
-        };
-
-        let res = verify_pubenc_aad_and_signature(&stripped_pubenc, payload, None, false);
-        assert!(res.is_err());
-        assert!(res.unwrap_err().contains("Signature stripped"));
-    }
-
-    #[test]
-    fn verify_rejects_unsigned_when_signature_required() {
-        let eph = [0x11u8; 32];
-        let nonce = [0x22u8; 24];
-        let aad = format!("flags=00|ephemeral_pub={}", hex::encode(eph));
-        let unsigned_pubenc = UnpackedPubenc {
-            ephemeral_pub: eph,
-            nonce,
-            aad: aad.into_bytes(),
-            ciphertext: vec![],
-            signature: None,
-        };
 
         assert_eq!(
-            verify_pubenc_aad_and_signature(&unsigned_pubenc, b"msg", None, false).unwrap(),
+            verify_pubenc_v2_signature(None, &eph, &recipient, b"msg", None, false).unwrap(),
             None
         );
-        assert!(verify_pubenc_aad_and_signature(&unsigned_pubenc, b"msg", None, true).is_err());
+        assert!(verify_pubenc_v2_signature(None, &eph, &recipient, b"msg", None, true).is_err());
     }
 
     #[test]
@@ -1359,8 +1085,6 @@ mod tests {
         let pub_info = match inspect_file(&enc_out.encrypted_file).unwrap() {
             InspectedFile::Pubenc(info) => {
                 assert_eq!(info.format_version, 2);
-                assert_eq!(info.has_signature, None);
-                assert_eq!(info.signer_fingerprint, None);
                 assert!(info.padding_enabled);
                 info
             }
@@ -1495,65 +1219,38 @@ mod tests {
         assert!(no_instr_out.instructions_skipped);
         assert!(!dir.join("no_instr_cipher.decrypt.txt").exists());
 
-        // Legacy SCFv1 backward compatibility + M-1 stripped signature caught by inspect_file
+        // Retired SCFv1 containers MUST be rejected fail-closed by inspect_file, inspect_pubenc_file, and decrypt_workflow
         let xpub_b64 = std::fs::read_to_string(&enc_out.keys.x25519_pub_path).unwrap();
         let xpub_bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
             .decode(xpub_b64.trim())
             .unwrap()
             .try_into()
             .unwrap();
-        let ed_sk =
-            crate::keystore::load_signing_key_with_password(&enc_out.keys.enc_path, pw).unwrap();
-        let eph_secret =
-            x25519_dalek::EphemeralSecret::random_from_rng(chacha20poly1305::aead::OsRng);
-        let eph_pub_bytes = X25519PublicKey::from(&eph_secret).to_bytes();
-        let shared = eph_secret.diffie_hellman(&X25519PublicKey::from(xpub_bytes));
-        let sym = derive_symmetric_key_from_shared_secret(
-            shared.as_bytes(),
-            &eph_pub_bytes,
-            b"yacrypt-file-encryption-v1",
-        );
         let mut legacy_nonce = [0u8; XNONCE_LEN];
         rand::RngCore::fill_bytes(&mut chacha20poly1305::aead::OsRng, &mut legacy_nonce);
-        let legacy_sig = ed_sk.sign(b"legacy v1 payload");
-        let legacy_vk = ed_sk.verifying_key().to_bytes();
-        let legacy_aad = format!(
-            "flags=01|ephemeral_pub={}|sig_vk={}",
-            hex::encode(eph_pub_bytes),
-            hex::encode(legacy_vk)
-        );
-        let legacy_ct = crate::crypto::encrypt_with_aad(
-            &sym,
-            &legacy_nonce,
-            b"legacy v1 payload",
-            legacy_aad.as_bytes(),
-        )
-        .unwrap();
-        let legacy_v1_blob = crate::crypto::pack_pubenc_blob(
-            &eph_pub_bytes,
-            &legacy_nonce,
-            legacy_aad.as_bytes(),
-            &legacy_ct,
-            Some(&PubencSignature { verifying_key: legacy_vk, signature: legacy_sig.to_bytes() }),
-        )
-        .unwrap();
+        let mut legacy_v1_raw = Vec::new();
+        legacy_v1_raw.extend_from_slice(b"SCFv1\x01");
+        legacy_v1_raw.extend_from_slice(&[0xAAu8; 96 + 32 + 24]);
+        legacy_v1_raw.extend_from_slice(&0u16.to_be_bytes());
+        legacy_v1_raw.extend_from_slice(&32u64.to_be_bytes());
+        legacy_v1_raw.extend_from_slice(&[0xBBu8; 32]);
         let legacy_v1_path = dir.join("legacy_v1.pubenc");
-        std::fs::write(&legacy_v1_path, &legacy_v1_blob).unwrap();
+        std::fs::write(&legacy_v1_path, &legacy_v1_raw).unwrap();
 
-        match inspect_file(&legacy_v1_path).unwrap() {
-            InspectedFile::Pubenc(info) => {
-                assert_eq!(info.format_version, 1);
-                assert_eq!(info.has_signature, Some(true));
-                assert_eq!(
-                    info.signer_fingerprint.as_deref(),
-                    Some(enc_out.keys.fingerprint.as_str())
-                );
-                assert!(!info.padding_enabled);
-            }
-            other => panic!("Expected legacy SCFv1 Pubenc, got {:?}", other),
-        }
+        let err_v1_insp = inspect_file(&legacy_v1_path).unwrap_err();
+        assert!(
+            err_v1_insp.to_string().contains("retired"),
+            "inspect_file must reject retired SCFv1: {}",
+            err_v1_insp
+        );
+        let err_v1_pub_insp = inspect_pubenc_file(&legacy_v1_path).unwrap_err();
+        assert!(
+            err_v1_pub_insp.to_string().contains("retired"),
+            "inspect_pubenc_file must reject retired SCFv1: {}",
+            err_v1_pub_insp
+        );
         let legacy_v1_dec = dir.join("legacy_v1_out.txt");
-        let dec_v1 = decrypt_workflow_with_password_in_dir(
+        let err_v1_dec = decrypt_workflow_with_password_in_dir(
             &ks_dir,
             &legacy_v1_path,
             &enc_out.keys.x25519_enc_path,
@@ -1563,17 +1260,13 @@ mod tests {
             true,
             false,
         )
-        .unwrap();
-        assert_eq!(dec_v1.verified_signer_fingerprint, Some(enc_out.keys.fingerprint.clone()));
-        assert_eq!(std::fs::read(&legacy_v1_dec).unwrap(), b"legacy v1 payload");
-
-        let mut stripped_bytes = Vec::new();
-        stripped_bytes.extend_from_slice(b"SCFv1\x00");
-        stripped_bytes.extend_from_slice(&legacy_v1_blob[6 + 96..]);
-        let stripped_path = dir.join("stripped.pubenc");
-        std::fs::write(&stripped_path, &stripped_bytes).unwrap();
-        let err_strip = inspect_file(&stripped_path).unwrap_err();
-        assert!(err_strip.to_string().contains("Signature stripped"));
+        .unwrap_err();
+        assert!(
+            err_v1_dec.to_string().contains("retired"),
+            "decrypt_workflow must reject retired SCFv1: {}",
+            err_v1_dec
+        );
+        assert!(!legacy_v1_dec.exists());
 
         // SCFv2 inner signature tampering / recipient-retargeting / wrong trust-anchor MUST write zero bytes
         let attacker_keys =

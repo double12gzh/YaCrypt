@@ -759,24 +759,16 @@ fn render_decrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
             )));
         }
         Some(Ok(InspectedFile::Pubenc(info))) => {
-            inspect_lines.push(Line::from(match (info.format_version, app.lang) {
-                (2, UiLang::En) => "  • Container Format:   SCFv2 (Hybrid · Hidden Sig/Len)",
-                (2, UiLang::Zh) => {
+            inspect_lines.push(Line::from(match app.lang {
+                UiLang::En => "  • Container Format:   SCFv2 (Hybrid · Hidden Sig/Len)",
+                UiLang::Zh => {
                     "  • 容器格式:           SCFv2 (公钥混合加密 · 内层防比对签名与长度填充)"
                 }
-                (_, UiLang::En) => "  • Container Format:   SCFv1 (Hybrid Public-Key)",
-                (_, UiLang::Zh) => "  • 容器格式:           SCFv1 (X25519 公钥混合加密)",
             }));
             inspect_lines.push(Line::from(format!(
                 "  • {} {}",
                 app.lang.pick("Embedded Signature:", "内嵌签名:"),
-                match info.has_signature {
-                    None => app
-                        .lang
-                        .pick("🔒 Concealed in AEAD", "🔒 已随密文内层加密（解密时先验签后落盘）",),
-                    Some(true) => app.lang.pick("✅ Present (Ed25519)", "✅ 已包含 (Ed25519)"),
-                    Some(false) => app.lang.pick("⚠️ None (Unsigned)", "⚠️ 无签名 (Unsigned)"),
-                }
+                app.lang.pick("🔒 Concealed in AEAD", "🔒 已随密文内层加密（解密时先验签后落盘）")
             )));
             inspect_lines.push(Line::from(format!(
                 "  • {} {}",
@@ -784,37 +776,13 @@ fn render_decrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 if info.padding_enabled {
                     app.lang.pick("Enabled (Random+Padme)", "已开启（随机扰动 + Padme 对齐）")
                 } else {
-                    app.lang.pick("None (Legacy SCFv1)", "未开启（遗留 SCFv1）")
+                    app.lang.pick("None", "未开启")
                 }
             )));
-            if let Some(ref fp) = info.signer_fingerprint {
-                let known_label = app
-                    .keyring
-                    .iter()
-                    .find(|k| k.fingerprint.eq_ignore_ascii_case(fp))
-                    .map(|k| k.display_name());
-                inspect_lines.push(Line::from(format!(
-                    "  • {} {}",
-                    app.lang.pick("Claimed Signer FP: ", "声称签名指纹:"),
-                    fp
-                )));
-                if let Some(lbl) = known_label {
-                    inspect_lines.push(Line::from(format!(
-                        "  • {} {}",
-                        app.lang.pick("Local Keyring:     ", "本机密钥环:  "),
-                        lbl
-                    )));
-                } else {
-                    inspect_lines.push(Line::from(app.lang.pick(
-                        "  • Local Keyring:      (Unknown external key)",
-                        "  • 本机密钥环:         (未知外部签名公钥)",
-                    )));
-                }
-            }
             inspect_lines.push(Line::from(format!(
                 "  • {} {}…",
                 app.lang.pick("Ephemeral X25519:  ", "临时 X25519 公钥:"),
-                &info.ephemeral_pub_hex[..24]
+                &info.ephemeral_pub_hex[..24.min(info.ephemeral_pub_hex.len())]
             )));
             inspect_lines.push(Line::from(format!(
                 "  • {} {} {}",
@@ -822,53 +790,14 @@ fn render_decrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 info.ciphertext_len,
                 app.lang.pick("bytes", "字节")
             )));
-
-            // H-1 安全预警：当未认证密文头声称的签名者与当前显式选定的 Expected Signer 不一致时标黄提示
-            if let (Some(ref header_fp), Some(expected_fp)) =
-                (&info.signer_fingerprint, app.effective_expected_signer_fp())
-            {
-                if !header_fp.eq_ignore_ascii_case(&expected_fp) {
-                    inspect_lines.push(Line::from(""));
-                    inspect_lines.push(Line::from(Span::styled(
-                        app.lang.pick(
-                            "  ⚠️ Header Signer != Expected Signer!",
-                            "  ⚠️ 密文头声称的签名方 != 当前期望签名方！",
-                        ),
-                        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                    )));
-                    inspect_lines.push(Line::from(Span::styled(
-                        app.lang.pick(
-                            "     Decryption will REJECT unless '4. Expected Signer' matches.",
-                            "     除非在字段 4 中切换为该发送方公钥，否则解密将拒绝输出。",
-                        ),
-                        Style::default().fg(Color::Yellow),
-                    )));
-                    inspect_lines.push(Line::from(Span::styled(
-                        app.lang.pick(
-                            "     Switch field 4 with ←/→ ONLY if you trust this sender.",
-                            "     仅在您确认信任该发送方身份时，用 ←/→ 切换字段 4。",
-                        ),
-                        Style::default().fg(Color::Yellow),
+            if app.dec_require_sig || has_explicit_signer {
+                if let Some(expected_fp) = app.effective_expected_signer_fp() {
+                    inspect_lines.push(Line::from(format!(
+                        "  • {} {}…",
+                        app.lang.pick("Pinned Signer FP:  ", "锁定验签信任锚:  "),
+                        &expected_fp[..24.min(expected_fp.len())]
                     )));
                 }
-            } else if info.has_signature == Some(false)
-                && (app.dec_require_sig || has_explicit_signer)
-            {
-                inspect_lines.push(Line::from(""));
-                inspect_lines.push(Line::from(Span::styled(
-                    app.lang.pick(
-                        "  ⚠️ File Is Unsigned, but Signature Verification Is Enabled!",
-                        "  ⚠️ 该文件无签名，但当前已开启强制验签！",
-                    ),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                )));
-                inspect_lines.push(Line::from(Span::styled(
-                    app.lang.pick(
-                        "     Decryption will REJECT unless signature requirement is disabled.",
-                        "     除非关闭字段 5“强制验签”并清空字段 4，否则解密将被拒绝。",
-                    ),
-                    Style::default().fg(Color::Yellow),
-                )));
             }
         }
         Some(Ok(InspectedFile::Sgpg(info))) => {
@@ -877,8 +806,8 @@ fn render_decrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 (2, UiLang::Zh) => {
                     "  • 容器格式:           SGPGv2 (Argon2id 口令保护 · 长度混淆填充)"
                 }
-                (_, UiLang::En) => "  • Container Format:   SGPGv1 (Password-Protected)",
-                (_, UiLang::Zh) => "  • 容器格式:           SGPGv1 (Argon2id 口令保护容器)",
+                (_, UiLang::En) => "  • Container Format:   SGPGv1 (Key Backup Container)",
+                (_, UiLang::Zh) => "  • 容器格式:           SGPGv1 (Argon2id 私钥备份容器)",
             }));
             inspect_lines.push(Line::from(format!(
                 "  • {} {}",
@@ -886,7 +815,7 @@ fn render_decrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 if info.padding_enabled {
                     app.lang.pick("Enabled (Random+Padme)", "已开启（随机扰动 + Padme 对齐）")
                 } else {
-                    app.lang.pick("None (Legacy SGPGv1)", "未开启（遗留 SGPGv1）")
+                    app.lang.pick("None (SGPGv1 Key Backup)", "未开启（SGPGv1 私钥备份）")
                 }
             )));
             if info.blob_type.as_deref() == Some("file") {
@@ -1511,17 +1440,16 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
                 }
                 (SummaryKind::DecryptPubenc, UiLang::En) => (
                     " ✅ Decryption & Verification Completed ",
-                    "Hybrid Public-Key Decryption (SCFv1/SCFv2, Verified Before Write)",
+                    "Hybrid Public-Key Decryption (SCFv2, Verified Before Write)",
                 ),
                 (SummaryKind::DecryptPubenc, UiLang::Zh) => {
-                    (" ✅ 解密与验签已完成 ", "SCFv1/SCFv2 非对称公钥解密（已先验签后落盘）")
+                    (" ✅ 解密与验签已完成 ", "SCFv2 非对称公钥解密（已先验签后落盘）")
                 }
-                (SummaryKind::DecryptSymmetric, UiLang::En) => (
-                    " ✅ Decryption Completed ",
-                    "Symmetric Password-Only Decryption (SGPGv1/SGPGv2)",
-                ),
+                (SummaryKind::DecryptSymmetric, UiLang::En) => {
+                    (" ✅ Decryption Completed ", "Symmetric Password-Only Decryption (SGPGv2)")
+                }
                 (SummaryKind::DecryptSymmetric, UiLang::Zh) => {
-                    (" ✅ 解密已完成 ", "SGPGv1/SGPGv2 纯口令对称解密")
+                    (" ✅ 解密已完成 ", "SGPGv2 纯口令对称解密")
                 }
             };
 
@@ -2101,14 +2029,14 @@ mod tests {
         app.dec_input_path = "secret.txt.enc".into();
         app.dec_inspected = Some(Ok(yacrypt_core::workflow::InspectedFile::Sgpg(
             yacrypt_core::workflow::SgpgInfo {
-                format_version: 1,
+                format_version: 2,
                 blob_type: Some("file".into()),
                 fingerprint: None,
                 mem_kib: 65536,
                 t_cost: 3,
                 p_cost: 4,
-                ciphertext_len: 128,
-                padding_enabled: false,
+                ciphertext_len: 1088,
+                padding_enabled: true,
             },
         )));
         terminal.draw(|f| render(f, &app)).unwrap();
@@ -2120,7 +2048,7 @@ mod tests {
         );
         assert!(
             !rendered.contains("5. Require Signature:      [x] Yes"),
-            "must not mislead user that signature verification is active on SGPGv1:\n{}",
+            "must not mislead user that signature verification is active on SGPGv2:\n{}",
             rendered
         );
 
@@ -2130,8 +2058,6 @@ mod tests {
         app.dec_inspected = Some(Ok(yacrypt_core::workflow::InspectedFile::Pubenc(
             yacrypt_core::workflow::PubencInfo {
                 format_version: 2,
-                has_signature: None,
-                signer_fingerprint: None,
                 ephemeral_pub_hex: "ab".repeat(32),
                 ciphertext_len: 1536,
                 padding_enabled: true,

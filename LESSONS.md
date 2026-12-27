@@ -57,7 +57,7 @@ finish 仅核对目标 ref 时也会接受脏工作区。路径保留原始分�
 ## YC-010：默认最高保密、长度混淆与元信息防泄密红线
 
 对密文（尤其是 `.tar` 归档）的侧信道与元信息审计表明，即便攻击者没有解密密钥，仍可能通过外层文件名、精确字节数、外层明文签名公钥/标志位、已知完整原文件比对、伴生明文指引或 Shell 参数历史推断文件内容。为此已确立以下不可逆配置升级与淘汰项（回归守卫见 [tests/security_invariants.rs](tests/security_invariants.rs) 与 [AGENTS.md](AGENTS.md) 1.5 节）：
-- **淘汰旧版默认容器**：新业务文件加密一律使用 `SCFv2`（公钥混合 Sign-then-Encrypt，Ed25519 签名与公钥内嵌于 AEAD 密文内层，外层 `flags` 恒为 `0x00`）与 `SGPGv2`（纯口令对称容器）；不再默认写入 `SCFv1` 或未填充 `SGPGv1` 文件，旧格式仅保留向后兼容解密与 `inspect`。
+- **淘汰并彻底下线旧版业务文件容器**：业务文件公钥混合加密与解密唯一支持 `SCFv2`（Sign-then-Encrypt，Ed25519 签名与公钥内嵌于 AEAD 密文内层并绑定域前缀与接收方公钥，外层 `flags` 恒为 `0x00`），纯口令对称文件加密与解密唯一支持 `SGPGv2`（`SGPGv1` 严格专用于 `keystore/*.asc.enc` 私钥备份）；已彻底下线 `SCFv1` 与无填充 `SGPGv1 type=file` 解密和 `inspect` 分支，从根源消除旧协议跨协议签名重放与降级攻击面。
 - **强制长度混淆填充边界**：在 `constants.rs` 启用 Padmé + 随机抖动（`PADDING_MIN_FLOOR_BYTES = 1024`、`PADDING_MIN_JITTER_BYTES = 64`、`PADDING_MAX_JITTER_CAP_BYTES = 4 * 1024 * 1024` 即 4 MiB 上限），严禁缩小或关闭默认填充。
 - **去掉默认明文文件名与伴生指引**：默认输出路径改为同目录随机 `<16hex>.pubenc` / `<16hex>.enc`，不再默认生成 `<原文件名>.pubenc/.enc`；CLI 与 TUI 默认不再生成 `.decrypt.txt`（改为 `--instructions` 显式开启）。
 - **去掉密钥身份参数并默认强口令与强制验签**：移除 `gen-keypair` 的 `name`/`email` 位置参数（避免残留 Shell 历史或被写入元数据）；新建密钥备份默认自动生成高熵随机口令；CLI `.pubenc` 解密默认强制验签（需 `--allow-unsigned` 才豁免）。

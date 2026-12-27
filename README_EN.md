@@ -53,7 +53,7 @@ yacrypt tui
 Includes 4 integrated views and global shortcuts (switch views with `1`-`4` or `Tab` / `Shift+Tab`, press `?` / `F1` to open the built-in File Guide explaining every file's role, audience, secrecy level, and cross-machine usage, press `Shift+L` / `F2` to toggle **English / 中文** live with preference persisted, quit safely and zeroize password buffers with `q` / `Ctrl+C`, close modals or exit edit mode with `Esc`):
 - **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty), `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
 - **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv2`)**; fresh `.pubenc` (`SCFv2`) ciphertexts conceal Ed25519 signatures inside AEAD, and both `.pubenc` (`SCFv2`) and `.enc` (`SGPGv2`) apply length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
-- **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv2` / legacy `SCFv1`) or `.enc` (`SGPGv2` / legacy `SGPGv1`) headers without a password as you type or select via `f` / `Ctrl+O`, cross-references local `keystore/` and pins explicit signer trust anchors (never blindly trusting unauthenticated headers to alter key selection), enforces signature verification by default for `.pubenc` prior to writing output, and displays a centered completion & verification summary dialog.
+- **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv2`) or `.enc` (`SGPGv2`) headers without a password as you type or select via `f` / `Ctrl+O`, cross-references local `keystore/` and pins explicit signer trust anchors (never blindly trusting unauthenticated headers to alter key selection), enforces signature verification by default for `.pubenc` prior to writing output, and displays a centered completion & verification summary dialog.
 - **`[4] Password Gen`**: Adjust password length in real time (`←` / `→`), press `Enter` / `g` to generate rejection-sampled high-entropy passwords without modulo bias (`v` to toggle mask, `c` to wipe memory).
 
 ---
@@ -139,7 +139,7 @@ yacrypt encrypt <file> -c [--output <out.enc>] [--force]
 
 ### 3. `decrypt` — Decrypt a File (Recommended)
 
-Decrypt hybrid public-key encrypted file (`.pubenc`: supports `SCFv2` & legacy `SCFv1`; requires valid Ed25519 signature by default unless `--allow-unsigned` is passed; `--private-key` or its value may be omitted on an interactive TTY to select from your keyring; `--require-signature` is the default for `.pubenc` and explicitly rejects unsigned `.enc` symmetric files):
+Decrypt hybrid public-key encrypted file (`.pubenc`: `SCFv2` format; requires valid Ed25519 signature by default unless `--allow-unsigned` is passed; `--private-key` or its value may be omitted on an interactive TTY to select from your keyring; `--require-signature` is the default for `.pubenc` and explicitly rejects unsigned `.enc` symmetric files):
 
 ```bash
 yacrypt decrypt <file.pubenc> \
@@ -151,7 +151,7 @@ yacrypt decrypt <file.pubenc> \
     [--force]
 ```
 
-Decrypt symmetric password-encrypted file (`.enc`: auto-detects `SGPGv2` and legacy `SGPGv1` headers without `--private-key`; passing `--require-signature` rejects unsigned `.enc` files):
+Decrypt symmetric password-encrypted file (`.enc`: auto-detects `SGPGv2` headers without `--private-key`; passing `--require-signature` rejects unsigned `.enc` files):
 
 ```bash
 yacrypt decrypt <file.enc> [-c] [-o <out>] [--force]
@@ -159,7 +159,7 @@ yacrypt decrypt <file.enc> [-c] [-o <out>] [--force]
 
 ### 4. `inspect` — Inspect Encrypted File or Key Backup Without a Password
 
-Inspect `.pubenc` (`SCFv2`/`SCFv1`) or `.enc` / `.asc.enc` (`SGPGv2`/`SGPGv1`) header metadata, algorithm suite, padding status, Argon2id parameters, and legacy `SCFv1` embedded signer fingerprint (`SCFv2` signatures are concealed inside AEAD) without a password, cross-referencing local `keystore/`:
+Inspect `.pubenc` (`SCFv2`), `.enc` (`SGPGv2`), or `.asc.enc` (`SGPGv1` key backup) header metadata, algorithm suite, padding status, and Argon2id parameters (`SCFv2` signatures are concealed inside AEAD) without a password, cross-referencing local `keystore/`:
 
 ```bash
 yacrypt inspect <file.pubenc | file.enc | keystore/private_*.asc.enc>
@@ -269,10 +269,10 @@ yacrypt completions <bash|zsh|fish|powershell>
 
 ## Security Design
 
-- Encrypted files (`.pubenc`: `SCFv2`/legacy `SCFv1`) and password-based containers (`.enc` / `.asc.enc`: `SGPGv2`/`SGPGv1`) contain distinct magic headers + version numbers and enforce cryptographic domain separation via the AAD `type` field (`type=file`, `type=ed25519`, `type=x25519`) to prevent format or key-role confusion
+- Encrypted data files (`.pubenc`: `SCFv2`; `.enc`: `SGPGv2`) and private key backup containers (`.asc.enc`: `SGPGv1`) contain distinct magic headers + version numbers and enforce cryptographic domain separation via the AAD `type` field (`type=file`, `type=ed25519`, `type=x25519`) to prevent format or key-role confusion
 - **Offline known-plaintext comparison resistance (`SCFv2`)**: Fresh `.pubenc` files keep Ed25519 signatures enabled by default, but move both signature and verifying key inside the AEAD ciphertext (Sign-then-Encrypt over a transcript bound to `ephemeral_pub || recipient_pub || SHA256(plaintext)`), keeping outer `flags = 0x00` with no plaintext signature or signer fingerprint exposed
 - **Length-hiding padding by default**: Both `SCFv2` (`.pubenc`) and `SGPGv2` (`.enc`) apply a minimum size floor + `OsRng` random jitter + Padmé alignment before encryption so exact original plaintext byte counts cannot be inferred from ciphertext size
-- The AAD binds only protocol-critical fields (`v`, `ephemeral_pub`, key fingerprint `fp`, payload `type`, plus legacy `SCFv1` `flags`/`sig_vk`); any header tampering causes AEAD authentication failure. The AAD carries no filename/identity metadata (not even low-entropy digests, which are dictionary-recoverable — removed entirely in the 2026-10-18 review closure)
+- The AAD binds only protocol-critical fields (`v`, `ephemeral_pub`, key fingerprint `fp`, payload `type`); any header tampering causes AEAD authentication failure. The AAD carries no filename/identity metadata (not even low-entropy digests, which are dictionary-recoverable — removed entirely in the 2026-10-18 review closure)
 - Ed25519 signature verification and signer fingerprint trust anchor matching are performed **before** writing the file; output is rejected if verification fails or the signer is untrusted
 - All sensitive memory is zeroized immediately after use (including TUI password input buffers and temporary CLI passwords)
 - Output and private key files are written using `create_new` + `O_NOFOLLOW` + `0o600` permissions by default, refusing to follow symlinks, write to non-regular files, or silently overwrite existing files

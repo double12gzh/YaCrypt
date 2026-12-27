@@ -1,9 +1,9 @@
 /// 加密相关函数模块
 use crate::constants::{
-    KEY_LEN, MAGIC, MAGIC_V2, MAX_ARGON_M_COST_KIB, MAX_ARGON_P_COST, MAX_ARGON_T_COST,
-    MIN_ARGON_M_COST_KIB, PADDING_MAX_JITTER_CAP_BYTES, PADDING_MIN_FLOOR_BYTES,
-    PADDING_MIN_JITTER_BYTES, PUBENC_FLAG_HAS_SIGNATURE, PUBENC_MAGIC, PUBENC_V2_INNER_VERSION,
-    PUBENC_V2_MAGIC, SALT_LEN, SGPG_V2_INNER_VERSION, XNONCE_LEN,
+    KEY_LEN, LEGACY_SCFV1_MAGIC, MAGIC, MAGIC_V2, MAX_ARGON_M_COST_KIB, MAX_ARGON_P_COST,
+    MAX_ARGON_T_COST, MIN_ARGON_M_COST_KIB, PADDING_MAX_JITTER_CAP_BYTES, PADDING_MIN_FLOOR_BYTES,
+    PADDING_MIN_JITTER_BYTES, PUBENC_FLAG_HAS_SIGNATURE, PUBENC_V2_INNER_VERSION, PUBENC_V2_MAGIC,
+    SALT_LEN, SGPG_V2_INNER_VERSION, XNONCE_LEN,
 };
 use crate::error::CryptError;
 use argon2::{Argon2, Params};
@@ -364,167 +364,10 @@ pub fn derive_symmetric_key_from_shared_secret(
     okm
 }
 
-/// pubenc 文件中嵌入的签名数据
+/// SCFv2 内层嵌入的 Ed25519 签名与公钥数据
 pub struct PubencSignature {
     pub verifying_key: [u8; 32],
     pub signature: [u8; 64],
-}
-
-/// 解析后的 pubenc 文件数据
-pub struct UnpackedPubenc {
-    pub ephemeral_pub: [u8; 32],
-    pub nonce: [u8; 24],
-    pub aad: Vec<u8>,
-    pub ciphertext: Vec<u8>,
-    pub signature: Option<PubencSignature>,
-}
-
-/// 打包 pubenc 格式的加密文件
-/// 格式: MAGIC(5) + flags(1) + [vk(32)+sig(64)] + ephemeral_pub(32) + nonce(24) + aad_len(2) + aad + ct_len(8) + ct
-pub fn pack_pubenc_blob(
-    ephemeral_pub: &[u8; 32],
-    nonce: &[u8; 24],
-    aad: &[u8],
-    ciphertext: &[u8],
-    signature: Option<&PubencSignature>,
-) -> Result<Vec<u8>, CryptError> {
-    let aad_len = u16::try_from(aad.len())
-        .map_err(|_| CryptError::Format("AAD length exceeds maximum of 65535 bytes".into()))?;
-
-    let mut out = Vec::new();
-    out.extend_from_slice(PUBENC_MAGIC);
-
-    let flags = if signature.is_some() { PUBENC_FLAG_HAS_SIGNATURE } else { 0 };
-    out.push(flags);
-
-    if let Some(sig) = signature {
-        out.extend_from_slice(&sig.verifying_key);
-        out.extend_from_slice(&sig.signature);
-    }
-
-    out.extend_from_slice(ephemeral_pub);
-    out.extend_from_slice(nonce);
-
-    out.extend_from_slice(&aad_len.to_be_bytes());
-    out.extend_from_slice(aad);
-
-    out.extend_from_slice(&(ciphertext.len() as u64).to_be_bytes());
-    out.extend_from_slice(ciphertext);
-
-    Ok(out)
-}
-
-/// 解析 pubenc 格式的加密文件
-pub fn unpack_pubenc_blob(data: &[u8]) -> Result<UnpackedPubenc, CryptError> {
-    let mut idx = 0usize;
-
-    // 检查 magic
-    let magic_slice = data
-        .get(..PUBENC_MAGIC.len())
-        .ok_or_else(|| CryptError::Format("pubenc blob too small".into()))?;
-    if magic_slice != PUBENC_MAGIC {
-        return Err(CryptError::Format("bad magic — not a valid pubenc file".into()));
-    }
-    idx += PUBENC_MAGIC.len();
-
-    // 读取 flags
-    let flags = *data.get(idx).ok_or_else(|| CryptError::Format("missing flags byte".into()))?;
-    idx += 1;
-
-    if flags & !PUBENC_FLAG_HAS_SIGNATURE != 0 {
-        return Err(CryptError::Format(format!("unsupported pubenc flags: 0x{:02x}", flags)));
-    }
-
-    // 读取可选的签名数据
-    let signature = if flags & PUBENC_FLAG_HAS_SIGNATURE != 0 {
-        let sig_end = idx
-            .checked_add(32 + 64)
-            .ok_or_else(|| CryptError::Format("signature offset overflow".into()))?;
-        let sig_slice = data
-            .get(idx..sig_end)
-            .ok_or_else(|| CryptError::Format("missing signature data".into()))?;
-        let mut vk = [0u8; 32];
-        vk.copy_from_slice(&sig_slice[..32]);
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&sig_slice[32..96]);
-        idx = sig_end;
-        Some(PubencSignature { verifying_key: vk, signature: sig })
-    } else {
-        None
-    };
-
-    // 读取 ephemeral public key
-    let eph_end = idx
-        .checked_add(32)
-        .ok_or_else(|| CryptError::Format("ephemeral key offset overflow".into()))?;
-    let eph_slice = data
-        .get(idx..eph_end)
-        .ok_or_else(|| CryptError::Format("missing ephemeral public key".into()))?;
-    let mut ephemeral_pub = [0u8; 32];
-    ephemeral_pub.copy_from_slice(eph_slice);
-    idx = eph_end;
-
-    // 读取 nonce
-    let nonce_end =
-        idx.checked_add(24).ok_or_else(|| CryptError::Format("nonce offset overflow".into()))?;
-    let nonce_slice =
-        data.get(idx..nonce_end).ok_or_else(|| CryptError::Format("missing nonce".into()))?;
-    let mut nonce = [0u8; 24];
-    nonce.copy_from_slice(nonce_slice);
-    idx = nonce_end;
-
-    // 读取 AAD
-    let aad_len_end = idx
-        .checked_add(2)
-        .ok_or_else(|| CryptError::Format("AAD length offset overflow".into()))?;
-    let aad_len_bytes = data
-        .get(idx..aad_len_end)
-        .ok_or_else(|| CryptError::Format("missing AAD length".into()))?;
-    let aad_len = u16::from_be_bytes([aad_len_bytes[0], aad_len_bytes[1]]) as usize;
-    idx = aad_len_end;
-    let aad_end =
-        idx.checked_add(aad_len).ok_or_else(|| CryptError::Format("AAD length overflow".into()))?;
-    let aad = data
-        .get(idx..aad_end)
-        .ok_or_else(|| CryptError::Format("missing AAD bytes".into()))?
-        .to_vec();
-    idx = aad_end;
-
-    // 读取密文
-    let ct_len_end = idx
-        .checked_add(8)
-        .ok_or_else(|| CryptError::Format("ciphertext length offset overflow".into()))?;
-    let ct_len_bytes = data
-        .get(idx..ct_len_end)
-        .ok_or_else(|| CryptError::Format("missing ciphertext length".into()))?;
-    let ct_len_u64 = u64::from_be_bytes([
-        ct_len_bytes[0],
-        ct_len_bytes[1],
-        ct_len_bytes[2],
-        ct_len_bytes[3],
-        ct_len_bytes[4],
-        ct_len_bytes[5],
-        ct_len_bytes[6],
-        ct_len_bytes[7],
-    ]);
-    let ct_len = usize::try_from(ct_len_u64)
-        .map_err(|_| CryptError::Format("ciphertext length overflow".into()))?;
-    idx = ct_len_end;
-
-    let ct_end = idx
-        .checked_add(ct_len)
-        .ok_or_else(|| CryptError::Format("ciphertext length overflow".into()))?;
-    let ciphertext = data
-        .get(idx..ct_end)
-        .ok_or_else(|| CryptError::Format("missing ciphertext bytes".into()))?
-        .to_vec();
-    idx = ct_end;
-
-    if idx != data.len() {
-        return Err(CryptError::Format("unexpected trailing bytes in pubenc blob".into()));
-    }
-
-    Ok(UnpackedPubenc { ephemeral_pub, nonce, aad, ciphertext, signature })
 }
 
 // ── 长度混淆填充与 SCFv2（加密内嵌签名 + 随机 Padmé 填充） ────────────────────────
@@ -602,6 +445,7 @@ pub fn unpad_sgpg_v2_plaintext(inner: &[u8]) -> Result<&[u8], CryptError> {
 }
 
 /// 解析后的 SCFv2 文件外层数据（不含明文签名/签名者公钥）
+#[derive(Debug)]
 pub struct UnpackedPubencV2 {
     pub ephemeral_pub: [u8; 32],
     pub nonce: [u8; 24],
@@ -776,6 +620,12 @@ pub fn unpack_pubenc_v2_blob(data: &[u8]) -> Result<UnpackedPubencV2, CryptError
     let magic_slice = data
         .get(..PUBENC_V2_MAGIC.len())
         .ok_or_else(|| CryptError::Format("pubenc blob too small".into()))?;
+    if magic_slice == LEGACY_SCFV1_MAGIC {
+        return Err(CryptError::Format(
+            "Legacy SCFv1 (.pubenc) container format has been retired; re-encrypt with SCFv2"
+                .into(),
+        ));
+    }
     if magic_slice != PUBENC_V2_MAGIC {
         return Err(CryptError::Format("bad magic — not a valid SCFv2 pubenc file".into()));
     }
@@ -1004,75 +854,34 @@ mod tests {
         assert!(matches!(r, Err(CryptError::Format(_))));
     }
 
-    // ── pubenc blob ────────────────────────────────────
+    // ── SCFv2 outer blob bounds & retired SCFv1 rejection ──
 
     #[test]
-    fn pubenc_roundtrip_no_sig() {
-        let eph = [0xAAu8; 32];
-        let nonce = [0xBBu8; 24];
-        let aad = b"flags=00|ephemeral_pub=aa";
-        let ct = vec![0xCCu8; 200];
-
-        let blob = pack_pubenc_blob(&eph, &nonce, aad, &ct, None).unwrap();
-        let p = unpack_pubenc_blob(&blob).unwrap();
-        assert_eq!(p.ephemeral_pub, eph);
-        assert_eq!(p.nonce, nonce);
-        assert_eq!(p.ciphertext, ct);
-        assert!(p.signature.is_none());
+    fn pubenc_v2_rejects_retired_scfv1_and_bad_magic() {
+        let err_v1 = unpack_pubenc_v2_blob(b"SCFv1\x00rest_of_legacy_payload").unwrap_err();
+        assert!(err_v1.to_string().contains("retired"));
+        assert!(matches!(unpack_pubenc_v2_blob(b"WRONG"), Err(CryptError::Format(_))));
     }
 
     #[test]
-    fn pubenc_roundtrip_with_sig() {
-        let eph = [0xAAu8; 32];
-        let nonce = [0xBBu8; 24];
-        let sig = PubencSignature { verifying_key: [0xDDu8; 32], signature: [0xEEu8; 64] };
-
-        let blob = pack_pubenc_blob(&eph, &nonce, b"aad", &[0xCCu8; 50], Some(&sig)).unwrap();
-        let p = unpack_pubenc_blob(&blob).unwrap();
-        let ps = p.signature.unwrap();
-        assert_eq!(ps.verifying_key, [0xDDu8; 32]);
-        assert_eq!(ps.signature, [0xEEu8; 64]);
-    }
-
-    #[test]
-    fn pubenc_rejects_bad_magic() {
-        assert!(matches!(unpack_pubenc_blob(b"WRONG"), Err(CryptError::Format(_))));
-    }
-
-    #[test]
-    fn pubenc_rejects_overflow_ct_len() {
+    fn pubenc_v2_rejects_overflow_ct_len_and_trailing_bytes_and_oversized_aad() {
         let mut raw = Vec::new();
-        raw.extend_from_slice(PUBENC_MAGIC);
+        raw.extend_from_slice(PUBENC_V2_MAGIC);
         raw.push(0x00);
         raw.extend_from_slice(&[0u8; 32]);
         raw.extend_from_slice(&[0u8; 24]);
         raw.extend_from_slice(&0u16.to_be_bytes());
         raw.extend_from_slice(&u64::MAX.to_be_bytes());
         raw.extend_from_slice(b"JUNK");
+        assert!(matches!(unpack_pubenc_v2_blob(&raw), Err(CryptError::Format(_))));
 
-        assert!(matches!(unpack_pubenc_blob(&raw), Err(CryptError::Format(_))));
-    }
-
-    #[test]
-    fn pubenc_rejects_unknown_flags() {
         let mut blob =
-            pack_pubenc_blob(&[0xAAu8; 32], &[0xBBu8; 24], b"aad", &[1u8; 20], None).unwrap();
-        blob[PUBENC_MAGIC.len()] = 0x80; // unknown flag bit
-        assert!(matches!(unpack_pubenc_blob(&blob), Err(CryptError::Format(_))));
-    }
-
-    #[test]
-    fn pubenc_rejects_trailing_bytes() {
-        let mut blob =
-            pack_pubenc_blob(&[0xAAu8; 32], &[0xBBu8; 24], b"aad", &[1u8; 20], None).unwrap();
+            pack_pubenc_v2_blob(&[0xAAu8; 32], &[0xBBu8; 24], b"v=2", &[1u8; 20]).unwrap();
         blob.push(0x00);
-        assert!(matches!(unpack_pubenc_blob(&blob), Err(CryptError::Format(_))));
-    }
+        assert!(matches!(unpack_pubenc_v2_blob(&blob), Err(CryptError::Format(_))));
 
-    #[test]
-    fn pack_pubenc_blob_rejects_oversized_aad() {
         let big_aad = vec![b'B'; 65536];
-        let r = pack_pubenc_blob(&[0xAAu8; 32], &[0xBBu8; 24], &big_aad, &[1u8; 20], None);
+        let r = pack_pubenc_v2_blob(&[0xAAu8; 32], &[0xBBu8; 24], &big_aad, &[1u8; 20]);
         assert!(matches!(r, Err(CryptError::Format(_))));
     }
 
@@ -1160,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn full_pubenc_e2e() {
+    fn full_scfv2_e2e() {
         use chacha20poly1305::aead::OsRng;
         use rand::RngCore;
         use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey, StaticSecret};
@@ -1168,31 +977,29 @@ mod tests {
         let pt = b"Sensitive document";
         let recipient = StaticSecret::random_from_rng(OsRng);
         let recipient_pub = X25519PublicKey::from(&recipient);
+        let recipient_bytes = recipient_pub.to_bytes();
 
         let eph = EphemeralSecret::random_from_rng(OsRng);
         let eph_pub = X25519PublicKey::from(&eph);
         let eph_bytes = eph_pub.to_bytes();
         let shared = eph.diffie_hellman(&recipient_pub);
-        let sym = derive_symmetric_key_from_shared_secret(
-            shared.as_bytes(),
-            &eph_bytes,
-            b"yacrypt-file-encryption-v1",
-        );
+        let sym = derive_pubenc_v2_symmetric_key(shared.as_bytes(), &eph_bytes, &recipient_bytes);
         let mut nonce = [0u8; XNONCE_LEN];
         OsRng.fill_bytes(&mut nonce);
-        let ct = encrypt_with_aad(&sym, &nonce, pt, b"aad").unwrap();
+        let inner = pack_pubenc_v2_inner_payload(pt, None).unwrap();
+        let aad = format!("v=2|ephemeral_pub={}", hex::encode(eph_bytes));
+        let ct = encrypt_with_aad(&sym, &nonce, &inner, aad.as_bytes()).unwrap();
 
-        let blob = pack_pubenc_blob(&eph_bytes, &nonce, b"aad", &ct, None).unwrap();
-        let p = unpack_pubenc_blob(&blob).unwrap();
+        let blob = pack_pubenc_v2_blob(&eph_bytes, &nonce, aad.as_bytes(), &ct).unwrap();
+        let p = unpack_pubenc_v2_blob(&blob).unwrap();
 
         let shared2 = recipient.diffie_hellman(&X25519PublicKey::from(p.ephemeral_pub));
-        let sym2 = derive_symmetric_key_from_shared_secret(
-            shared2.as_bytes(),
-            &p.ephemeral_pub,
-            b"yacrypt-file-encryption-v1",
-        );
+        let sym2 =
+            derive_pubenc_v2_symmetric_key(shared2.as_bytes(), &p.ephemeral_pub, &recipient_bytes);
         let dec = decrypt_with_aad(&sym2, &p.nonce, &p.ciphertext, &p.aad).unwrap();
-        assert_eq!(dec, pt.to_vec());
+        let (recovered_pt, sig_opt) = unpack_pubenc_v2_inner_payload(&dec).unwrap();
+        assert_eq!(recovered_pt, pt);
+        assert!(sig_opt.is_none());
     }
 
     #[test]
