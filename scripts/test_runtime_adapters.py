@@ -87,6 +87,9 @@ for e in [dict(type='session',id='fixture-session'),dict(type='message_end',mess
         self.assertEqual(model_key('magpie/group/Gemini-3.8-flash'),model_key('gemini-3.8-flash-high'))
         self.assertEqual(model_key('magpie/claude-opus-4-6:high'),model_key('magpie/claude-opus-4-6:low'))
         self.assertEqual(model_key('magpie/gpt-6.1:minimal'),model_key('gpt-6.1-xhigh'))
+        self.assertEqual(model_key('openai/gpt-4o-2024-11-20'),model_key('gpt-4o'))
+        self.assertEqual(model_key('openai/gpt-4o-2024-11-20:high'),model_key('gpt-4o:none'))
+        self.assertEqual(model_key('vertex/claude-sonnet-4-5@20250929'),model_key('claude-sonnet-4-5:off'))
         self.assertNotEqual(model_key('gemini-3.8-flash'),model_key('gpt-6.1-sol'))
 
     def test_snapshot_date_response_model_and_catalog_error_normalization(self):

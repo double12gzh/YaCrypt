@@ -58,5 +58,5 @@ run 前台运行，另一个终端可用 `show <id>` 查看 active_run、pid、�
 ## pi / omp
 
 同一 run 命令支持 pi/omp claim；验收可加 `--harness omp` 跨工具。模型必须使用完整 provider/model selector。
-例：pi 作者 `magpie/agentrouter/gpt-6.1-sol`，omp 验收 `magpie/amd/DeepSeek-V4.1-Flash`。
-这些是本机明确路由示例，不是通用默认模型。完整闭环与约束见 [自进化说明](evolution.md)。
+例：pi 作者 `openai/gpt-4o`，omp 验收 `anthropic/claude-sonnet-4-5`。
+这些是明确路由示例，请替换为本机已配置的非同源模型。完整闭环与约束见 [自进化说明](evolution.md)。

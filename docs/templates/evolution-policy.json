@@ -6,11 +6,11 @@
   ],
   "author": {
     "harness": "pi",
-    "model": "magpie/agentrouter/gpt-6.1-sol"
+    "model": "openai/gpt-4o"
   },
   "reviewer": {
     "harness": "omp",
-    "model": "magpie/amd/DeepSeek-V4.1-Flash"
+    "model": "anthropic/claude-sonnet-4-5"
   },
   "run_seconds": 900,
   "gate_seconds": 900

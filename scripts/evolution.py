@@ -267,12 +267,17 @@ class Evolution:
             git(integration,'add','LESSONS.md','docs/tasks/'+name+'-retrospective.md')
             git(integration,'-c','core.hooksPath='+os.devnull,'commit','-m','docs(agent): record '+name+' verified feedback','-m','Deterministically record discovery, execution, independent review and gate evidence as observations. Do not promote unverified suggestions to permanent standards.','-m',coauthor(policy['author']['model']))
         except BaseException:
-            if not finished_slot:
-                if prior_lessons is not None:
-                    lessons_path.write_bytes(prior_lessons)
-                else:
-                    lessons_path.unlink(missing_ok=True)
-                retro_path.unlink(missing_ok=True)
+            if prior_lessons is not None:
+                lessons_path.write_bytes(prior_lessons)
+            else:
+                lessons_path.unlink(missing_ok=True)
+            retro_path.unlink(missing_ok=True)
+            if finished_slot:
+                try:
+                    git(integration,'reset','-q','HEAD')
+                except Error:
+                    pass
+            else:
                 try:
                     self.ledger.release(slot['token'],'completion failed before finish')
                 except Error:

@@ -260,5 +260,35 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(len(parsed_stdout),1)
         self.assertEqual(parsed_stdout[0]['state'],'complete')
 
+    def test_template_policy_sanitized_and_post_finish_commit_failure_restores_lessons(self):
+        template_path=Path(__file__).resolve().parent.parent/'docs/templates/evolution-policy.json'
+        template_text=template_path.read_text(encoding='utf-8')
+        for private_token in ('magpie','agentrouter','gpt-6.1-sol'):
+            self.assertNotIn(private_token,template_text.lower())
+        validate_policy(json.loads(template_text))
+
+        # Simulate git commit failure AFTER ledger.finish() inside complete(): LESSONS.md must not stay dirty/staged
+        flow=self.prepare()
+        (self.root/'docs/exists.md').write_text('intended target')
+        (self.root/'scripts').mkdir()
+        (self.root/'scripts/verify.sh').write_text('#!/bin/sh\nexit 0\n')
+        git(self.root,'add','.');git(self.root,'commit','-m','fixture gate')
+        adapters.AdapterTests.fake_tools(self)
+        policy=dict(POLICY,author=dict(harness='pi',model='magpie/test-gemini'),reviewer=dict(harness='omp',model='magpie/test-claude'))
+
+        real_git=git
+        def fail_feedback_commit(repo,*args):
+            if 'commit' in args and any('verified feedback' in str(a) for a in args):
+                raise Error('simulated post-finish feedback commit failure')
+            return real_git(repo,*args)
+
+        with patch('evolution.snapshot_probe',return_value={'stable':True}),patch.dict(os.environ,{'EV_DOC_FIX':'1'}),patch('evolution.coauthor',return_value='Co-Authored-By: GPT <noreply@openai.com>'),patch('evolution.git',side_effect=fail_feedback_commit):
+            failed=flow.tick(self.root,policy)
+        self.assertEqual(failed['state'],'failed',failed)
+        self.assertEqual(failed.get('failure_class'),'feedback',failed)
+        cand=Path(failed['integration'])
+        self.assertFalse((cand/'LESSONS.md').exists(),'post-finish commit failure must restore/remove dirty LESSONS.md')
+        self.assertEqual(real_git(cand,'diff','--cached','--name-only'),'','post-finish commit failure must unstage feedback files')
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

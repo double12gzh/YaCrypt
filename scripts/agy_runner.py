@@ -66,8 +66,8 @@ def ensure_supervisor_python():
 
 def model_key(model):
     base = model.rsplit('/', 1)[-1].lower()
-    base = re.sub(r'[-:](minimal|low|medium|high|xhigh|max)$', '', base)
-    base = re.sub(r'[-_]20\d{6}$', '', base)
+    base = re.sub(r'[-:](off|none|minimal|low|medium|high|xhigh|max)$', '', base)
+    base = re.sub(r'(?:@|[-_])20\d{2}(?:-\d{2}-\d{2}|\d{4})$', '', base)
     return base
 
 
