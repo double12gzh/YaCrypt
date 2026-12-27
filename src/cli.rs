@@ -80,7 +80,7 @@ pub enum Commands {
         /// New local label to assign (omit with --clear to remove label)
         label: Option<String>,
         /// Remove the local label from this keypair
-        #[arg(long)]
+        #[arg(long, conflicts_with = "label")]
         clear: bool,
     },
     /// Export a self-signed Ed25519 + X25519 public key bundle (.asc) for sharing
@@ -114,7 +114,7 @@ pub enum Commands {
     },
     /// Generate a strong password (print to stdout)
     GenPassword {
-        /// Number of characters in the output password (default: 32)
+        /// Number of characters in the output password (12..=1024, default: 32)
         #[arg(short, long, default_value_t = 32)]
         length: usize,
     },
@@ -167,7 +167,7 @@ pub enum Commands {
         #[arg(short = 'c', long, conflicts_with_all = ["key", "sign_key"])]
         symmetric: bool,
         /// Write the companion <output>.decrypt.txt instructions file (disabled by default for privacy)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "symmetric")]
         instructions: bool,
         /// Skip writing the companion <output>.decrypt.txt instructions file (default behavior; kept for compatibility)
         #[arg(long, conflicts_with = "instructions")]
@@ -181,13 +181,13 @@ pub enum Commands {
         /// Input encrypted file to decrypt (.pubenc or .enc)
         input: PathBuf,
         /// Encrypted X25519 private key (.asc.enc path, local label, or >=16-char fingerprint prefix; interactive on TTY if omitted)
-        #[arg(short, long, num_args = 0..=1, default_missing_value = "")]
+        #[arg(short, long, conflicts_with = "symmetric")]
         private_key: Option<String>,
         /// Output decrypted file (default: input without .pubenc / .enc extension)
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Expected signer Ed25519 full 64-char hex fingerprint, local label, or public_<FP>.asc path
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "allow_unsigned")]
         signer: Option<String>,
         /// Explicitly require a valid Ed25519 signature (default for .pubenc; rejects unsigned .enc files)
         #[arg(long)]
@@ -252,16 +252,10 @@ fn preflight_validate_new_label(
     Ok(())
 }
 
-/// 提示用户输入并确认密码，验证长度（字符数 >= 12，字节数 <= 1024）
+/// 提示用户输入并确认密码，在首次输入后立即校验长度（字符数 >= 12，字节数 <= 1024），避免不合规口令白输第二次确认
 pub fn prompt_password_confirm(prompt: &str) -> Option<Zeroizing<String>> {
     loop {
-        let p = Zeroizing::new(
-            Password::new()
-                .with_prompt(prompt)
-                .with_confirmation("Confirm password", "Passwords mismatched")
-                .interact()
-                .ok()?,
-        );
+        let p = Zeroizing::new(Password::new().with_prompt(prompt).interact().ok()?);
 
         if p.chars().count() < MIN_PASSWORD_LENGTH {
             eprintln!("Password too short; must be >= {} chars", MIN_PASSWORD_LENGTH);
@@ -271,7 +265,63 @@ pub fn prompt_password_confirm(prompt: &str) -> Option<Zeroizing<String>> {
             eprintln!("Password too long; must be <= {} bytes", MAX_PASSWORD_LENGTH);
             continue;
         }
+
+        let confirm =
+            Zeroizing::new(Password::new().with_prompt("Confirm password").interact().ok()?);
+        if *p != *confirm {
+            eprintln!("Passwords mismatched");
+            continue;
+        }
         return Some(p);
+    }
+}
+
+/// 在提示口令前免密校验私钥备份文件头，确保其为指定密钥角色的 SGPGv1 私钥备份（`ed25519` 或 `x25519`）
+fn preflight_expect_key_backup_type(
+    path: &Path,
+    expected_type: &str,
+    role_desc: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    preflight_check_input_file_bounded(
+        path,
+        MAX_KEY_BACKUP_BYTES,
+        &format!("{} file not found", role_desc),
+    )?;
+    match inspect_file(path)? {
+        InspectedFile::Sgpg(s) if s.format_version == 1 => match s.blob_type.as_deref() {
+            Some(actual) if actual == expected_type => Ok(()),
+            Some(other) => Err(format!(
+                "Invalid {} '{}': expected SGPGv1 key backup with type={}, got type={}",
+                role_desc,
+                sanitize_for_terminal(&path.display().to_string()),
+                expected_type,
+                sanitize_for_terminal(other)
+            )
+            .into()),
+            None => Err(format!(
+                "Invalid {} '{}': missing key type={} in SGPGv1 AAD",
+                role_desc,
+                sanitize_for_terminal(&path.display().to_string()),
+                expected_type
+            )
+            .into()),
+        },
+        InspectedFile::Sgpg(s) => Err(format!(
+            "'{}' is an SGPGv{} symmetric data container, not an encrypted {} backup (expected SGPGv1 type={})",
+            sanitize_for_terminal(&path.display().to_string()),
+            s.format_version,
+            role_desc,
+            expected_type
+        )
+        .into()),
+        InspectedFile::Pubenc(p) => Err(format!(
+            "'{}' is a public-key encrypted data file (SCFv{} / .pubenc), not an encrypted {} backup (expected SGPGv1 type={})",
+            sanitize_for_terminal(&path.display().to_string()),
+            p.format_version,
+            role_desc,
+            expected_type
+        )
+        .into()),
     }
 }
 
@@ -357,12 +407,14 @@ pub fn cmd_inspect_file(
                     "None (SGPGv1 Key Backup)"
                 }
             );
+            let mib_desc = if s.mem_kib >= 1024 && s.mem_kib.is_multiple_of(1024) {
+                format!("{} MiB", s.mem_kib / 1024)
+            } else {
+                format!("{:.2} MiB", s.mem_kib as f64 / 1024.0)
+            };
             println!(
-                "Argon2id Params:    m_cost={} KiB ({} MiB), t_cost={}, p_cost={}",
-                s.mem_kib,
-                s.mem_kib / 1024,
-                s.t_cost,
-                s.p_cost
+                "Argon2id Params:    m_cost={} KiB ({}), t_cost={}, p_cost={}",
+                s.mem_kib, mib_desc, s.t_cost, s.p_cost
             );
             println!("Ciphertext Size:    {} bytes", s.ciphertext_len);
             if let Some(fp) = s.fingerprint {
@@ -472,13 +524,22 @@ pub fn cmd_key_export(
         }
     };
 
-    if entry.ed25519_enc_path.is_none() {
+    let Some(ref ed_enc_path) = entry.ed25519_enc_path else {
         return Err(format!(
             "Cannot sign public key bundle for {}: Ed25519 private key backup is not in local keystore",
             entry.display_name()
         )
         .into());
+    };
+    if entry.ed25519_pub_path.is_none() || entry.x25519_pub_path.is_none() {
+        return Err(format!(
+            "Cannot export public key bundle for {}: missing Ed25519 or X25519 public key file in {}",
+            entry.display_name(),
+            keystore_dir.display()
+        )
+        .into());
     }
+    preflight_expect_key_backup_type(ed_enc_path, "ed25519", "Ed25519 signing key")?;
 
     let planned_out = match output {
         Some(p) => p.to_path_buf(),
@@ -544,14 +605,18 @@ pub fn cmd_change_key_password(
         }
     };
 
-    if entry.ed25519_enc_path.is_none() || entry.x25519_enc_path.is_none() {
+    let (Some(ref ed_enc_path), Some(ref x_enc_path)) =
+        (&entry.ed25519_enc_path, &entry.x25519_enc_path)
+    else {
         return Err(format!(
             "Key {} does not have both encrypted private keys in {}",
             entry.display_name(),
             keystore_dir.display()
         )
         .into());
-    }
+    };
+    preflight_expect_key_backup_type(ed_enc_path, "ed25519", "Ed25519 signing key")?;
+    preflight_expect_key_backup_type(x_enc_path, "x25519", "X25519 decryption key")?;
 
     let old_pass = Zeroizing::new(
         Password::new()
@@ -623,11 +688,7 @@ fn resolve_optional_signing_key(
         }
         Some(sk_arg) => {
             let sk_path = resolve_signing_key_arg(keystore_dir, sk_arg)?;
-            preflight_check_input_file_bounded(
-                &sk_path,
-                MAX_KEY_BACKUP_BYTES,
-                "Signing key file not found",
-            )?;
+            preflight_expect_key_backup_type(&sk_path, "ed25519", "Signing key")?;
             Ok(Some(sk_path))
         }
     }
@@ -846,9 +907,14 @@ pub fn cmd_encrypt_workflow(
         println!("✅ File encrypted with public key: {}", outcome.encrypted_file.display());
 
         if !outcome.instructions_skipped && !outcome.instructions_written {
+            let reason = outcome
+                .instructions_error
+                .as_deref()
+                .unwrap_or("already exists? use --force to overwrite");
             eprintln!(
-                "⚠️  Failed to write decryption instructions to {} (already exists? use --force to overwrite)",
-                outcome.instructions_file.display()
+                "⚠️  Failed to write decryption instructions to {}: {}",
+                outcome.instructions_file.display(),
+                reason
             );
         }
 
@@ -891,9 +957,14 @@ pub fn cmd_encrypt_workflow(
         println!("✅ File encrypted with public key: {}", outcome.encrypted_file.display());
 
         if !outcome.instructions_skipped && !outcome.instructions_written {
+            let reason = outcome
+                .instructions_error
+                .as_deref()
+                .unwrap_or("already exists? use --force to overwrite");
             eprintln!(
-                "⚠️  Failed to write decryption instructions to {} (already exists? use --force to overwrite)",
-                outcome.instructions_file.display()
+                "⚠️  Failed to write decryption instructions to {}: {}",
+                outcome.instructions_file.display(),
+                reason
             );
         }
 
@@ -1047,11 +1118,7 @@ pub fn cmd_decrypt_workflow(
         }
     };
 
-    preflight_check_input_file_bounded(
-        &priv_key,
-        MAX_KEY_BACKUP_BYTES,
-        "Private key file not found",
-    )?;
+    preflight_expect_key_backup_type(&priv_key, "x25519", "Private key")?;
 
     let planned_out = match output {
         Some(p) => p.to_path_buf(),
@@ -1114,7 +1181,10 @@ pub fn render_completions_script(shell: CompletionShell) -> String {
         ("--version".to_string(), false),
     ];
     for arg in cmd.get_arguments() {
-        let takes_val = arg.get_num_args().map(|r| r.max_values() > 0).unwrap_or(false);
+        let takes_val = arg
+            .get_num_args()
+            .map(|r| r.max_values() > 0)
+            .unwrap_or_else(|| arg.get_action().takes_values());
         if let Some(short) = arg.get_short() {
             let s = format!("-{}", short);
             if !global_opts.iter().any(|(k, _)| k == &s) {
@@ -1141,7 +1211,10 @@ pub fn render_completions_script(shell: CompletionShell) -> String {
         let mut opts: Vec<(String, bool)> =
             vec![("-h".to_string(), false), ("--help".to_string(), false)];
         for arg in sub.get_arguments() {
-            let takes_val = arg.get_num_args().map(|r| r.max_values() > 0).unwrap_or(false);
+            let takes_val = arg
+                .get_num_args()
+                .map(|r| r.max_values() > 0)
+                .unwrap_or_else(|| arg.get_action().takes_values());
             if let Some(short) = arg.get_short() {
                 let s = format!("-{}", short);
                 if !opts.iter().any(|(k, _)| k == &s) {
@@ -1352,16 +1425,22 @@ _yacrypt \"$@\"\n",
                         cond
                     ));
                 }
-                for (opt, _) in &s.opts {
+                for (opt, takes_val) in &s.opts {
                     if opt == "--keystore-dir" {
                         continue;
                     }
+                    let req = if *takes_val { " -r" } else { "" };
                     if let Some(long) = opt.strip_prefix("--") {
-                        out.push_str(&format!("complete -c yacrypt -n '{}' -l '{}'\n", cond, long));
+                        out.push_str(&format!(
+                            "complete -c yacrypt -n '{}' -l '{}'{}
+",
+                            cond, long, req
+                        ));
                     } else if let Some(short) = opt.strip_prefix('-') {
                         out.push_str(&format!(
-                            "complete -c yacrypt -n '{}' -s '{}'\n",
-                            cond, short
+                            "complete -c yacrypt -n '{}' -s '{}'{}
+",
+                            cond, short, req
                         ));
                     }
                 }
@@ -1402,7 +1481,8 @@ Register-ArgumentCompleter -Native -CommandName yacrypt -ScriptBlock {{\n\
     for ($i = 1; $i -lt $tokens.Count; $i++) {{\n\
         $tok = $tokens[$i]\n\
         if ($tok -eq $wordToComplete) {{ continue }}\n\
-        if ($tok -eq '--keystore-dir') {{ $i++; continue }}\n\
+        if ($tok -eq '--keystore-dir' -or $tok -eq '-keystore-dir') {{ $i++; continue }}
+        if ($tok.StartsWith('--keystore-dir=')) {{ continue }}\n\
         if ($tok.StartsWith('-')) {{ continue }}\n\
         $subcmd = $tok\n\
         break\n\
@@ -1418,5 +1498,83 @@ Register-ArgumentCompleter -Native -CommandName yacrypt -ScriptBlock {{\n\
                 cases = ps_cases,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clap_conflicts_and_decrypt_private_key_require_value() {
+        assert!(Cli::try_parse_from(["yacrypt", "decrypt", "secret.pubenc", "-p"]).is_err());
+        assert!(Cli::try_parse_from(["yacrypt", "decrypt", "secret.pubenc", "-c", "-p", "alice"])
+            .is_err());
+        assert!(Cli::try_parse_from([
+            "yacrypt",
+            "decrypt",
+            "secret.pubenc",
+            "--signer",
+            "alice",
+            "--allow-unsigned"
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["yacrypt", "key-label", "alice", "newlbl", "--clear"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["yacrypt", "encrypt", "doc.txt", "-c", "--instructions"]).is_err()
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_swapped_key_backup_types_and_fish_marks_required_values() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_cli_unit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ks = dir.join("ks");
+        let keys =
+            yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("cli-unit-pass-1234"))
+                .unwrap();
+
+        // Passing X25519 private key backup to --sign-key must fail preflight before password prompt
+        let err_sk =
+            resolve_optional_signing_key(&ks, Some(keys.x25519_enc_path.to_str().unwrap()))
+                .unwrap_err();
+        assert!(err_sk.to_string().contains("ed25519"), "unexpected error: {}", err_sk);
+
+        // Passing Ed25519 private key backup to decrypt --private-key must fail preflight before password prompt
+        let plain = dir.join("m.txt");
+        std::fs::write(&plain, b"hi").unwrap();
+        let pubenc = yacrypt_core::file_ops::encrypt_file_with_key(
+            &plain,
+            &keys.x25519_pub_path,
+            None,
+            Some(&keys.signing_key),
+            false,
+        )
+        .unwrap();
+        let err_dec = cmd_decrypt_workflow(
+            &ks,
+            &pubenc,
+            Some(keys.enc_path.to_str().unwrap()),
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err_dec.to_string().contains("x25519"), "unexpected error: {}", err_dec);
+
+        // Fish completions mark value-taking options with -r, boolean flags without -r
+        let fish = render_completions_script(CompletionShell::Fish);
+        assert!(fish.contains("-l 'output' -r"));
+        assert!(fish.contains("-l 'signer' -r"));
+        assert!(!fish.contains("-l 'force' -r"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

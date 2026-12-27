@@ -54,7 +54,7 @@ yacrypt tui
 - **`[1] Keyring`**：自动扫描 `keystore/` 目录，展示所有密钥对指纹、本地别名及 5 类关联文件的**用途与保密级别标注**（公钥可分享 / 私钥 `.asc.enc` 绝密需备份）；非空密钥环按 `Enter` 选中当前高亮密钥作为加密接收方并切换到 `[2] Encrypt`，按 `n` 可随时弹窗生成新密钥对（密钥环为空时按 `Enter` 亦可新建），按 `l` 设置/清除本地密钥别名，按 `p` 轮换本地私钥备份口令，按 `r` 刷新。
 - **`[2] Encrypt`**：支持 **自动生成新密钥对并签名加密**、**选择已有公钥加密（可选签名）** 以及 **纯口令对称加密（`.enc` / `SGPGv2`）** 三种模式；新生成的 `.pubenc` (`SCFv2`) 默认将 Ed25519 签名隐入 AEAD 密文内层，且 `.pubenc` (`SCFv2`) 与 `.enc` (`SGPGv2`) 默认启用长度混淆填充；加密完成后弹出居中完成摘要弹窗（展示输出文件、签名/密钥指纹与保密及跨机携带提示）；在文件路径栏按 `f` / `Ctrl+O` 唤起内置文件浏览器弹窗，编辑路径时按 `Tab` 自动补全。
 - **`[3] Decrypt & Verify`**：输入或通过 `f` / `Ctrl+O` 选择路径后实时调用免口令密文头透视（识别 `SCFv2` `.pubenc` 与 `SGPGv2` `.enc`），比对本地密钥环并固定预期签名者指纹信任锚（绝不盲信未认证密文头自动篡改选钥），对 `.pubenc` 默认在落盘前强制完成验签，解密完成后同样弹出居中结果与验签摘要弹窗。
-- **`[4] Password Gen`**：实时调节口令长度（`←` / `→`），按 `Enter` / `g` 基于拒绝采样生成无模偏差的高熵随机口令（`v` 切换遮蔽/明文，`c` 擦除内存）。
+- **`[4] Password Gen`**：实时调节口令长度（`12..=1024`，`←` / `→` 步进 1，`[` / `]` 或 `PgDn` / `PgUp` 步进 16），按 `Enter` / `g` 基于拒绝采样生成无模偏差的高熵随机口令（`v` 切换遮蔽/明文，`p` 打开无边框纯文本复制视图，`c` 擦除内存）。
 
 ---
 
@@ -139,11 +139,11 @@ yacrypt encrypt <file> -c [--output <out.enc>] [--force]
 
 ### 3. `decrypt` — 解密文件（推荐）
 
-解密公钥混合加密文件（`.pubenc`：采用 `SCFv2` 格式；默认要求有效 Ed25519 签名，无签名文件需显式传 `--allow-unsigned`；交互式 TTY 下省略 `--private-key` 或省略其参数值时可从本地密钥环列表选钥；`--require-signature` 为 `.pubenc` 默认行为，并可显式拒绝无签名的 `.enc` 对称文件）：
+解密公钥混合加密文件（`.pubenc`：采用 `SCFv2` 格式；默认要求有效 Ed25519 签名，无签名文件需显式传 `--allow-unsigned`；交互式 TTY 下省略 `--private-key` 时可从本地密钥环列表选钥；`--require-signature` 为 `.pubenc` 默认行为，并可显式拒绝无签名的 `.enc` 对称文件）：
 
 ```bash
 yacrypt decrypt <file.pubenc> \
-    [--private-key [x25519_private_*.asc.enc | label | fp_prefix]] \
+    [--private-key <x25519_private_*.asc.enc | label | fp_prefix>] \
     [--signer <64-hex-fingerprint | label | public_<fp>.asc>] \
     [--require-signature] \
     [--allow-unsigned] \
@@ -234,7 +234,7 @@ yacrypt change-key-password [key]
 yacrypt gen-password [--length 32]
 ```
 
-生成指定长度的随机密码（默认 32 字符），使用拒绝采样消除模偏差。
+生成指定长度（`12..=1024`，默认 32 字符）的随机密码，使用拒绝采样消除模偏差。
 
 ### 12. `encrypt-file-with-key` — 使用已有公钥直接加密
 

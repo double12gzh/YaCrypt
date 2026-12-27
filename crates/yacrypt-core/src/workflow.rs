@@ -52,7 +52,7 @@ pub struct SgpgInfo {
     pub padding_enabled: bool,
 }
 
-/// 通用文件免密自检结果（支持 `SCFv1` / `SCFv2` 与 `SGPGv1` / `SGPGv2`）
+/// 通用文件免密自检结果（支持 `SCFv2` 混合公钥文件与 `SGPGv1` 私钥备份 / `SGPGv2` 对称文件）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InspectedFile {
     Pubenc(PubencInfo),
@@ -65,6 +65,7 @@ pub struct ExistingKeyEncryptOutcome {
     pub instructions_file: PathBuf,
     pub instructions_written: bool,
     pub instructions_skipped: bool,
+    pub instructions_error: Option<String>,
     pub signed_fingerprint: Option<String>,
 }
 
@@ -74,6 +75,7 @@ pub struct NewKeyEncryptOutcome {
     pub instructions_file: PathBuf,
     pub instructions_written: bool,
     pub instructions_skipped: bool,
+    pub instructions_error: Option<String>,
     pub keys: GeneratedKeys,
 }
 
@@ -443,14 +445,13 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
         sig_note = sig_note,
     );
     let instr_path = companion_instructions_path(&out_path);
-    let (instructions_written, instructions_skipped) = if write_instructions {
-        (
-            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
-                .is_ok(),
-            false,
-        )
+    let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
+        match write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force) {
+            Ok(()) => (true, false, None),
+            Err(e) => (false, false, Some(e.to_string())),
+        }
     } else {
-        (false, true)
+        (false, true, None)
     };
 
     Ok(ExistingKeyEncryptOutcome {
@@ -458,6 +459,7 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
         instructions_file: instr_path,
         instructions_written,
         instructions_skipped,
+        instructions_error,
         signed_fingerprint,
     })
 }
@@ -544,14 +546,13 @@ pub fn encrypt_workflow_with_new_keys_opts(
         priv_key = priv_name,
     );
     let instr_path = companion_instructions_path(&out_path);
-    let (instructions_written, instructions_skipped) = if write_instructions {
-        (
-            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
-                .is_ok(),
-            false,
-        )
+    let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
+        match write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force) {
+            Ok(()) => (true, false, None),
+            Err(e) => (false, false, Some(e.to_string())),
+        }
     } else {
-        (false, true)
+        (false, true, None)
     };
 
     Ok(NewKeyEncryptOutcome {
@@ -559,6 +560,7 @@ pub fn encrypt_workflow_with_new_keys_opts(
         instructions_file: instr_path,
         instructions_written,
         instructions_skipped,
+        instructions_error,
         keys,
     })
 }

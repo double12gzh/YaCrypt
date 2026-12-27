@@ -24,6 +24,16 @@ pub fn render(frame: &mut Frame, app: &TuiApp) {
         return;
     }
 
+    if app.active_tab == ActiveTab::Password
+        && app.pw_plain_copy_mode
+        && app.modal == ModalState::None
+    {
+        if let Some(ref pw) = app.generated_password {
+            render_plain_copy_generated_password(frame, app, pw.as_str());
+            return;
+        }
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(12), Constraint::Length(3)])
@@ -114,6 +124,31 @@ fn render_plain_copy_backup_password(
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
     }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
+fn render_plain_copy_generated_password(frame: &mut Frame, app: &TuiApp, pw_str: &str) {
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(Span::styled(
+            app.lang.pick(
+                "PLAIN-TEXT COPY VIEW (Borderless — select/drag or triple-click the password line below):",
+                "纯文本无边框复制视图（鼠标划选或三击下方口令行即可完整复制，无 │ 边框干扰）：",
+            ),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            pw_str,
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(app.lang.pick(
+            "Press [p], [Enter], or [Esc] to return to bordered view, or [c] to wipe password from memory.",
+            "按 [p]、[Enter] 或 [Esc] 返回常规视图，或按 [c] 立即从内存擦除口令。",
+        )),
+    ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
@@ -829,10 +864,17 @@ fn render_decrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 app.lang.pick("Payload Type:      ", "载荷类型 (AAD):  "),
                 info.blob_type.as_deref().unwrap_or("unknown")
             )));
+            let mem_desc = if info.mem_kib >= 1024 && info.mem_kib.is_multiple_of(1024) {
+                format!("{} MiB", info.mem_kib / 1024)
+            } else if info.mem_kib >= 1024 {
+                format!("{:.2} MiB ({} KiB)", info.mem_kib as f64 / 1024.0, info.mem_kib)
+            } else {
+                format!("{} KiB", info.mem_kib)
+            };
             inspect_lines.push(Line::from(format!(
-                "  • {} {} MiB, t={}, p={}",
+                "  • {} {}, t={}, p={}",
                 app.lang.pick("Argon2id Params:   ", "Argon2id 参数:   "),
-                info.mem_kib / 1024,
+                mem_desc,
                 info.t_cost,
                 info.p_cost
             )));
@@ -934,8 +976,14 @@ fn render_password_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         Line::from(""),
         Line::from(Span::styled(
             match app.lang {
-                UiLang::En => format!("  Length (←/→ or -/+):   {} characters", app.pw_length),
-                UiLang::Zh => format!("  口令长度 (←/→ 或 -/+): {} 位字符", app.pw_length),
+                UiLang::En => format!(
+                    "  Length (←/→ ±1 | [/] or PgDn/PgUp ±16): {} characters (12..=1024)",
+                    app.pw_length
+                ),
+                UiLang::Zh => format!(
+                    "  口令长度 (←/→ ±1 | [/] 或 PgDn/PgUp ±16): {} 位字符 (12..=1024)",
+                    app.pw_length
+                ),
             },
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )),
@@ -962,8 +1010,8 @@ fn render_password_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         )),
         Line::from(""),
         Line::from(app.lang.pick(
-            "  Shortcuts: [Enter / g] Generate New  |  [v] Toggle Mask  |  [c] Clear Memory",
-            "  快捷键: [Enter / g] 生成新口令  |  [v] 明文/遮蔽切换  |  [c] 立即擦除内存",
+            "  Shortcuts: [Enter / g] Generate  |  [v] Toggle Mask  |  [p] Plain Copy View  |  [c] Clear Memory",
+            "  快捷键: [Enter / g] 生成新口令  |  [v] 明文/遮蔽  |  [p] 无边框复制视图  |  [c] 立即擦除内存",
         )),
     ];
 
@@ -1643,7 +1691,11 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
             frame.render_widget(Clear, help_area);
 
             let lines = help_guide_lines(app.lang, &app.keystore_dir);
-            let max_scroll = lines.len().saturating_sub(1).min(u16::MAX as usize) as u16;
+            let inner_w = usize::from(help_area.width.saturating_sub(2).max(1));
+            let inner_h = usize::from(help_area.height.saturating_sub(2).max(1));
+            let visual_lines: usize =
+                lines.iter().map(|l| l.width().max(1).div_ceil(inner_w)).sum();
+            let max_scroll = visual_lines.saturating_sub(inner_h).min(u16::MAX as usize) as u16;
             let clamped_scroll = (*scroll).min(max_scroll);
 
             let guide = Paragraph::new(lines)
@@ -1661,30 +1713,37 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
             let fb_area = centered_rect(76, 72, frame.area());
             frame.render_widget(Clear, fb_area);
 
-            let title_label = match (target, app.lang) {
-                (crate::tui::app::FileBrowserTarget::EncryptInput, UiLang::En) => {
-                    "Select File to Encrypt"
-                }
-                (crate::tui::app::FileBrowserTarget::EncryptInput, UiLang::Zh) => {
-                    "选择待加密原文件"
-                }
-                (crate::tui::app::FileBrowserTarget::EncryptOutput, UiLang::En) => {
-                    "Select Encryption Output Path"
-                }
-                (crate::tui::app::FileBrowserTarget::EncryptOutput, UiLang::Zh) => {
-                    "选择加密输出路径"
-                }
-                (crate::tui::app::FileBrowserTarget::DecryptInput, UiLang::En) => {
-                    "Select Encrypted File (.pubenc / .enc)"
-                }
-                (crate::tui::app::FileBrowserTarget::DecryptInput, UiLang::Zh) => {
-                    "选择待解密密文 (.pubenc / .enc)"
-                }
-                (crate::tui::app::FileBrowserTarget::DecryptOutput, UiLang::En) => {
-                    "Select Decryption Output Path"
-                }
-                (crate::tui::app::FileBrowserTarget::DecryptOutput, UiLang::Zh) => {
-                    "选择解密输出路径"
+            let title_label = if app.browser_for_recipient_key {
+                app.lang.pick(
+                    "Select Recipient X25519 Public Key (.asc)",
+                    "选择外部接收方 X25519 公钥 (.asc)",
+                )
+            } else {
+                match (target, app.lang) {
+                    (crate::tui::app::FileBrowserTarget::EncryptInput, UiLang::En) => {
+                        "Select File to Encrypt"
+                    }
+                    (crate::tui::app::FileBrowserTarget::EncryptInput, UiLang::Zh) => {
+                        "选择待加密原文件"
+                    }
+                    (crate::tui::app::FileBrowserTarget::EncryptOutput, UiLang::En) => {
+                        "Select Encryption Output Path"
+                    }
+                    (crate::tui::app::FileBrowserTarget::EncryptOutput, UiLang::Zh) => {
+                        "选择加密输出路径"
+                    }
+                    (crate::tui::app::FileBrowserTarget::DecryptInput, UiLang::En) => {
+                        "Select Encrypted File (.pubenc / .enc)"
+                    }
+                    (crate::tui::app::FileBrowserTarget::DecryptInput, UiLang::Zh) => {
+                        "选择待解密密文 (.pubenc / .enc)"
+                    }
+                    (crate::tui::app::FileBrowserTarget::DecryptOutput, UiLang::En) => {
+                        "Select Decryption Output Path"
+                    }
+                    (crate::tui::app::FileBrowserTarget::DecryptOutput, UiLang::Zh) => {
+                        "选择解密输出路径"
+                    }
                 }
             };
 
@@ -1713,7 +1772,7 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
             } else {
                 app.lang.pick("OFF", "关闭")
             };
-            let header_lines = vec![
+            let mut header_lines = vec![
                 Line::from(Span::styled(
                     format!(
                         "  📂 {} {}",
@@ -1734,6 +1793,7 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
                 }),
                 Line::from(""),
             ];
+            push_modal_error(&mut header_lines, &app.modal_error);
             frame.render_widget(Paragraph::new(header_lines), header_area);
 
             let visible_count = usize::from(list_area.height);
@@ -2186,5 +2246,45 @@ mod tests {
         let fb_zh = render_logical_text(&mut term_fb, &app);
         assert!(fb_zh.contains(".. (上级目录)"), "expected Zh parent entry on 80x12:\n{}", fb_zh);
         let _ = std::fs::remove_dir_all(&fb_dir);
+    }
+
+    #[test]
+    fn recipient_pubkey_browser_title_and_sub_mib_argon2_kib_display() {
+        let mut terminal = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        let mut app = TuiApp::new(PathBuf::from("non_existent_keystore_for_test"));
+
+        // 1. External recipient public key FileBrowser shows dedicated recipient key title
+        app.switch_tab(ActiveTab::Encrypt);
+        app.enc_focus = 3;
+        app.handle_key_event(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('f'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let fb_en = render_logical_text(&mut terminal, &app);
+        assert!(
+            fb_en.contains("Select Recipient X25519 Public Key (.asc)"),
+            "expected dedicated recipient key browser title:\n{}",
+            fb_en
+        );
+        app.modal = ModalState::None;
+
+        // 2. <1024 KiB Argon2 m_cost renders exact KiB instead of truncating to "0 MiB"
+        app.switch_tab(ActiveTab::Decrypt);
+        app.dec_input_path = "fast_test.enc".into();
+        app.dec_inspected = Some(Ok(yacrypt_core::workflow::InspectedFile::Sgpg(
+            yacrypt_core::workflow::SgpgInfo {
+                format_version: 2,
+                blob_type: Some("file".into()),
+                fingerprint: None,
+                mem_kib: 256,
+                t_cost: 1,
+                p_cost: 1,
+                ciphertext_len: 1088,
+                padding_enabled: true,
+            },
+        )));
+        let insp_en = render_logical_text(&mut terminal, &app);
+        assert!(insp_en.contains("256 KiB"), "expected 256 KiB instead of 0 MiB:\n{}", insp_en);
+        assert!(!insp_en.contains(" 0 MiB,"), "must not render 0 MiB:\n{}", insp_en);
     }
 }

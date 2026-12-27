@@ -44,6 +44,12 @@ fn cli_gen_password_and_bounds() {
     let out_zero =
         Command::new(yacrypt_bin()).args(["gen-password", "--length", "0"]).output().unwrap();
     assert!(!out_zero.status.success());
+    let out_short =
+        Command::new(yacrypt_bin()).args(["gen-password", "--length", "11"]).output().unwrap();
+    assert!(!out_short.status.success(), "length < 12 should fail");
+    let out_too_long =
+        Command::new(yacrypt_bin()).args(["gen-password", "--length", "1025"]).output().unwrap();
+    assert!(!out_too_long.status.success(), "length > 1024 should fail");
 }
 
 #[test]
@@ -1188,8 +1194,8 @@ fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
     assert_ne!(c_empty, 0);
     assert!(out_empty.contains("No signable keypair"), "unexpected output: {}", out_empty);
 
-    // 2. Multi-byte UTF-8 <12-char password ("🔑🔑🔑" = 3 chars, 12 bytes) is rejected on PTY,
-    //    then re-prompted and accepted with a valid 12-char password
+    // 2. Multi-byte UTF-8 <12-char password ("🔑🔑🔑" = 3 chars, 12 bytes) is rejected on PTY
+    //    IMMEDIATELY before prompting for confirmation, then re-prompted and accepted with a valid 12-char password
     let pw_alpha = "alpha-pass-1234";
     let pw_beta = "beta-pass-56789";
     let (c_utf8, sig_utf8, out_utf8) = run_with_pty(
@@ -1198,7 +1204,6 @@ fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
         &[
             ("Auto-generate backup encryption password", "n"),
             ("Enter backup encryption password", "🔑🔑🔑"),
-            ("Confirm password", "🔑🔑🔑"),
             ("Password too short; must be >= 12 chars", pw_alpha),
             ("Confirm password", pw_alpha),
         ],

@@ -3,7 +3,10 @@ use crate::tui::i18n::{help_guide_lines, UiLang};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 use yacrypt_core::{
-    constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH},
+    constants::{
+        MAX_IN_MEMORY_CONTAINER_BYTES, MAX_IN_MEMORY_FILE_BYTES, MAX_PASSWORD_LENGTH,
+        MIN_PASSWORD_LENGTH,
+    },
     error::CryptError,
     file_ops::{
         decrypt_file_symmetric, encrypt_file_symmetric, preflight_validate_recipient_pubkey,
@@ -15,7 +18,7 @@ use yacrypt_core::{
     password::generate_strong_password,
     utils::{
         default_decrypt_output_path, default_pubenc_output_path, default_symmetric_output_path,
-        preflight_check_input_file, preflight_check_output_path,
+        preflight_check_input_file_bounded, preflight_check_output_path,
     },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
@@ -273,6 +276,7 @@ pub struct TuiApp {
     // Password tab state
     pub pw_length: usize,
     pub pw_reveal: bool,
+    pub pw_plain_copy_mode: bool,
     pub generated_password: Option<Zeroizing<String>>,
 
     // Modal & sensitive buffers (all secret buffers wrapped in Zeroizing)
@@ -293,7 +297,7 @@ pub struct TuiApp {
     pub status_msg: String,
 
     drain_events_requested: bool,
-    browser_for_recipient_key: bool,
+    pub browser_for_recipient_key: bool,
 }
 
 impl Drop for TuiApp {
@@ -342,6 +346,7 @@ impl TuiApp {
             dec_last_verified_fp: None,
             pw_length: 32,
             pw_reveal: false,
+            pw_plain_copy_mode: false,
             generated_password: None,
             modal: ModalState::None,
             modal_error: None,
@@ -430,6 +435,97 @@ impl TuiApp {
         }
         self.generated_password = None;
         self.pw_reveal = false;
+        self.pw_plain_copy_mode = false;
+    }
+
+    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符，避免粘贴换行提前误提交半截口令或触发随机快捷键
+    pub fn handle_paste_event(&mut self, pasted: &str) {
+        let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+
+        match &self.modal {
+            ModalState::PasswordPrompt { .. } => {
+                for c in clean.chars() {
+                    push_secret_char(&mut self.password_buf, c);
+                }
+                self.modal_error = None;
+            }
+            ModalState::SymmetricPassword { focus_field } => {
+                if *focus_field == 0 {
+                    for c in clean.chars() {
+                        push_secret_char(&mut self.password_buf, c);
+                    }
+                    self.modal_error = None;
+                } else if *focus_field == 1 {
+                    for c in clean.chars() {
+                        push_secret_char(&mut self.confirm_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+            }
+            ModalState::NewKeypair { auto_generate: false, focus_field, .. } => {
+                if *focus_field == 1 {
+                    for c in clean.chars() {
+                        push_secret_char(&mut self.password_buf, c);
+                    }
+                    self.modal_error = None;
+                } else if *focus_field == 2 {
+                    for c in clean.chars() {
+                        push_secret_char(&mut self.confirm_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+            }
+            ModalState::ChangeKeyPassword { focus_field, .. } => match *focus_field {
+                0 => {
+                    for c in clean.chars() {
+                        push_secret_char(&mut self.old_password_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+                1 => {
+                    for c in clean.chars() {
+                        push_secret_char(&mut self.password_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+                2 => {
+                    for c in clean.chars() {
+                        push_secret_char(&mut self.confirm_buf, c);
+                    }
+                    self.modal_error = None;
+                }
+                _ => {}
+            },
+            ModalState::SetKeyLabel { .. } => {
+                self.label_input_buf.push_str(&clean);
+                self.modal_error = None;
+            }
+            ModalState::None => match self.active_tab {
+                ActiveTab::Encrypt => match self.enc_focus {
+                    0 => self.enc_input_path.push_str(&clean),
+                    1 => self.enc_output_path.push_str(&clean),
+                    3 => {
+                        self.enc_key_choice = self.external_recipient_choice_idx();
+                        self.enc_external_pub_path.push_str(&clean);
+                    }
+                    _ => {}
+                },
+                ActiveTab::Decrypt => match self.dec_focus {
+                    0 => {
+                        self.dec_input_path.push_str(&clean);
+                        self.update_decrypt_inspection();
+                    }
+                    1 => self.dec_output_path.push_str(&clean),
+                    3 => self.dec_signer_arg.push_str(&clean),
+                    _ => {}
+                },
+                ActiveTab::Keyring | ActiveTab::Password => {}
+            },
+            _ => {}
+        }
     }
 
     pub fn take_drain_events_flag(&mut self) -> bool {
@@ -618,6 +714,24 @@ impl TuiApp {
             return;
         }
 
+        if self.active_tab == ActiveTab::Password && self.pw_plain_copy_mode {
+            let ch = plain_char(key);
+            if key.code == KeyCode::F(2) || ch == Some('L') {
+                self.toggle_lang();
+            } else if ch == Some('c') {
+                self.clear_generated_password();
+                let msg = self
+                    .lang
+                    .pick("Cleared password buffer from memory.", "已从内存中擦除当前生成的口令。");
+                self.set_status(StatusKind::Info, msg);
+            } else if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                || matches!(ch, Some('p') | Some('P') | Some('q'))
+            {
+                self.pw_plain_copy_mode = false;
+            }
+            return;
+        }
+
         if self.active_tab == ActiveTab::Encrypt && self.enc_editing {
             self.quit_confirm_pending = false;
             self.handle_encrypt_edit_key(key);
@@ -694,7 +808,7 @@ impl TuiApp {
 
         match self.active_tab {
             ActiveTab::Keyring => self.handle_keyring_key(key),
-            ActiveTab::Encrypt => self.handle_encrypt_key(key),
+            ActiveTab::Encrypt => self.handle_encrypt_key(key, &mut pre_heavy_op),
             ActiveTab::Decrypt => self.handle_decrypt_key(key),
             ActiveTab::Password => self.handle_password_key(key),
         }
@@ -891,10 +1005,24 @@ impl TuiApp {
         show_hidden: bool,
     ) {
         let canon_dir = dir.canonicalize().unwrap_or(dir);
+        let read_err = std::fs::read_dir(&canon_dir).err();
         let entries = Self::load_directory_entries(&canon_dir, show_hidden);
         self.enc_editing = false;
         self.dec_editing = false;
-        self.modal_error = None;
+        if let Some(e) = read_err {
+            let warn = match self.lang {
+                UiLang::En => {
+                    format!("⚠️ Cannot read directory '{}': {}", canon_dir.display(), e)
+                }
+                UiLang::Zh => {
+                    format!("⚠️ 无法读取目录 '{}': {}", canon_dir.display(), e)
+                }
+            };
+            self.modal_error = Some(warn.clone());
+            self.set_status(StatusKind::Warning, warn);
+        } else {
+            self.modal_error = None;
+        }
         self.modal = ModalState::FileBrowser {
             target,
             current_dir: canon_dir,
@@ -902,6 +1030,26 @@ impl TuiApp {
             selected_idx: 0,
             show_hidden,
         };
+    }
+
+    fn classify_entry_kind(path: &Path, ft: std::fs::FileType) -> Option<(bool, u64)> {
+        if ft.is_dir() {
+            Some((true, 0))
+        } else if ft.is_file() {
+            let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            Some((false, size))
+        } else if ft.is_symlink() {
+            let meta = std::fs::metadata(path).ok()?;
+            if meta.is_dir() {
+                Some((true, 0))
+            } else if meta.is_file() {
+                Some((false, meta.len()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     }
 
     pub fn load_directory_entries(dir: &Path, show_hidden: bool) -> Vec<FileBrowserEntry> {
@@ -929,23 +1077,24 @@ impl TuiApp {
                 let Ok(ft) = item.file_type() else {
                     continue;
                 };
-                if ft.is_dir() {
-                    dirs.push(FileBrowserEntry {
-                        name,
-                        path,
-                        is_dir: true,
-                        is_parent: false,
-                        size: 0,
-                    });
-                } else if ft.is_file() {
-                    let size = item.metadata().map(|m| m.len()).unwrap_or(0);
-                    files.push(FileBrowserEntry {
-                        name,
-                        path,
-                        is_dir: false,
-                        is_parent: false,
-                        size,
-                    });
+                if let Some((is_dir, size)) = Self::classify_entry_kind(&path, ft) {
+                    if is_dir {
+                        dirs.push(FileBrowserEntry {
+                            name,
+                            path,
+                            is_dir: true,
+                            is_parent: false,
+                            size: 0,
+                        });
+                    } else {
+                        files.push(FileBrowserEntry {
+                            name,
+                            path,
+                            is_dir: false,
+                            is_parent: false,
+                            size,
+                        });
+                    }
                 }
             }
         }
@@ -1004,9 +1153,10 @@ impl TuiApp {
                 continue;
             }
             if name.starts_with(&file_prefix) {
+                let path = item.path();
                 if let Ok(ft) = item.file_type() {
-                    if ft.is_dir() || ft.is_file() {
-                        matches.push((name, ft.is_dir()));
+                    if let Some((is_dir, _)) = Self::classify_entry_kind(&path, ft) {
+                        matches.push((name, is_dir));
                     }
                 }
             }
@@ -1174,7 +1324,10 @@ impl TuiApp {
         }
     }
 
-    fn handle_encrypt_key(&mut self, key: KeyEvent) {
+    fn handle_encrypt_key<F>(&mut self, key: KeyEvent, pre_heavy_op: &mut F)
+    where
+        F: FnMut(&Self),
+    {
         const FIELD_COUNT: usize = 8;
         let total_modes = self.total_encrypt_recipient_modes();
         let ext_choice = self.external_recipient_choice_idx();
@@ -1250,7 +1403,7 @@ impl TuiApp {
                 4 if self.enc_key_choice >= 2 => self.cycle_encrypt_signing_key(true),
                 5 => self.enc_no_instructions = !self.enc_no_instructions,
                 6 => self.enc_force = !self.enc_force,
-                7 => self.trigger_encrypt_action(),
+                7 => self.trigger_encrypt_action_with_hook(pre_heavy_op),
                 _ => {}
             }
         }
@@ -1281,7 +1434,16 @@ impl TuiApp {
         }
     }
 
-    fn trigger_encrypt_action(&mut self) {
+    #[allow(dead_code)]
+    pub fn trigger_encrypt_action(&mut self) {
+        let mut noop = |_: &Self| {};
+        self.trigger_encrypt_action_with_hook(&mut noop);
+    }
+
+    fn trigger_encrypt_action_with_hook<F>(&mut self, pre_heavy_op: &mut F)
+    where
+        F: FnMut(&Self),
+    {
         let input_trimmed = self.enc_input_path.trim();
         if input_trimmed.is_empty() {
             let msg = self.lang.pick(
@@ -1292,7 +1454,11 @@ impl TuiApp {
             return;
         }
         let input_path = PathBuf::from(input_trimmed);
-        if let Err(e) = preflight_check_input_file(&input_path, "Input file not found") {
+        if let Err(e) = preflight_check_input_file_bounded(
+            &input_path,
+            MAX_IN_MEMORY_FILE_BYTES,
+            "Input file not found",
+        ) {
             self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }
@@ -1373,15 +1539,25 @@ impl TuiApp {
                     action: PasswordAction::SignAndEncrypt,
                 };
             } else {
-                match encrypt_workflow_with_existing_key_in_dir(
-                    Some(&self.keystore_dir),
-                    &input_path,
-                    &x_pub,
-                    Some(planned_out.as_path()),
-                    None,
-                    !self.enc_no_instructions,
-                    self.enc_force,
-                ) {
+                let ks_dir = self.keystore_dir.clone();
+                let write_instr = !self.enc_no_instructions;
+                let force = self.enc_force;
+                let busy_msg = self.lang.pick(
+                    "⏳ Encrypting file with recipient X25519 public key (SCFv2)...",
+                    "⏳ 正在使用接收方 X25519 公钥加密文件（SCFv2）...",
+                );
+                let enc_res = self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| {
+                    encrypt_workflow_with_existing_key_in_dir(
+                        Some(&ks_dir),
+                        &input_path,
+                        &x_pub,
+                        Some(planned_out.as_path()),
+                        None,
+                        write_instr,
+                        force,
+                    )
+                });
+                match enc_res {
                     Ok(outcome) => {
                         if !outcome.instructions_skipped && !outcome.instructions_written {
                             let msg = match self.lang {
@@ -1583,7 +1759,11 @@ impl TuiApp {
             return;
         }
         let path = Path::new(input_trimmed);
-        if let Err(e) = preflight_check_input_file(path, "Encrypted file not found") {
+        if let Err(e) = preflight_check_input_file_bounded(
+            path,
+            MAX_IN_MEMORY_CONTAINER_BYTES,
+            "Encrypted file not found",
+        ) {
             self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }
@@ -1746,19 +1926,27 @@ impl TuiApp {
     fn handle_password_key(&mut self, key: KeyEvent) {
         let ch = plain_char(key);
         if key.code == KeyCode::Left || matches!(ch, Some('h') | Some('-')) {
-            if self.pw_length > 12 {
-                self.pw_length -= 1;
-            }
+            self.pw_length = self.pw_length.saturating_sub(1).max(MIN_PASSWORD_LENGTH);
             return;
         }
         if key.code == KeyCode::Right || matches!(ch, Some('l') | Some('+') | Some('=')) {
-            if self.pw_length < 128 {
-                self.pw_length += 1;
-            }
+            self.pw_length = (self.pw_length + 1).min(MAX_PASSWORD_LENGTH);
+            return;
+        }
+        if key.code == KeyCode::PageDown || ch == Some('[') {
+            self.pw_length = self.pw_length.saturating_sub(16).max(MIN_PASSWORD_LENGTH);
+            return;
+        }
+        if key.code == KeyCode::PageUp || ch == Some(']') {
+            self.pw_length = (self.pw_length + 16).min(MAX_PASSWORD_LENGTH);
             return;
         }
         if ch == Some('v') {
             self.pw_reveal = !self.pw_reveal;
+            return;
+        }
+        if matches!(ch, Some('p') | Some('P')) && self.generated_password.is_some() {
+            self.pw_plain_copy_mode = !self.pw_plain_copy_mode;
             return;
         }
         if key.code == KeyCode::Enter || ch == Some('g') {
@@ -1914,8 +2102,12 @@ impl TuiApp {
         }
 
         if let ModalState::HelpGuide { mut scroll } = self.modal {
-            let max_scroll =
-                help_guide_lines(self.lang, &self.keystore_dir).len().saturating_sub(6) as u16;
+            let max_scroll = help_guide_lines(self.lang, &self.keystore_dir)
+                .iter()
+                .map(|l| l.width().max(1).div_ceil(56))
+                .sum::<usize>()
+                .saturating_sub(6)
+                .min(u16::MAX as usize) as u16;
             if key.code == KeyCode::F(2) || plain_char(key) == Some('L') {
                 self.toggle_lang();
                 return;
@@ -2031,10 +2223,26 @@ impl TuiApp {
             }
             ModalState::NewKeypair { for_encrypt, mut auto_generate, mut focus_field } => {
                 if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
-                    focus_field = (focus_field + 3) % 4;
+                    focus_field = if auto_generate {
+                        if focus_field == 0 {
+                            3
+                        } else {
+                            0
+                        }
+                    } else {
+                        (focus_field + 3) % 4
+                    };
                     self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
                 } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
-                    focus_field = (focus_field + 1) % 4;
+                    focus_field = if auto_generate {
+                        if focus_field == 0 {
+                            3
+                        } else {
+                            0
+                        }
+                    } else {
+                        (focus_field + 1) % 4
+                    };
                     self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
                 } else if plain_char(key) == Some(' ') && focus_field == 0 {
                     auto_generate = !auto_generate;
@@ -2075,7 +2283,9 @@ impl TuiApp {
                         focus_field = 2;
                         self.modal =
                             ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
-                    } else {
+                    } else if (auto_generate && focus_field == 3)
+                        || (!auto_generate && focus_field >= 2)
+                    {
                         self.submit_new_keypair(for_encrypt, auto_generate, pre_heavy_op);
                     }
                 } else if let Some(c) = plain_char(key) {
@@ -2231,6 +2441,44 @@ impl TuiApp {
                             show_hidden,
                         );
                     }
+                } else if ch == Some(' ')
+                    && !self.browser_for_recipient_key
+                    && matches!(
+                        target,
+                        FileBrowserTarget::EncryptOutput | FileBrowserTarget::DecryptOutput
+                    )
+                {
+                    let dir_path = entries
+                        .get(selected_idx)
+                        .filter(|e| e.is_dir && !e.is_parent)
+                        .map(|e| e.path.as_path())
+                        .unwrap_or(current_dir.as_path());
+                    let mut formatted = Self::format_selected_path(dir_path);
+                    if !formatted.ends_with('/') {
+                        formatted.push('/');
+                    }
+                    self.modal = ModalState::None;
+                    match target {
+                        FileBrowserTarget::EncryptOutput => {
+                            self.enc_output_path = formatted.clone()
+                        }
+                        FileBrowserTarget::DecryptOutput => {
+                            self.dec_output_path = formatted.clone()
+                        }
+                        _ => {}
+                    }
+                    let msg = match self.lang {
+                        UiLang::En => {
+                            format!(
+                                "Selected output directory prefix: {} (append filename)",
+                                formatted
+                            )
+                        }
+                        UiLang::Zh => {
+                            format!("已选择输出目录前缀: {}（请补充输出文件名）", formatted)
+                        }
+                    };
+                    self.set_status(StatusKind::Info, msg);
                 } else if matches!(key.code, KeyCode::Enter | KeyCode::Right) || ch == Some('l') {
                     let Some(chosen) = entries.get(selected_idx).cloned() else {
                         return;
@@ -2780,6 +3028,7 @@ impl TuiApp {
                 };
 
                 self.modal = ModalState::None;
+                let ks_dir = self.keystore_dir.clone();
                 let input_path = PathBuf::from(self.enc_input_path.trim());
                 let out_opt = self.pending_encrypt_output.take().or_else(|| {
                     if self.enc_output_path.trim().is_empty() {
@@ -2788,16 +3037,25 @@ impl TuiApp {
                         Some(PathBuf::from(self.enc_output_path.trim()))
                     }
                 });
+                let write_instr = !self.enc_no_instructions;
+                let force = self.enc_force;
+                let enc_busy_msg = self.lang.pick(
+                    "⏳ Signing & encrypting file (SCFv2)...",
+                    "⏳ 正在签名并加密文件（SCFv2）...",
+                );
+                let enc_res = self.run_with_busy_overlay(enc_busy_msg, pre_heavy_op, |_| {
+                    encrypt_workflow_with_existing_key_in_dir(
+                        Some(&ks_dir),
+                        &input_path,
+                        &x_pub,
+                        out_opt.as_deref(),
+                        Some(&sk),
+                        write_instr,
+                        force,
+                    )
+                });
 
-                match encrypt_workflow_with_existing_key_in_dir(
-                    Some(&self.keystore_dir),
-                    &input_path,
-                    &x_pub,
-                    out_opt.as_deref(),
-                    Some(&sk),
-                    !self.enc_no_instructions,
-                    self.enc_force,
-                ) {
+                match enc_res {
                     Ok(outcome) => {
                         if !outcome.instructions_skipped && !outcome.instructions_written {
                             let msg = match self.lang {
@@ -3735,5 +3993,92 @@ mod tests {
 
         app.clear_secret_buffers();
         assert!(app.password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+    }
+
+    #[test]
+    fn symlinks_paste_new_keypair_focus_busy_existing_encrypt_and_password_gen_bounds() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_tui_item9_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real_dir")).unwrap();
+        std::fs::write(dir.join("real_doc.txt"), b"symlink target").unwrap();
+        std::os::unix::fs::symlink(dir.join("real_doc.txt"), dir.join("sym_doc.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real_dir"), dir.join("sym_dir")).unwrap();
+
+        // 1. load_directory_entries and complete_path_prefix follow symlinks
+        let entries = TuiApp::load_directory_entries(&dir, false);
+        assert!(entries.iter().any(|e| e.name == "sym_doc.txt" && !e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "sym_dir" && e.is_dir));
+        let (comp_file, c1) =
+            TuiApp::complete_path_prefix(&dir.join("sym_do").to_string_lossy()).unwrap();
+        assert_eq!(c1, 1);
+        assert!(comp_file.ends_with("sym_doc.txt"));
+        let (comp_dir, c2) =
+            TuiApp::complete_path_prefix(&dir.join("sym_di").to_string_lossy()).unwrap();
+        assert_eq!(c2, 1);
+        assert!(comp_dir.ends_with("sym_dir/"));
+
+        // 2. NewKeypair with auto_generate=true skips disabled password fields 1 & 2 on Down/Tab
+        let ks = dir.join("ks");
+        let _ =
+            yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("tui-item9-pw-1234"))
+                .unwrap();
+        let mut app = TuiApp::new(ks);
+        app.modal =
+            ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 0 };
+        app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.modal,
+            ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 3 }
+        );
+        app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(
+            app.modal,
+            ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 0 }
+        );
+        app.modal = ModalState::None;
+
+        // 3. Bracketed paste strips CR/LF and populates secret / path buffers cleanly
+        app.modal = ModalState::PasswordPrompt {
+            title: "Paste".into(),
+            action: PasswordAction::DecryptSymmetricFile,
+        };
+        app.handle_paste_event("Pasted-Secret-123\r\n");
+        assert_eq!(app.password_buf.as_str(), "Pasted-Secret-123");
+        app.clear_secret_buffers();
+        app.modal = ModalState::None;
+
+        // 4. Unsigned existing-key encrypt fires busy overlay hook and requests event drain
+        app.switch_tab(ActiveTab::Encrypt);
+        app.enc_input_path = dir.join("sym_doc.txt").to_string_lossy().to_string();
+        app.enc_key_choice = 2;
+        app.enc_sign_file = false;
+        app.enc_focus = 7;
+        let mut saw_busy = false;
+        app.handle_key_event_with_hook(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            |state| {
+                if state.busy_message.is_some() {
+                    saw_busy = true;
+                }
+            },
+        );
+        assert!(saw_busy, "unsigned existing-key encryption must display busy overlay");
+        assert!(app.take_drain_events_flag());
+        app.modal = ModalState::None;
+
+        // 5. [4] Password Gen steps up past 128 (up to 1024) via PageUp/']' and supports '[p]' plain copy mode
+        app.switch_tab(ActiveTab::Password);
+        for _ in 0..10 {
+            app.handle_key_event(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        assert!(app.pw_length > 128);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert_eq!(app.generated_password.as_ref().unwrap().len(), app.pw_length);
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert!(app.pw_plain_copy_mode);
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.pw_plain_copy_mode);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,7 +6,7 @@ pub mod ui;
 use app::TuiApp;
 use crossterm::{
     cursor::Show,
-    event::{self, Event, KeyEventKind},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -40,11 +40,11 @@ impl TerminalLifecycleOps for CrosstermLifecycleOps {
     }
 
     fn enter_alt_screen(&mut self) -> io::Result<()> {
-        execute!(io::stdout(), EnterAlternateScreen)
+        execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)
     }
 
     fn leave_alt_screen_and_show_cursor(&mut self) -> io::Result<()> {
-        execute!(io::stdout(), LeaveAlternateScreen, Show)
+        execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show)
     }
 }
 
@@ -65,8 +65,8 @@ impl<O: TerminalLifecycleOps> TerminalSessionGuard<O> {
             let shared_prev = std::sync::Arc::new(prev);
             let hook_prev = std::sync::Arc::clone(&shared_prev);
             panic::set_hook(Box::new(move |panic_info| {
+                let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show);
                 let _ = disable_raw_mode();
-                let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
                 hook_prev(panic_info);
             }));
             // 保存一个在正常退出时可还原默认行为的包装钩子（避免多次进入 TUI 累积多层恢复闭包）
@@ -125,22 +125,37 @@ fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut needs_redraw = true;
     loop {
-        terminal.draw(|f| ui::render(f, app))?;
+        if needs_redraw {
+            terminal.draw(|f| ui::render(f, app))?;
+            needs_redraw = false;
+        }
 
         if event::poll(Duration::from_millis(200))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
                     app.handle_key_event_with_hook(key, |busy_state| {
                         let _ = terminal.draw(|f| ui::render(f, busy_state));
                     });
-                    // 耗时 Argon2id 完成后排空阻塞期间积压的按键，防止误关闭一次性备份口令弹窗
+                    needs_redraw = true;
+                    // 耗时密码学运算完成后排空阻塞期间积压的按键，防止误关闭一次性备份口令或结果摘要弹窗
                     if app.take_drain_events_flag() {
                         while event::poll(Duration::ZERO)? {
                             let _ = event::read()?;
                         }
                     }
                 }
+                Event::Paste(pasted) => {
+                    app.handle_paste_event(&pasted);
+                    needs_redraw = true;
+                }
+                Event::Resize(_, _) => {
+                    needs_redraw = true;
+                }
+                _ => {}
             }
         }
 

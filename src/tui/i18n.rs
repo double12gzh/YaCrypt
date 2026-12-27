@@ -44,16 +44,8 @@ impl UiLang {
         }
 
         if let Some(val) = get_env("YACRYPT_LANG") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                if let Some(lang) = parse_lang_code(trimmed) {
-                    return lang;
-                }
-                return if trimmed.to_ascii_lowercase().starts_with("zh") {
-                    UiLang::Zh
-                } else {
-                    UiLang::En
-                };
+            if let Some(lang) = parse_lang_code(&val) {
+                return lang;
             }
         }
 
@@ -160,7 +152,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
                 "     • 保密要求：✅ 已强加密，最适合跨多台电脑“只带一个文件凭密码解密”。",
                 ok_style,
             )),
-            Line::from("     • 适用模式：在 [2] Encrypt 第 3 项切换到 Symmetric Password Only 即可生成。"),
+            Line::from("     • 适用模式：在 [2] 文件加密 (Encrypt) 第 3 项切换到 纯口令对称加密 (Symmetric Password Only) 即可生成。"),
             Line::from(""),
             Line::from(Span::styled("  4. <输出>.decrypt.txt  (伴生解密备忘单 · 默认不生成)", key_style)),
             Line::from("     • 含义与用途：可选记录密钥指纹与 CLI 解密命令（不含口令或私钥）。"),
@@ -203,7 +195,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             Line::from(""),
             Line::from(Span::styled("  6. labels.tsv / ui_lang  (本地辅助索引)", key_style)),
             Line::from("     • labels.tsv (0600)：本机密钥别名备注表，严守 M-3 绝不写入任何密文或公钥包。"),
-            Line::from("     • ui_lang    (0600)：本机 TUI 界面语言偏好（zh / en），可随时删或用 Shift+L 切换。"),
+            Line::from("     • ui_lang    (0600)：本机 TUI 界面语言偏好（zh / en），可随时删或用 Shift+L / F2 切换。"),
             Line::from(""),
             Line::from(Span::styled("三、跨电脑迁移与常用命令速查", sec_style)),
             Line::from("  • 公钥模式跨电脑解密：带走 .pubenc + 整个 ~/.yacrypt/keystore（或 x25519_private）+ 口令。"),
@@ -372,6 +364,19 @@ mod tests {
             assert_eq!(UiLang::detect_initial_with_env(&real_ks, |_| None), UiLang::En);
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_yacrypt_lang_falls_back_to_locale_env() {
+        let root = temp_dir("yacrypt_i18n_fallback");
+        let missing_ks = root.join("missing_ks");
+        let env_map: HashMap<&str, &str> =
+            [("YACRYPT_LANG", "invalid_lang"), ("LANG", "zh_CN.UTF-8")].into_iter().collect();
+        assert_eq!(
+            UiLang::detect_initial_with_env(&missing_ks, |k| env_map.get(k).map(|v| (*v).into())),
+            UiLang::Zh
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

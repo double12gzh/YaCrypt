@@ -1,4 +1,5 @@
 /// 密码生成模块
+use crate::constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH};
 use crate::error::CryptError;
 use chacha20poly1305::aead::OsRng;
 use rand::RngCore;
@@ -8,10 +9,13 @@ use zeroize::{Zeroize, Zeroizing};
 const PASSWORD_CHARSET: &[u8] =
     b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_=+";
 
-/// 生成指定字符长度的强密码（使用拒绝采样保证均匀分布，返回 Zeroizing<String>）
+/// 生成指定字符长度的强密码（使用拒绝采样保证均匀分布，长度范围与系统口令上下限 `12..=1024` 严格一致，返回 Zeroizing<String>）
 pub fn generate_strong_password(length: usize) -> Result<Zeroizing<String>, CryptError> {
-    if length == 0 || length > 4096 {
-        return Err(CryptError::Key("password length must be between 1 and 4096".into()));
+    if !(MIN_PASSWORD_LENGTH..=MAX_PASSWORD_LENGTH).contains(&length) {
+        return Err(CryptError::Key(format!(
+            "password length must be between {} and {}",
+            MIN_PASSWORD_LENGTH, MAX_PASSWORD_LENGTH
+        )));
     }
 
     let charset_len = PASSWORD_CHARSET.len();
@@ -56,10 +60,14 @@ mod tests {
     #[test]
     fn password_rejects_zero_length() {
         assert!(generate_strong_password(0).is_err());
+        assert!(generate_strong_password(11).is_err());
+        assert_eq!(generate_strong_password(12).unwrap().len(), 12);
     }
 
     #[test]
     fn password_rejects_excessive_length() {
+        assert_eq!(generate_strong_password(1024).unwrap().len(), 1024);
+        assert!(generate_strong_password(1025).is_err());
         assert!(generate_strong_password(4097).is_err());
     }
 }

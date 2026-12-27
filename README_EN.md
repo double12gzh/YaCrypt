@@ -54,7 +54,7 @@ Includes 4 integrated views and global shortcuts (switch views with `1`-`4` or `
 - **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty), `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
 - **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv2`)**; fresh `.pubenc` (`SCFv2`) ciphertexts conceal Ed25519 signatures inside AEAD, and both `.pubenc` (`SCFv2`) and `.enc` (`SGPGv2`) apply length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
 - **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv2`) or `.enc` (`SGPGv2`) headers without a password as you type or select via `f` / `Ctrl+O`, cross-references local `keystore/` and pins explicit signer trust anchors (never blindly trusting unauthenticated headers to alter key selection), enforces signature verification by default for `.pubenc` prior to writing output, and displays a centered completion & verification summary dialog.
-- **`[4] Password Gen`**: Adjust password length in real time (`←` / `→`), press `Enter` / `g` to generate rejection-sampled high-entropy passwords without modulo bias (`v` to toggle mask, `c` to wipe memory).
+- **`[4] Password Gen`**: Adjust password length in real time (`12..=1024`, `←` / `→` ±1, `[` / `]` or `PgDn` / `PgUp` ±16), press `Enter` / `g` to generate rejection-sampled high-entropy passwords without modulo bias (`v` to toggle mask, `p` for borderless plain-text copy view, `c` to wipe memory).
 
 ---
 
@@ -139,11 +139,11 @@ yacrypt encrypt <file> -c [--output <out.enc>] [--force]
 
 ### 3. `decrypt` — Decrypt a File (Recommended)
 
-Decrypt hybrid public-key encrypted file (`.pubenc`: `SCFv2` format; requires valid Ed25519 signature by default unless `--allow-unsigned` is passed; `--private-key` or its value may be omitted on an interactive TTY to select from your keyring; `--require-signature` is the default for `.pubenc` and explicitly rejects unsigned `.enc` symmetric files):
+Decrypt hybrid public-key encrypted file (`.pubenc`: `SCFv2` format; requires valid Ed25519 signature by default unless `--allow-unsigned` is passed; `--private-key` may be omitted on an interactive TTY to select from your keyring; `--require-signature` is the default for `.pubenc` and explicitly rejects unsigned `.enc` symmetric files):
 
 ```bash
 yacrypt decrypt <file.pubenc> \
-    [--private-key [x25519_private_*.asc.enc | label | fp_prefix]] \
+    [--private-key <x25519_private_*.asc.enc | label | fp_prefix>] \
     [--signer <64-hex-fingerprint | label | public_<fp>.asc>] \
     [--require-signature] \
     [--allow-unsigned] \
@@ -234,7 +234,7 @@ yacrypt change-key-password [key]
 yacrypt gen-password [--length 32]
 ```
 
-Generate a random password of specified length (default 32 characters) using rejection sampling to eliminate modulo bias.
+Generate a random password of specified length (`12..=1024`, default 32 characters) using rejection sampling to eliminate modulo bias.
 
 ### 12. `encrypt-file-with-key` — Encrypt with Existing Public Key
 
