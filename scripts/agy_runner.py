@@ -23,8 +23,13 @@ def supervisor_supported():
 
 
 def supervisor_candidates():
-    # Known local installations only; never install or change the user's shell.
-    return [shutil.which('python3'), '/opt/homebrew/bin/python3', '/usr/local/bin/python3']
+    # Traverse all PATH entries plus standard local installations; never install or change user shell config.
+    from_path = [str(Path(d) / 'python3') for d in os.get_exec_path() if d]
+    fallbacks = os.environ.get(
+        'YACRYPT_PYTHON_FALLBACKS',
+        os.pathsep.join(('/opt/homebrew/bin/python3', '/usr/local/bin/python3')),
+    )
+    return [*from_path, *[p for p in fallbacks.split(os.pathsep) if p]]
 
 
 def ensure_supervisor_python():

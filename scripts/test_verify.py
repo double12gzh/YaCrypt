@@ -153,6 +153,51 @@ fi
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("user-hook", hook.read_text())
 
+    def test_verify_discovers_waitid_python_behind_incompatible_path_entry(self):
+        capable_py = "/opt/homebrew/bin/python3" if os.access("/opt/homebrew/bin/python3", os.X_OK) else sys.executable
+        probe = subprocess.run(
+            [capable_py, "-I", "-c", "import os,sys; sys.exit(0 if hasattr(os,'waitid') and hasattr(os,'WNOWAIT') else 1)"]
+        )
+        self.assertEqual(probe.returncode, 0, "Test host must have at least one waitid-capable Python")
+
+        bad_dir = Path(self.temp.name) / "bad-py"
+        good_dir = Path(self.temp.name) / "good-py"
+        tools_dir = Path(self.temp.name) / "unix-tools"
+        bad_dir.mkdir()
+        good_dir.mkdir()
+        tools_dir.mkdir()
+
+        bad_py = bad_dir / "python3"
+        bad_py.write_text("#!/usr/bin/env bash\necho 'incompatible python3 invoked' >&2\nexit 1\n")
+        bad_py.chmod(0o755)
+        (good_dir / "python3").symlink_to(capable_py)
+
+        # Nested subprocesses inside the test stage must also inherit the capable python3,
+        # while self.bin/cargo must remain unshadowed at the front of PATH.
+        (self.root / "scripts/test_agentctl.py").write_text(
+            "import os, subprocess\n"
+            "assert hasattr(os, 'waitid') and hasattr(os, 'WNOWAIT')\n"
+            "subprocess.run(['python3', '-c', 'import os; assert hasattr(os, \"waitid\")'], check=True)\n"
+        )
+
+        self.env["YACRYPT_PYTHON_FALLBACKS"] = ""
+        self.env["PATH"] = os.pathsep.join([str(self.bin), str(bad_dir), str(good_dir), os.environ["PATH"]])
+        ok = self.gate()
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("VERIFY PASS", ok.stdout)
+
+        # When no waitid-capable python3 exists anywhere in PATH or fallbacks, verify.sh fails closed cleanly.
+        for util in ("bash", "env", "dirname", "pwd", "mktemp", "ln", "rm", "printf"):
+            found = shutil.which(util)
+            if found:
+                (tools_dir / util).symlink_to(found)
+        self.env["PATH"] = os.pathsep.join([str(self.bin), str(bad_dir), str(tools_dir)])
+        failed = self.gate()
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        self.assertIn("waitid", failed.stdout)
+        self.assertNotIn("VERIFY PASS", failed.stdout)
+
 
 if __name__ == "__main__":
+    import sys
     unittest.main(verbosity=2)

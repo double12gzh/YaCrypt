@@ -108,5 +108,25 @@ class BootstrapTests(unittest.TestCase):
             launch.assert_not_called()
             self.assertEqual(os.environ['PATH'],'/original/bin')
 
+    def test_supervisor_candidates_traverses_full_path_and_fallbacks(self):
+        import agy_runner
+        with patch.dict(
+            os.environ,
+            {
+                'PATH': os.pathsep.join(['/first/conda/bin', '/second/pyenv/bin', '/third/usr/bin']),
+                'YACRYPT_PYTHON_FALLBACKS': '/opt/custom/bin/python3',
+            },
+        ):
+            got = agy_runner.supervisor_candidates()
+            self.assertEqual(
+                got,
+                [
+                    '/first/conda/bin/python3',
+                    '/second/pyenv/bin/python3',
+                    '/third/usr/bin/python3',
+                    '/opt/custom/bin/python3',
+                ],
+            )
+
 
 if __name__=='__main__':unittest.main(verbosity=2)
