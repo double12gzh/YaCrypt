@@ -161,3 +161,416 @@ fn invariant_unsigned_pubenc_decrypt_fails_closed_when_signature_required() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn invariant_retired_scfv1_and_sgpgv1_file_containers_fail_closed() {
+    use yacrypt_core::{
+        crypto::{derive_key, encrypt_with_aad, pack_encrypted_blob, unpack_pubenc_v2_blob},
+        file_ops::decrypt_file_symmetric,
+        workflow::{inspect_file, inspect_pubenc_file},
+    };
+
+    let dir = temp_test_dir("retired_v1");
+    let ks = dir.join("keystore");
+    let pw = "Strong-Retired-Invariant-1234";
+    let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+    // 1. SCFv1 magic MUST be rejected across unpack, inspect, and decrypt with zero bytes written
+    let mut scfv1 = Vec::from(&b"SCFv1\x00"[..]);
+    scfv1.extend_from_slice(&[0x11u8; 32 + 24]);
+    scfv1.extend_from_slice(&0u16.to_be_bytes());
+    scfv1.extend_from_slice(&32u64.to_be_bytes());
+    scfv1.extend_from_slice(&[0x22u8; 32]);
+    let scfv1_path = dir.join("retired.pubenc");
+    let scfv1_out = dir.join("scfv1_must_not_exist.bin");
+    fs::write(&scfv1_path, &scfv1).unwrap();
+
+    assert!(unpack_pubenc_v2_blob(&scfv1).is_err());
+    assert!(inspect_file(&scfv1_path).is_err());
+    assert!(inspect_pubenc_file(&scfv1_path).is_err());
+    assert!(decrypt_workflow_with_password_in_dir(
+        &ks,
+        &scfv1_path,
+        &keys.x25519_enc_path,
+        pw,
+        Some(&scfv1_out),
+        None,
+        false,
+        false,
+    )
+    .is_err());
+    assert!(!scfv1_out.exists());
+
+    // 2. Unpadded SGPGv1 (type=file) MUST be rejected across inspect and symmetric decrypt
+    let salt = [0x33u8; 16];
+    let nonce = [0x44u8; 24];
+    let key = derive_key(pw, &salt, 256, 1, 1).unwrap();
+    let ct = encrypt_with_aad(&key, &nonce, b"legacy unpadded file", b"type=file").unwrap();
+    let sgpgv1_file = pack_encrypted_blob(256, 1, 1, &salt, &nonce, b"type=file", &ct).unwrap();
+    let sgpgv1_path = dir.join("retired.enc");
+    let sgpgv1_out = dir.join("sgpgv1_must_not_exist.bin");
+    fs::write(&sgpgv1_path, &sgpgv1_file).unwrap();
+
+    assert!(inspect_file(&sgpgv1_path).is_err());
+    assert!(decrypt_file_symmetric(&sgpgv1_path, pw, Some(&sgpgv1_out), false).is_err());
+    assert!(!sgpgv1_out.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invariant_argon2_hard_caps_and_oversized_cost_rejected_before_oom() {
+    use yacrypt_core::{
+        constants::{
+            MAX_ARGON_M_COST_KIB, MAX_ARGON_P_COST, MAX_ARGON_T_COST, MIN_ARGON_M_COST_KIB,
+        },
+        crypto::pack_encrypted_blob_v2,
+        file_ops::decrypt_file_symmetric,
+    };
+
+    const {
+        assert!(MIN_ARGON_M_COST_KIB >= 256);
+        assert!(MAX_ARGON_M_COST_KIB <= 256 * 1024);
+        assert!(MAX_ARGON_T_COST <= 16);
+        assert!(MAX_ARGON_P_COST <= 16);
+    }
+
+    let dir = temp_test_dir("argon_caps");
+    let malicious_blob = pack_encrypted_blob_v2(
+        MAX_ARGON_M_COST_KIB + 1024,
+        2,
+        1,
+        &[0xAAu8; 16],
+        &[0xBBu8; 24],
+        b"type=file|v=2",
+        &[0xCCu8; 64],
+    )
+    .unwrap();
+    let mal_path = dir.join("oom_attempt.enc");
+    let mal_out = dir.join("oom_out.bin");
+    fs::write(&mal_path, &malicious_blob).unwrap();
+
+    let res = decrypt_file_symmetric(&mal_path, "Strong-Argon-Cap-Pass-12", Some(&mal_out), false);
+    assert!(res.is_err(), "oversized Argon2 m_cost blob must be rejected before derivation");
+    assert!(!mal_out.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invariant_aad_exact_minimal_keysets_domain_separation_and_randomized_padding() {
+    use std::collections::HashSet;
+    use yacrypt_core::{
+        crypto::{unpack_encrypted_blob, unpack_encrypted_blob_any, unpack_pubenc_v2_blob},
+        file_ops::decrypt_file_symmetric,
+        keystore::load_signing_key_with_password,
+        utils::parse_aad_map,
+        workflow::encrypt_workflow_with_existing_key,
+    };
+
+    let dir = temp_test_dir("aad_pad");
+    let ks = dir.join("keystore");
+    let pw = "Strong-Aad-Pad-Pass-1234";
+    let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+    // 1. Keystore SGPGv1 backups bind ONLY {"fp", "type"}
+    for (path, expected_type) in [(&keys.enc_path, "ed25519"), (&keys.x25519_enc_path, "x25519")] {
+        let raw = fs::read(path).unwrap();
+        let parsed = unpack_encrypted_blob(&raw).unwrap();
+        let map = parse_aad_map(&parsed.aad).unwrap();
+        let keys_vec: Vec<&str> = map.keys().map(String::as_str).collect();
+        assert_eq!(keys_vec, vec!["fp", "type"]);
+        assert_eq!(map.get("type").map(String::as_str), Some(expected_type));
+        assert_eq!(map.get("fp").map(String::as_str), Some(keys.fingerprint.as_str()));
+    }
+
+    // 2. Existing-key encrypt workflow also defaults to anonymous SCFv2, skips .decrypt.txt, and exposes ONLY {"ephemeral_pub", "v"} in AAD
+    let large_input = dir.join("sensitive_dataset_2026.tar");
+    fs::write(&large_input, vec![0x5Au8; 2048]).unwrap();
+    let existing_out =
+        encrypt_workflow_with_existing_key(&large_input, &keys.x25519_pub_path, None, None, false)
+            .unwrap();
+    assert_is_16_hex_with_ext(&existing_out.encrypted_file, "pubenc");
+    assert!(!existing_out.instructions_written);
+    assert!(existing_out.instructions_skipped);
+    assert!(!existing_out.instructions_file.exists());
+
+    let pub_raw = fs::read(&existing_out.encrypted_file).unwrap();
+    let pub_unpacked = unpack_pubenc_v2_blob(&pub_raw).unwrap();
+    let pub_aad = parse_aad_map(&pub_unpacked.aad).unwrap();
+    let pub_keys: Vec<&str> = pub_aad.keys().map(String::as_str).collect();
+    assert_eq!(pub_keys, vec!["ephemeral_pub", "v"]);
+    assert_eq!(pub_aad.get("v").map(String::as_str), Some("2"));
+
+    // 3. SGPGv2 symmetric file exposes ONLY {"type", "v"} and randomized padding varies ciphertext length
+    let mut observed_sizes = HashSet::new();
+    let mut sample_sym = None;
+    for _ in 0..16 {
+        let sym_path = encrypt_file_symmetric(&large_input, pw, None, false).unwrap();
+        let raw = fs::read(&sym_path).unwrap();
+        assert!(raw.len() >= 2048 + PADDING_MIN_JITTER_BYTES);
+        observed_sizes.insert(raw.len());
+        if sample_sym.is_none() {
+            sample_sym = Some((sym_path, raw));
+        }
+    }
+    assert!(
+        observed_sizes.len() > 1,
+        "randomized jitter + Padme padding must vary ciphertext sizes across runs: {:?}",
+        observed_sizes
+    );
+    let (sym_path, sym_raw) = sample_sym.unwrap();
+    let sym_unpacked = unpack_encrypted_blob_any(&sym_raw).unwrap();
+    let sym_aad = parse_aad_map(&sym_unpacked.blob.aad).unwrap();
+    let sym_keys: Vec<&str> = sym_aad.keys().map(String::as_str).collect();
+    assert_eq!(sym_keys, vec!["type", "v"]);
+
+    // 4. Cross-domain confusion MUST fail closed in both directions
+    assert!(load_signing_key_with_password(&sym_path, pw).is_err());
+    assert!(decrypt_file_symmetric(&keys.enc_path, pw, Some(&dir.join("bad.bin")), false).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    use yacrypt_core::keystore::{decrypt_backup_with_password, set_key_label};
+
+    let dir = temp_test_dir("perms_cli");
+    let ks = dir.join("keystore");
+    let pw = "Strong-Perms-Cli-Pass-1234";
+    let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+    set_key_label(&ks, &keys.fingerprint, Some("redline")).unwrap();
+
+    // 1. Keystore dir is 0700; private backups, labels.tsv, exported DER, encrypted & decrypted files are all 0600
+    assert_eq!(fs::metadata(&ks).unwrap().permissions().mode() & 0o777, 0o700);
+    for secret_file in [&keys.enc_path, &keys.x25519_enc_path, &ks.join("labels.tsv")] {
+        assert_eq!(
+            fs::metadata(secret_file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "expected 0600 on {:?}",
+            secret_file
+        );
+    }
+    let der_out = dir.join("exported_ed25519.der");
+    decrypt_backup_with_password(&keys.enc_path, pw, Some(&der_out), false).unwrap();
+    assert_eq!(fs::metadata(&der_out).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let plain_in = dir.join("origin.txt");
+    fs::write(&plain_in, b"verified plaintext payload").unwrap();
+    let signed_outcome =
+        encrypt_workflow_with_new_keys(&ks, &plain_in, Some(pw), None, false).unwrap();
+    assert_eq!(
+        fs::metadata(&signed_outcome.encrypted_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let restored = dir.join("restored.txt");
+    decrypt_workflow_with_password_in_dir(
+        &ks,
+        &signed_outcome.encrypted_file,
+        &signed_outcome.keys.x25519_enc_path,
+        pw,
+        Some(&restored),
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(fs::metadata(&restored).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // 2. Verify-Before-Write under force=true: failed signature/trust-anchor check MUST NOT clobber existing output file!
+    let precious_target = dir.join("precious_existing.txt");
+    fs::write(&precious_target, b"PRECIOUS_EXISTING_CONTENT_DO_NOT_TRUNCATE").unwrap();
+    let unsigned_pubenc =
+        encrypt_file_with_key(&plain_in, &keys.x25519_pub_path, None, None, false).unwrap();
+    let err_force_unsigned = decrypt_workflow_with_password_in_dir(
+        &ks,
+        &unsigned_pubenc,
+        &keys.x25519_enc_path,
+        pw,
+        Some(&precious_target),
+        None,
+        true,
+        true, // force = true!
+    );
+    assert!(err_force_unsigned.is_err());
+    assert_eq!(
+        fs::read(&precious_target).unwrap(),
+        b"PRECIOUS_EXISTING_CONTENT_DO_NOT_TRUNCATE",
+        "Verify-Before-Write violated: failed signature check under force=true modified existing target!"
+    );
+
+    let wrong_anchor_err = decrypt_workflow_with_password_in_dir(
+        &ks,
+        &signed_outcome.encrypted_file,
+        &signed_outcome.keys.x25519_enc_path,
+        pw,
+        Some(&precious_target),
+        Some(&keys.fingerprint), // signed by signed_outcome.keys, NOT keys!
+        true,
+        true, // force = true!
+    );
+    assert!(wrong_anchor_err.is_err());
+    assert_eq!(
+        fs::read(&precious_target).unwrap(),
+        b"PRECIOUS_EXISTING_CONTENT_DO_NOT_TRUNCATE",
+        "Verify-Before-Write violated: untrusted signer under force=true modified existing target!"
+    );
+
+    // 3. CLI binary red-lines: gen-keypair rejects positional identity args (name/email),
+    //    encrypt-file-with-key defaults to anonymous SCFv2 without .decrypt.txt
+    let bin = env!("CARGO_BIN_EXE_yacrypt");
+    let home = dir.join("cli_home");
+    fs::create_dir_all(&home).unwrap();
+
+    let reject_identity = Command::new(bin)
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args(["gen-keypair", "Alice", "alice@example.com"])
+        .output()
+        .unwrap();
+    assert!(
+        !reject_identity.status.success(),
+        "CLI gen-keypair must permanently reject positional name/email arguments"
+    );
+
+    let cli_work = dir.join("cli_work");
+    fs::create_dir_all(&cli_work).unwrap();
+    let cli_in = cli_work.join("secret_blueprint.pdf");
+    fs::write(&cli_in, b"cli default privacy check").unwrap();
+    let cli_enc = Command::new(bin)
+        .current_dir(&cli_work)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args([
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt-file-with-key",
+            "--input",
+            cli_in.to_str().unwrap(),
+            "--public-key",
+            "redline",
+        ])
+        .output()
+        .unwrap();
+    assert!(cli_enc.status.success(), "stderr: {}", String::from_utf8_lossy(&cli_enc.stderr));
+    let produced: Vec<PathBuf> = fs::read_dir(&cli_work)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p != &cli_in)
+        .collect();
+    assert_eq!(
+        produced.len(),
+        1,
+        "CLI encrypt must not emit companion .decrypt.txt by default: {:?}",
+        produced
+    );
+    assert_is_16_hex_with_ext(&produced[0], "pubenc");
+
+    // 4. Real CLI `yacrypt decrypt` MUST enforce Ed25519 signature verification by default (without --allow-unsigned)
+    //    and preserve an existing --force output target on verification failure
+    #[cfg(unix)]
+    {
+        use std::io::{Read, Write};
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        let slave_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let slave_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let slave_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(&cli_work)
+            .env("HOME", &home)
+            .env_remove("YACRYPT_KEYSTORE")
+            .args([
+                "--keystore-dir",
+                ks.to_str().unwrap(),
+                "decrypt",
+                produced[0].to_str().unwrap(),
+                "--private-key",
+                "redline",
+                "--force",
+                "-o",
+                precious_target.to_str().unwrap(),
+            ])
+            .stdin(slave_in)
+            .stdout(slave_out)
+            .stderr(slave_err);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        unsafe {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let mut transcript = String::new();
+        let mut sent_pw = false;
+        let mut buf = [0u8; 1024];
+        let start = std::time::Instant::now();
+        loop {
+            if start.elapsed() > std::time::Duration::from_secs(20) {
+                let _ = child.kill();
+                panic!("CLI decrypt PTY timed out; transcript:\n{}", transcript);
+            }
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if !sent_pw && transcript.contains("Enter private key password") {
+                        let _ = master.write_all(format!("{}\n", pw).as_bytes());
+                        let _ = master.flush();
+                        sent_pw = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        while let Ok(n) = master.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            !status.success(),
+            "CLI decrypt must reject unsigned .pubenc by default! transcript:\n{}",
+            transcript
+        );
+        assert!(transcript.contains("no embedded signature"));
+        assert_eq!(
+            fs::read(&precious_target).unwrap(),
+            b"PRECIOUS_EXISTING_CONTENT_DO_NOT_TRUNCATE"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
