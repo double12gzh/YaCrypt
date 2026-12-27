@@ -12,7 +12,7 @@ TUI 的 [app/](../../src/tui/app/mod.rs)（按 `types`/`keyring`/`browser`/`encr
 [i18n.rs](../../src/tui/i18n.rs) 提供双语（`UiLang::{En, Zh}`）支持与内置文件指南：`TuiApp::new` 固定默认 `En` 保证测试确定性，
 真实终端入口通过 `detect_initial` 按 `<keystore_dir>/ui_lang`（非阻塞普通文件校验）>`YACRYPT_LANG`>`LC_ALL`/`LC_MESSAGES`/`LANG` 识别语言，
 运行中可通过 `Shift+L` 或 `F2` 实时切换中英文，并在 `keystore_dir` 已存在时按 `0600` 写入 `<keystore_dir>/ui_lang`（绝不擅自建空目录）；
-[ui.rs](../../src/tui/ui.rs) 负责无副作用绘制，TestBackend 测试覆盖无头渲染：
+[ui/](../../src/tui/ui/mod.rs)（按 `tabs`/`modals` 拆分子模块）负责无副作用绘制，TestBackend 测试覆盖无头渲染：
 - 字符输入过滤 `CONTROL` / `ALT` / `SUPER` / `META` 修饰键，支持 `Ctrl+U` 清空/清零、`Ctrl+H` 退格，口令长度校验与掩码统一按 `.chars().count()` 计数；
 - 对称加密采用 `SymmetricPassword` 双框确认；自动生成 64 字符备份口令采用已保存复选确认锁、最小宽度保障单行展示、展示用途说明及本次加密输出路径提示、提供 `[p]` 无边框自动换行复制视图，确认关闭并清零秘密缓冲后自动衔接展示 `OperationSummary`；
 - 加解密完成后均展示居中 `OperationSummary` 结果摘要弹窗（含自动口令新密钥加密关闭备份弹窗后的自动衔接），直观展示模式、产物路径、签名/指纹与跨电脑注意事项，并可直接按 `?` 进入说明指南；
