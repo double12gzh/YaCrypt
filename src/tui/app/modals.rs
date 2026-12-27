@@ -332,6 +332,44 @@ impl TuiApp {
         }
     }
 
+    fn step_new_keypair_focus(auto_generate: bool, focus_field: usize, forward: bool) -> usize {
+        if auto_generate {
+            if focus_field == 0 {
+                3
+            } else {
+                0
+            }
+        } else if forward {
+            (focus_field + 1) % 4
+        } else {
+            (focus_field + 3) % 4
+        }
+    }
+
+    fn toggle_new_keypair_auto_generate(&mut self, auto_generate: &mut bool) {
+        *auto_generate = !*auto_generate;
+        if *auto_generate {
+            reset_secret_buffer(&mut self.password_buf);
+            reset_secret_buffer(&mut self.confirm_buf);
+        }
+        self.modal_error = None;
+    }
+
+    fn active_new_keypair_secret_buf(
+        &mut self,
+        auto_generate: bool,
+        focus_field: usize,
+    ) -> Option<&mut zeroize::Zeroizing<String>> {
+        if auto_generate {
+            return None;
+        }
+        match focus_field {
+            1 => Some(&mut self.password_buf),
+            2 => Some(&mut self.confirm_buf),
+            _ => None,
+        }
+    }
+
     fn handle_new_keypair_modal<F>(
         &mut self,
         key: KeyEvent,
@@ -343,60 +381,27 @@ impl TuiApp {
         F: FnMut(&Self),
     {
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
-            focus_field = if auto_generate {
-                if focus_field == 0 {
-                    3
-                } else {
-                    0
-                }
-            } else {
-                (focus_field + 3) % 4
-            };
+            focus_field = Self::step_new_keypair_focus(auto_generate, focus_field, false);
             self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
-            focus_field = if auto_generate {
-                if focus_field == 0 {
-                    3
-                } else {
-                    0
-                }
-            } else {
-                (focus_field + 1) % 4
-            };
+            focus_field = Self::step_new_keypair_focus(auto_generate, focus_field, true);
             self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
         } else if plain_char(key) == Some(' ') && focus_field == 0 {
-            auto_generate = !auto_generate;
-            if auto_generate {
-                reset_secret_buffer(&mut self.password_buf);
-                reset_secret_buffer(&mut self.confirm_buf);
-            }
-            self.modal_error = None;
+            self.toggle_new_keypair_auto_generate(&mut auto_generate);
             self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
         } else if is_clear_line_key(key) {
-            if !auto_generate {
-                if focus_field == 1 {
-                    reset_secret_buffer(&mut self.password_buf);
-                } else if focus_field == 2 {
-                    reset_secret_buffer(&mut self.confirm_buf);
-                }
+            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
+                reset_secret_buffer(buf);
             }
             self.modal_error = None;
         } else if is_backspace_key(key) {
-            if !auto_generate {
-                if focus_field == 1 {
-                    pop_secret_char(&mut self.password_buf);
-                } else if focus_field == 2 {
-                    pop_secret_char(&mut self.confirm_buf);
-                }
+            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
+                pop_secret_char(buf);
             }
             self.modal_error = None;
         } else if key.code == KeyCode::Enter {
             if focus_field == 0 {
-                auto_generate = !auto_generate;
-                if auto_generate {
-                    reset_secret_buffer(&mut self.password_buf);
-                    reset_secret_buffer(&mut self.confirm_buf);
-                }
+                self.toggle_new_keypair_auto_generate(&mut auto_generate);
                 self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
             } else if !auto_generate && focus_field == 1 {
                 focus_field = 2;
@@ -405,14 +410,9 @@ impl TuiApp {
                 self.submit_new_keypair(for_encrypt, auto_generate, pre_heavy_op);
             }
         } else if let Some(c) = plain_char(key) {
-            if !auto_generate {
-                if focus_field == 1 {
-                    push_secret_char(&mut self.password_buf, c);
-                    self.modal_error = None;
-                } else if focus_field == 2 {
-                    push_secret_char(&mut self.confirm_buf, c);
-                    self.modal_error = None;
-                }
+            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
+                push_secret_char(buf, c);
+                self.modal_error = None;
             }
         }
     }

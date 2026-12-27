@@ -25,6 +25,8 @@ use yacrypt_core::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+// TuiApp 是 4 个标签页的顶层视图模型，其公共 bool 开关直接受 tests/security_invariants.rs 红线契约断言保护
+#[allow(clippy::struct_excessive_bools)]
 pub struct TuiApp {
     pub keystore_dir: PathBuf,
     pub lang: UiLang,

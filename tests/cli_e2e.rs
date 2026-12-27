@@ -325,6 +325,7 @@ fn run_with_pty(
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)] // 连续 PTY 端到端场景复用单密钥库夹具，避免重复 Argon2id 耗时
 fn cli_full_interactive_workflow_and_attack_pocs() {
     use chacha20poly1305::{
         aead::{Aead, KeyInit},
@@ -868,6 +869,7 @@ fn cli_inspect_key_list_and_symmetric_mode() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)] // 连续 CLI 护栏场景复用单密钥库夹具，避免重复 Argon2id 耗时
 fn cli_phase0_to_phase3_guardrails_bundles_password_rotation_and_completions() {
     let dir = std::env::temp_dir().join(format!("yacrypt_phase0_3_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1177,6 +1179,7 @@ fn cli_phase0_to_phase3_guardrails_bundles_password_rotation_and_completions() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)] // 连续交互选钥与安全回归场景复用单密钥库夹具，避免重复 Argon2id 耗时
 fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
     let dir = std::env::temp_dir().join(format!("yacrypt_picker_sec_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

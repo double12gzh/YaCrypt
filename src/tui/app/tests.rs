@@ -142,6 +142,7 @@ fn symmetric_dual_box_and_unedited_path_quit_guard_and_preflight_conflict() {
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)] // 多步骤 TUI 状态机断言复用单套密钥夹具以控制 Argon2id 测试耗时
 fn peer_key_decoupling_h1_safe_anchor_and_stale_badge_clearing() {
     let dir = std::env::temp_dir().join(format!("yacrypt_tui_peer_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -391,6 +392,7 @@ fn refresh_keyring_preserves_selections_and_symmetric_rejects_explicit_signer_an
 }
 
 #[test]
+#[allow(clippy::cognitive_complexity)] // 多步骤 TUI 状态机断言复用单套密钥夹具以控制 Argon2id 测试耗时
 fn operation_summary_and_help_guide_across_encrypt_decrypt_flows() {
     let dir = std::env::temp_dir().join(format!("yacrypt_tui_summary_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

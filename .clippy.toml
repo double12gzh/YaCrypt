@@ -1,6 +1,6 @@
 # 复杂度阈值
-# cognitive-complexity-threshold = 25
-# type-complexity-threshold = 100
+cognitive-complexity-threshold = 25
+type-complexity-threshold = 250
 
 # 其他阈值
 too-many-arguments-threshold = 10

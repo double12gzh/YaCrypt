@@ -1070,6 +1070,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)] // 连续多步骤端到端断言复用单次 Argon2id 密钥夹具
     fn full_workflow_and_inspect_file_roundtrip() {
         let dir = std::env::temp_dir().join(format!("yacrypt_wf_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1249,8 +1250,25 @@ mod tests {
         assert!(no_instr_out.instructions_skipped);
         assert!(!dir.join("no_instr_cipher.decrypt.txt").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)] // 连续多步骤安全拒绝断言复用单次 Argon2id 密钥夹具
+    fn workflow_rejects_retired_scfv1_retargeted_sig_wrong_anchor_and_non_regular_files() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_wf_sec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ks_dir = dir.join("keystore");
+        let input = dir.join("doc.txt");
+        std::fs::write(&input, b"workflow payload").unwrap();
+
+        let pw = "workflow-pass-1234";
+        let keys = crate::keystore::generate_and_store_keys_in_dir(&ks_dir, Some(pw)).unwrap();
+
         // Retired SCFv1 containers MUST be rejected fail-closed by inspect_file, inspect_pubenc_file, and decrypt_workflow
-        let xpub_b64 = std::fs::read_to_string(&enc_out.keys.x25519_pub_path).unwrap();
+        let xpub_b64 = std::fs::read_to_string(&keys.x25519_pub_path).unwrap();
         let xpub_bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
             .decode(xpub_b64.trim())
             .unwrap()
@@ -1283,7 +1301,7 @@ mod tests {
         let err_v1_dec = decrypt_workflow_with_password_in_dir(
             &ks_dir,
             &legacy_v1_path,
-            &enc_out.keys.x25519_enc_path,
+            &keys.x25519_enc_path,
             pw,
             Some(&legacy_v1_dec),
             None,
@@ -1344,7 +1362,7 @@ mod tests {
         let err_retarget = decrypt_workflow_with_password_in_dir(
             &ks_dir,
             &forged_path,
-            &enc_out.keys.x25519_enc_path,
+            &keys.x25519_enc_path,
             pw,
             Some(&forged_out),
             Some(&attacker_keys.fingerprint),
@@ -1360,7 +1378,7 @@ mod tests {
         let cross_out = dir.join("cross_out.txt");
         crate::file_ops::encrypt_file_with_key_in_dir(
             &input,
-            &enc_out.keys.x25519_pub_path,
+            &keys.x25519_pub_path,
             Some(&cross_path),
             Some(&attacker_sk),
             false,
@@ -1370,7 +1388,7 @@ mod tests {
         let err_trust = decrypt_workflow_with_password_in_dir(
             &ks_dir,
             &cross_path,
-            &enc_out.keys.x25519_enc_path,
+            &keys.x25519_enc_path,
             pw,
             Some(&cross_out),
             None,
@@ -1384,7 +1402,7 @@ mod tests {
         let ok_cross = decrypt_workflow_with_password_in_dir(
             &ks_dir,
             &cross_path,
-            &enc_out.keys.x25519_enc_path,
+            &keys.x25519_enc_path,
             pw,
             Some(&cross_out),
             Some(&attacker_keys.fingerprint),
@@ -1413,7 +1431,7 @@ mod tests {
         let bundle_path = dir.join("peer_bundle.asc");
         crate::keystore::export_public_key_bundle(
             &ks_dir,
-            &enc_out.keys.fingerprint,
+            &keys.fingerprint,
             pw,
             Some(&bundle_path),
             false,
@@ -1423,17 +1441,17 @@ mod tests {
             resolve_signer_fingerprint_in_dir(bundle_path.to_str().unwrap(), &ks_dir).unwrap_err();
         assert!(err_bundle_signer.to_string().contains("key-import"));
 
-        set_key_label(&ks_dir, &enc_out.keys.fingerprint, Some("temp-sender")).unwrap();
+        set_key_label(&ks_dir, &keys.fingerprint, Some("temp-sender")).unwrap();
         assert_eq!(
             resolve_signer_fingerprint_in_dir("temp-sender", &ks_dir).unwrap(),
-            enc_out.keys.fingerprint
+            keys.fingerprint
         );
         for p in [
-            &enc_out.keys.pub_path,
-            &enc_out.keys.x25519_pub_path,
-            &enc_out.keys.enc_path,
-            &enc_out.keys.x25519_enc_path,
-            &enc_out.keys.instr_path,
+            &keys.pub_path,
+            &keys.x25519_pub_path,
+            &keys.enc_path,
+            &keys.x25519_enc_path,
+            &keys.instr_path,
         ] {
             std::fs::remove_file(p).unwrap();
         }

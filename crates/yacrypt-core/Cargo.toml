@@ -26,6 +26,5 @@ sha2 = { workspace = true }
 x25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 
-[lints.clippy]
-module_inception = "allow"
-new_without_default = "allow"
+[lints]
+workspace = true

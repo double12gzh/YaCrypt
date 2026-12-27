@@ -1,6 +1,15 @@
 [workspace]
 members = ["crates/yacrypt-core"]
 
+[workspace.lints.clippy]
+# 允许的 clippy 检查
+module_inception = "allow"
+new_without_default = "allow"
+# 激活 .clippy.toml 复杂度与体量门禁（配合 scripts/verify.sh 的 -D warnings 强制阻断回归）
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+struct_excessive_bools = "warn"
+
 [workspace.dependencies]
 yacrypt-core = { path = "crates/yacrypt-core", version = "2.0.0" }
 argon2 = { version = "0.5", features = ["zeroize"] }
@@ -112,7 +121,5 @@ x25519-dalek = { workspace = true }
 [features]
 default = []
 
-[lints.clippy]
-# 允许的 clippy 检查
-module_inception = "allow"
-new_without_default = "allow"
+[lints]
+workspace = true

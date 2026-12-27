@@ -352,6 +352,29 @@ fi
         self.assertIn("#[cfg(not(unix))]", core_lib)
         self.assertIn("compile_error!", core_lib)
 
+        # Workspace Clippy complexity lints must be actively wired to .clippy.toml across both crates
+        clippy_toml = (ROOT / ".clippy.toml").read_text(encoding="utf-8")
+        for key in (
+            "cognitive-complexity-threshold =",
+            "type-complexity-threshold =",
+            "too-many-arguments-threshold =",
+            "too-many-lines-threshold =",
+            "max-struct-bools =",
+        ):
+            self.assertRegex(clippy_toml, rf"(?m)^{key}")
+
+        self.assertIn("[workspace.lints.clippy]", root_toml)
+        for lint in (
+            'too_many_lines = "warn"',
+            'cognitive_complexity = "warn"',
+            'struct_excessive_bools = "warn"',
+        ):
+            self.assertIn(lint, root_toml)
+
+        core_toml = (ROOT / "crates/yacrypt-core/Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn("[lints]\nworkspace = true", root_toml)
+        self.assertIn("[lints]\nworkspace = true", core_toml)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

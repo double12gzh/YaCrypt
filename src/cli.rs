@@ -850,7 +850,6 @@ pub fn cmd_encrypt_file_with_key_cli(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_encrypt_workflow(
     keystore_dir: &Path,
     input: &Path,
@@ -1047,7 +1046,6 @@ fn sgpg_non_file_guidance(input: &Path, version: u8, blob_type: Option<&str>) ->
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_decrypt_workflow(
     keystore_dir: &Path,
     input: &Path,
@@ -1200,14 +1198,14 @@ pub fn cmd_completions(shell: CompletionShell) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-pub fn render_completions_script(shell: CompletionShell) -> String {
-    let cmd = Cli::command();
-    let mut global_opts: Vec<(String, bool)> = vec![
-        ("-h".to_string(), false),
-        ("--help".to_string(), false),
-        ("-V".to_string(), false),
-        ("--version".to_string(), false),
-    ];
+struct CompletionSubSpec {
+    name: String,
+    aliases: Vec<String>,
+    about: String,
+    opts: Vec<(String, bool)>,
+}
+
+fn append_cmd_opts(cmd: &clap::Command, opts: &mut Vec<(String, bool)>) {
     for arg in cmd.get_arguments() {
         let takes_val = arg
             .get_num_args()
@@ -1215,47 +1213,34 @@ pub fn render_completions_script(shell: CompletionShell) -> String {
             .unwrap_or_else(|| arg.get_action().takes_values());
         if let Some(short) = arg.get_short() {
             let s = format!("-{}", short);
-            if !global_opts.iter().any(|(k, _)| k == &s) {
-                global_opts.push((s, takes_val));
+            if !opts.iter().any(|(k, _)| k == &s) {
+                opts.push((s, takes_val));
             }
         }
         if let Some(long) = arg.get_long() {
             let l = format!("--{}", long);
-            if !global_opts.iter().any(|(k, _)| k == &l) {
-                global_opts.push((l, takes_val));
+            if !opts.iter().any(|(k, _)| k == &l) {
+                opts.push((l, takes_val));
             }
         }
     }
+}
 
-    struct SubSpec {
-        name: String,
-        aliases: Vec<String>,
-        about: String,
-        opts: Vec<(String, bool)>,
-    }
+fn collect_completion_specs() -> (Vec<(String, bool)>, Vec<CompletionSubSpec>) {
+    let cmd = Cli::command();
+    let mut global_opts: Vec<(String, bool)> = vec![
+        ("-h".to_string(), false),
+        ("--help".to_string(), false),
+        ("-V".to_string(), false),
+        ("--version".to_string(), false),
+    ];
+    append_cmd_opts(&cmd, &mut global_opts);
 
     let mut subs = Vec::new();
     for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
         let mut opts: Vec<(String, bool)> =
             vec![("-h".to_string(), false), ("--help".to_string(), false)];
-        for arg in sub.get_arguments() {
-            let takes_val = arg
-                .get_num_args()
-                .map(|r| r.max_values() > 0)
-                .unwrap_or_else(|| arg.get_action().takes_values());
-            if let Some(short) = arg.get_short() {
-                let s = format!("-{}", short);
-                if !opts.iter().any(|(k, _)| k == &s) {
-                    opts.push((s, takes_val));
-                }
-            }
-            if let Some(long) = arg.get_long() {
-                let l = format!("--{}", long);
-                if !opts.iter().any(|(k, _)| k == &l) {
-                    opts.push((l, takes_val));
-                }
-            }
-        }
+        append_cmd_opts(sub, &mut opts);
         for (g, g_takes) in &global_opts {
             if !opts.iter().any(|(k, _)| k == g) {
                 opts.push((g.clone(), *g_takes));
@@ -1267,47 +1252,48 @@ pub fn render_completions_script(shell: CompletionShell) -> String {
             .unwrap_or_default()
             .replace(['\'', '"', '\n'], " ");
         let aliases = sub.get_visible_aliases().map(str::to_string).collect();
-        subs.push(SubSpec { name: sub.get_name().to_string(), aliases, about, opts });
+        subs.push(CompletionSubSpec { name: sub.get_name().to_string(), aliases, about, opts });
     }
-    subs.push(SubSpec {
+    subs.push(CompletionSubSpec {
         name: "help".into(),
         aliases: Vec::new(),
         about: "Print help for a subcommand".into(),
         opts: vec![("-h".into(), false), ("--help".into(), false)],
     });
+    (global_opts, subs)
+}
 
-    match shell {
-        CompletionShell::Bash => {
-            let mut sub_words: Vec<String> = Vec::new();
-            for s in &subs {
-                sub_words.push(s.name.clone());
-                for a in &s.aliases {
-                    sub_words.push(a.clone());
-                }
-            }
-            let global_words: Vec<&str> = global_opts.iter().map(|(k, _)| k.as_str()).collect();
-            let mut cases = String::new();
-            for s in &subs {
-                let mut patterns = vec![s.name.clone()];
-                patterns.extend(s.aliases.iter().cloned());
-                let pat = patterns.join("|");
-                let opt_words: Vec<&str> = s.opts.iter().map(|(k, _)| k.as_str()).collect();
-                if s.name == "completions" {
-                    cases.push_str(&format!(
-                        "        {})\n            COMPREPLY=( $(compgen -W \"bash zsh fish powershell pwsh {}\" -- \"${{cur}}\") )\n            return 0\n            ;;\n",
-                        pat,
-                        opt_words.join(" ")
-                    ));
-                } else {
-                    cases.push_str(&format!(
-                        "        {})\n            if [[ \"${{cur}}\" == -* ]]; then\n                COMPREPLY=( $(compgen -W \"{}\" -- \"${{cur}}\") )\n            else\n                COMPREPLY=( $(compgen -f -- \"${{cur}}\") )\n            fi\n            return 0\n            ;;\n",
-                        pat,
-                        opt_words.join(" ")
-                    ));
-                }
-            }
-            format!(
-                "# bash completion for yacrypt\n\
+fn render_bash_completions(global_opts: &[(String, bool)], subs: &[CompletionSubSpec]) -> String {
+    let mut sub_words: Vec<String> = Vec::new();
+    for s in subs {
+        sub_words.push(s.name.clone());
+        for a in &s.aliases {
+            sub_words.push(a.clone());
+        }
+    }
+    let global_words: Vec<&str> = global_opts.iter().map(|(k, _)| k.as_str()).collect();
+    let mut cases = String::new();
+    for s in subs {
+        let mut patterns = vec![s.name.clone()];
+        patterns.extend(s.aliases.iter().cloned());
+        let pat = patterns.join("|");
+        let opt_words: Vec<&str> = s.opts.iter().map(|(k, _)| k.as_str()).collect();
+        if s.name == "completions" {
+            cases.push_str(&format!(
+                "        {})\n            COMPREPLY=( $(compgen -W \"bash zsh fish powershell pwsh {}\" -- \"${{cur}}\") )\n            return 0\n            ;;\n",
+                pat,
+                opt_words.join(" ")
+            ));
+        } else {
+            cases.push_str(&format!(
+                "        {})\n            if [[ \"${{cur}}\" == -* ]]; then\n                COMPREPLY=( $(compgen -W \"{}\" -- \"${{cur}}\") )\n            else\n                COMPREPLY=( $(compgen -f -- \"${{cur}}\") )\n            fi\n            return 0\n            ;;\n",
+                pat,
+                opt_words.join(" ")
+            ));
+        }
+    }
+    format!(
+        "# bash completion for yacrypt\n\
 _yacrypt() {{\n\
     local cur prev subcmd\n\
     COMPREPLY=()\n\
@@ -1351,55 +1337,56 @@ _yacrypt() {{\n\
     esac\n\
 }}\n\
 complete -F _yacrypt yacrypt\n",
-                global = global_words.join(" "),
-                subs = sub_words.join(" "),
-                cases = cases,
-            )
+        global = global_words.join(" "),
+        subs = sub_words.join(" "),
+        cases = cases,
+    )
+}
+
+fn render_zsh_completions(subs: &[CompletionSubSpec]) -> String {
+    let mut sub_entries = String::new();
+    let mut sub_cases = String::new();
+    for s in subs {
+        let desc = s.about.replace(':', "\\:");
+        sub_entries.push_str(&format!("        '{}:{}'\n", s.name, desc));
+        for a in &s.aliases {
+            sub_entries.push_str(&format!("        '{}:{}'\n", a, desc));
         }
-        CompletionShell::Zsh => {
-            let mut sub_entries = String::new();
-            let mut sub_cases = String::new();
-            for s in &subs {
-                let desc = s.about.replace(':', "\\:");
-                sub_entries.push_str(&format!("        '{}:{}'\n", s.name, desc));
-                for a in &s.aliases {
-                    sub_entries.push_str(&format!("        '{}:{}'\n", a, desc));
-                }
-                let mut patterns = vec![s.name.clone()];
-                patterns.extend(s.aliases.iter().cloned());
-                let pat = patterns.join("|");
-                if s.name == "completions" {
-                    sub_cases.push_str(&format!(
-                        "                {})\n                    _arguments -s '(-h --help)'{{-h,--help}}'[Print help]' '--keystore-dir=:dir:_files -/' '1:shell:(bash zsh fish powershell pwsh)'\n                    ;;\n",
-                        pat
-                    ));
-                } else {
-                    let quoted_opts: Vec<String> = s
-                        .opts
-                        .iter()
-                        .map(|(o, takes_val)| {
-                            if o == "--keystore-dir" {
-                                "'--keystore-dir=:dir:_files -/'".to_string()
-                            } else if *takes_val {
-                                if o.starts_with("--") {
-                                    format!("'{}=:value:_files'", o)
-                                } else {
-                                    format!("'{}+:value:_files'", o)
-                                }
-                            } else {
-                                format!("'{}'", o)
-                            }
-                        })
-                        .collect();
-                    sub_cases.push_str(&format!(
-                        "                {})\n                    _arguments -s {} '*:file:_files'\n                    ;;\n",
-                        pat,
-                        quoted_opts.join(" ")
-                    ));
-                }
-            }
-            format!(
-                "#compdef yacrypt\n\
+        let mut patterns = vec![s.name.clone()];
+        patterns.extend(s.aliases.iter().cloned());
+        let pat = patterns.join("|");
+        if s.name == "completions" {
+            sub_cases.push_str(&format!(
+                "                {})\n                    _arguments -s '(-h --help)'{{-h,--help}}'[Print help]' '--keystore-dir=:dir:_files -/' '1:shell:(bash zsh fish powershell pwsh)'\n                    ;;\n",
+                pat
+            ));
+        } else {
+            let quoted_opts: Vec<String> = s
+                .opts
+                .iter()
+                .map(|(o, takes_val)| {
+                    if o == "--keystore-dir" {
+                        "'--keystore-dir=:dir:_files -/'".to_string()
+                    } else if *takes_val {
+                        if o.starts_with("--") {
+                            format!("'{}=:value:_files'", o)
+                        } else {
+                            format!("'{}+:value:_files'", o)
+                        }
+                    } else {
+                        format!("'{}'", o)
+                    }
+                })
+                .collect();
+            sub_cases.push_str(&format!(
+                "                {})\n                    _arguments -s {} '*:file:_files'\n                    ;;\n",
+                pat,
+                quoted_opts.join(" ")
+            ));
+        }
+    }
+    format!(
+        "#compdef yacrypt\n\
 _yacrypt() {{\n\
     local line state\n\
     local -a subcommands\n\
@@ -1422,86 +1409,81 @@ _yacrypt() {{\n\
     esac\n\
 }}\n\
 _yacrypt \"$@\"\n",
-                sub_entries = sub_entries,
-                sub_cases = sub_cases,
-            )
+        sub_entries = sub_entries,
+        sub_cases = sub_cases,
+    )
+}
+
+fn render_fish_completions(subs: &[CompletionSubSpec]) -> String {
+    let mut out = String::from("# fish completion for yacrypt\n");
+    out.push_str(
+        "complete -c yacrypt -l keystore-dir -r -a '(__fish_complete_directories)' -d 'Custom keystore directory'\n",
+    );
+    for s in subs {
+        out.push_str(&format!(
+            "complete -c yacrypt -n '__fish_use_subcommand' -a '{}' -d '{}'\n",
+            s.name, s.about
+        ));
+        for a in &s.aliases {
+            out.push_str(&format!(
+                "complete -c yacrypt -n '__fish_use_subcommand' -a '{}' -d '{}'\n",
+                a, s.about
+            ));
         }
-        CompletionShell::Fish => {
-            let mut out = String::from("# fish completion for yacrypt\n");
-            out.push_str(
-                "complete -c yacrypt -l keystore-dir -r -a '(__fish_complete_directories)' -d 'Custom keystore directory'\n",
-            );
-            for s in &subs {
-                out.push_str(&format!(
-                    "complete -c yacrypt -n '__fish_use_subcommand' -a '{}' -d '{}'\n",
-                    s.name, s.about
-                ));
-                for a in &s.aliases {
-                    out.push_str(&format!(
-                        "complete -c yacrypt -n '__fish_use_subcommand' -a '{}' -d '{}'\n",
-                        a, s.about
-                    ));
-                }
-                let cond = if s.aliases.is_empty() {
-                    format!("__fish_seen_subcommand_from {}", s.name)
-                } else {
-                    format!("__fish_seen_subcommand_from {} {}", s.name, s.aliases.join(" "))
-                };
-                if s.name == "completions" {
-                    out.push_str(&format!(
-                        "complete -c yacrypt -n '{}' -f -a 'bash zsh fish powershell pwsh'\n",
-                        cond
-                    ));
-                }
-                for (opt, takes_val) in &s.opts {
-                    if opt == "--keystore-dir" {
-                        continue;
-                    }
-                    let req = if *takes_val { " -r" } else { "" };
-                    if let Some(long) = opt.strip_prefix("--") {
-                        out.push_str(&format!(
-                            "complete -c yacrypt -n '{}' -l '{}'{}
-",
-                            cond, long, req
-                        ));
-                    } else if let Some(short) = opt.strip_prefix('-') {
-                        out.push_str(&format!(
-                            "complete -c yacrypt -n '{}' -s '{}'{}
-",
-                            cond, short, req
-                        ));
-                    }
-                }
-            }
-            out
+        let cond = if s.aliases.is_empty() {
+            format!("__fish_seen_subcommand_from {}", s.name)
+        } else {
+            format!("__fish_seen_subcommand_from {} {}", s.name, s.aliases.join(" "))
+        };
+        if s.name == "completions" {
+            out.push_str(&format!(
+                "complete -c yacrypt -n '{}' -f -a 'bash zsh fish powershell pwsh'\n",
+                cond
+            ));
         }
-        CompletionShell::PowerShell => {
-            let mut top_words: Vec<String> = global_opts.iter().map(|(k, _)| k.clone()).collect();
-            for s in &subs {
-                top_words.push(s.name.clone());
-                top_words.extend(s.aliases.iter().cloned());
+        for (opt, takes_val) in &s.opts {
+            if opt == "--keystore-dir" {
+                continue;
             }
-            let top_quoted: Vec<String> =
-                top_words.into_iter().map(|w| format!("'{}'", w)).collect();
-            let mut ps_cases = String::new();
-            for s in &subs {
-                let mut names: Vec<String> = vec![format!("'{}'", s.name)];
-                names.extend(s.aliases.iter().map(|a| format!("'{}'", a)));
-                let mut cands: Vec<String> =
-                    s.opts.iter().map(|(k, _)| format!("'{}'", k)).collect();
-                if s.name == "completions" {
-                    for sh in ["bash", "zsh", "fish", "powershell", "pwsh"] {
-                        cands.push(format!("'{}'", sh));
-                    }
-                }
-                ps_cases.push_str(&format!(
-                    "        {} {{ $candidates = @({}) }}\n",
-                    names.join(", "),
-                    cands.join(", ")
-                ));
+            let req = if *takes_val { " -r" } else { "" };
+            if let Some(long) = opt.strip_prefix("--") {
+                out.push_str(&format!("complete -c yacrypt -n '{}' -l '{}'{}\n", cond, long, req));
+            } else if let Some(short) = opt.strip_prefix('-') {
+                out.push_str(&format!("complete -c yacrypt -n '{}' -s '{}'{}\n", cond, short, req));
             }
-            format!(
-                "# PowerShell completion for yacrypt\n\
+        }
+    }
+    out
+}
+
+fn render_powershell_completions(
+    global_opts: &[(String, bool)],
+    subs: &[CompletionSubSpec],
+) -> String {
+    let mut top_words: Vec<String> = global_opts.iter().map(|(k, _)| k.clone()).collect();
+    for s in subs {
+        top_words.push(s.name.clone());
+        top_words.extend(s.aliases.iter().cloned());
+    }
+    let top_quoted: Vec<String> = top_words.into_iter().map(|w| format!("'{}'", w)).collect();
+    let mut ps_cases = String::new();
+    for s in subs {
+        let mut names: Vec<String> = vec![format!("'{}'", s.name)];
+        names.extend(s.aliases.iter().map(|a| format!("'{}'", a)));
+        let mut cands: Vec<String> = s.opts.iter().map(|(k, _)| format!("'{}'", k)).collect();
+        if s.name == "completions" {
+            for sh in ["bash", "zsh", "fish", "powershell", "pwsh"] {
+                cands.push(format!("'{}'", sh));
+            }
+        }
+        ps_cases.push_str(&format!(
+            "        {} {{ $candidates = @({}) }}\n",
+            names.join(", "),
+            cands.join(", ")
+        ));
+    }
+    format!(
+        "# PowerShell completion for yacrypt\n\
 Register-ArgumentCompleter -Native -CommandName yacrypt -ScriptBlock {{\n\
     param($wordToComplete, $commandAst, $cursorPosition)\n\
     $tokens = $commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }}\n\
@@ -1509,7 +1491,7 @@ Register-ArgumentCompleter -Native -CommandName yacrypt -ScriptBlock {{\n\
     for ($i = 1; $i -lt $tokens.Count; $i++) {{\n\
         $tok = $tokens[$i]\n\
         if ($tok -eq $wordToComplete) {{ continue }}\n\
-        if ($tok -eq '--keystore-dir' -or $tok -eq '-keystore-dir') {{ $i++; continue }}
+        if ($tok -eq '--keystore-dir' -or $tok -eq '-keystore-dir') {{ $i++; continue }}\n\
         if ($tok.StartsWith('--keystore-dir=')) {{ continue }}\n\
         if ($tok.StartsWith('-')) {{ continue }}\n\
         $subcmd = $tok\n\
@@ -1522,10 +1504,18 @@ Register-ArgumentCompleter -Native -CommandName yacrypt -ScriptBlock {{\n\
         [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n\
     }}\n\
 }}\n",
-                top = top_quoted.join(", "),
-                cases = ps_cases,
-            )
-        }
+        top = top_quoted.join(", "),
+        cases = ps_cases,
+    )
+}
+
+pub fn render_completions_script(shell: CompletionShell) -> String {
+    let (global_opts, subs) = collect_completion_specs();
+    match shell {
+        CompletionShell::Bash => render_bash_completions(&global_opts, &subs),
+        CompletionShell::Zsh => render_zsh_completions(&subs),
+        CompletionShell::Fish => render_fish_completions(&subs),
+        CompletionShell::PowerShell => render_powershell_completions(&global_opts, &subs),
     }
 }
 
