@@ -104,7 +104,7 @@ pub enum CompanionInstrStatus {
     None,
     Written(PathBuf),
     Skipped,
-    NotOverwritten(PathBuf),
+    NotWritten { path: PathBuf, reason: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,13 +419,18 @@ impl TuiApp {
         self.set_status(StatusKind::Info, msg);
     }
 
-    fn companion_status(written: bool, skipped: bool, path: PathBuf) -> CompanionInstrStatus {
+    fn companion_status(
+        written: bool,
+        skipped: bool,
+        path: PathBuf,
+        error: Option<String>,
+    ) -> CompanionInstrStatus {
         if skipped {
             CompanionInstrStatus::Skipped
         } else if written {
             CompanionInstrStatus::Written(path)
         } else {
-            CompanionInstrStatus::NotOverwritten(path)
+            CompanionInstrStatus::NotWritten { path, reason: error }
         }
     }
 
@@ -1561,16 +1566,21 @@ impl TuiApp {
                 match enc_res {
                     Ok(outcome) => {
                         if !outcome.instructions_skipped && !outcome.instructions_written {
+                            let reason = outcome.instructions_error.as_deref().unwrap_or(
+                                self.lang.pick("already exists; not overwritten", "已存在，未覆盖"),
+                            );
                             let msg = match self.lang {
                                 UiLang::En => format!(
-                                    "✅ Encrypted (unsigned) -> {} (⚠️ {} already exists; not overwritten)",
+                                    "✅ Encrypted (unsigned) -> {} (⚠️ companion {} not written: {})",
                                     outcome.encrypted_file.display(),
-                                    outcome.instructions_file.display()
+                                    outcome.instructions_file.display(),
+                                    reason
                                 ),
                                 UiLang::Zh => format!(
-                                    "✅ 已公钥加密（无签名）-> {}（⚠️ 伴生说明 {} 已存在，未覆盖）",
+                                    "✅ 已公钥加密（无签名）-> {}（⚠️ 伴生说明 {} 未写入：{}）",
                                     outcome.encrypted_file.display(),
-                                    outcome.instructions_file.display()
+                                    outcome.instructions_file.display(),
+                                    reason
                                 ),
                             };
                             self.set_status(StatusKind::Warning, msg);
@@ -1596,6 +1606,7 @@ impl TuiApp {
                                 outcome.instructions_written,
                                 outcome.instructions_skipped,
                                 outcome.instructions_file,
+                                outcome.instructions_error,
                             ),
                         };
                     }
@@ -2458,6 +2469,7 @@ impl TuiApp {
                     if !formatted.ends_with('/') {
                         formatted.push('/');
                     }
+                    self.modal_error = None;
                     self.modal = ModalState::None;
                     match target {
                         FileBrowserTarget::EncryptOutput => {
@@ -2494,6 +2506,7 @@ impl TuiApp {
                         let formatted = Self::format_selected_path(&chosen.path);
                         let for_rec_key = self.browser_for_recipient_key;
                         self.browser_for_recipient_key = false;
+                        self.modal_error = None;
                         self.modal = ModalState::None;
                         if for_rec_key {
                             self.enc_external_pub_path = formatted.clone();
@@ -2720,18 +2733,23 @@ impl TuiApp {
                     }
                     let _ = self.select_key_for_encryption(&fp);
                     if !outcome.instructions_skipped && !outcome.instructions_written {
+                        let reason = outcome.instructions_error.as_deref().unwrap_or(
+                            self.lang.pick("already exists; not overwritten", "已存在，未覆盖"),
+                        );
                         let msg = match self.lang {
                             UiLang::En => format!(
-                                "✅ Generated keypair ({}) & encrypted -> {} (⚠️ {} already exists; not overwritten)",
+                                "✅ Generated keypair ({}) & encrypted -> {} (⚠️ companion {} not written: {})",
                                 &fp[..12],
                                 outcome.encrypted_file.display(),
-                                outcome.instructions_file.display()
+                                outcome.instructions_file.display(),
+                                reason
                             ),
                             UiLang::Zh => format!(
-                                "✅ 已生成新密钥 ({}) 并加密 -> {}（⚠️ 伴生说明 {} 已存在，未覆盖）",
+                                "✅ 已生成新密钥 ({}) 并加密 -> {}（⚠️ 伴生说明 {} 未写入：{}）",
                                 &fp[..12],
                                 outcome.encrypted_file.display(),
-                                outcome.instructions_file.display()
+                                outcome.instructions_file.display(),
+                                reason
                             ),
                         };
                         self.set_status(StatusKind::Warning, msg);
@@ -2759,6 +2777,7 @@ impl TuiApp {
                             outcome.instructions_written,
                             outcome.instructions_skipped,
                             outcome.instructions_file,
+                            outcome.instructions_error,
                         ),
                     };
                     if let Some(pw) = auto_pw {
@@ -3059,16 +3078,21 @@ impl TuiApp {
                 match enc_res {
                     Ok(outcome) => {
                         if !outcome.instructions_skipped && !outcome.instructions_written {
+                            let reason = outcome.instructions_error.as_deref().unwrap_or(
+                                self.lang.pick("already exists; not overwritten", "已存在，未覆盖"),
+                            );
                             let msg = match self.lang {
                                 UiLang::En => format!(
-                                    "✅ Signed & encrypted -> {} (⚠️ {} already exists; not overwritten)",
+                                    "✅ Signed & encrypted -> {} (⚠️ companion {} not written: {})",
                                     outcome.encrypted_file.display(),
-                                    outcome.instructions_file.display()
+                                    outcome.instructions_file.display(),
+                                    reason
                                 ),
                                 UiLang::Zh => format!(
-                                    "✅ 已签名并加密 -> {}（⚠️ 伴生说明 {} 已存在，未覆盖）",
+                                    "✅ 已签名并加密 -> {}（⚠️ 伴生说明 {} 未写入：{}）",
                                     outcome.encrypted_file.display(),
-                                    outcome.instructions_file.display()
+                                    outcome.instructions_file.display(),
+                                    reason
                                 ),
                             };
                             self.set_status(StatusKind::Warning, msg);
@@ -3096,6 +3120,7 @@ impl TuiApp {
                                 outcome.instructions_written,
                                 outcome.instructions_skipped,
                                 outcome.instructions_file,
+                                outcome.instructions_error,
                             ),
                         };
                     }
@@ -4125,6 +4150,98 @@ mod tests {
         assert_eq!(app.confirm_buf.as_ptr(), confirm_ptr);
 
         app.clear_secret_buffers();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_browser_clears_modal_error_and_encrypt_surfaces_instructions_error() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_tui_fb_instr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("doc.txt");
+        std::fs::write(&sample, b"hello companion error").unwrap();
+
+        let ks = dir.join("ks");
+        let _ =
+            yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("tui-instr-pw-1234"))
+                .unwrap();
+        let mut app = TuiApp::new(ks);
+
+        // 1. [Space] selecting output directory clears stale modal_error
+        app.open_file_browser_in_dir(FileBrowserTarget::EncryptOutput, dir.clone(), false);
+        app.modal_error = Some("stale permission denied".into());
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(app.modal, ModalState::None);
+        assert!(app.modal_error.is_none(), "[Space] close must clear modal_error");
+
+        // 2. [Enter] selecting a file clears stale modal_error
+        app.open_file_browser_in_dir(FileBrowserTarget::EncryptInput, dir.clone(), false);
+        if let ModalState::FileBrowser { ref entries, ref mut selected_idx, .. } = app.modal {
+            *selected_idx =
+                entries.iter().position(|e| e.name == "doc.txt").expect("doc.txt entry");
+        }
+        app.modal_error = Some("stale permission denied".into());
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.modal, ModalState::None);
+        assert!(app.modal_error.is_none(), "[Enter] file select must clear modal_error");
+
+        // 3. Companion .decrypt.txt symlink failure must surface real instructions_error, not "already exists"
+        let out_pubenc = dir.join("custom.pubenc");
+        let companion_path = yacrypt_core::utils::companion_instructions_path(&out_pubenc);
+        let dummy_target = dir.join("symlink_target.txt");
+        std::fs::write(&dummy_target, b"do not clobber").unwrap();
+        std::os::unix::fs::symlink(&dummy_target, &companion_path).unwrap();
+
+        app.switch_tab(ActiveTab::Encrypt);
+        app.enc_input_path = sample.to_string_lossy().to_string();
+        app.enc_output_path = out_pubenc.to_string_lossy().to_string();
+        app.enc_key_choice = 2;
+        app.enc_sign_file = false;
+        app.enc_no_instructions = false;
+        app.enc_force = true;
+        app.enc_focus = 7;
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(
+            app.status_msg.to_lowercase().contains("symlink"),
+            "status_msg must surface real instructions_error, got: {}",
+            app.status_msg
+        );
+        assert!(
+            !app.status_msg.contains("already exists; not overwritten"),
+            "status_msg must not hardcode already-exists on symlink error: {}",
+            app.status_msg
+        );
+
+        // 4. HelpGuide reflects local path/FP sensitivity and --signer cross-machine hint
+        let zh_help: String = crate::tui::i18n::help_guide_lines(UiLang::Zh, &app.keystore_dir)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !zh_help.contains("📄 无机密"),
+            "Zh help must not claim recovery file is non-secret"
+        );
+        assert!(
+            zh_help.contains("--signer"),
+            "Zh help must mention --signer for peer verification"
+        );
+
+        let en_help: String = crate::tui::i18n::help_guide_lines(UiLang::En, &app.keystore_dir)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !en_help.contains("Not secret."),
+            "En help must not claim recovery file is Not secret"
+        );
+        assert!(
+            en_help.contains("--signer"),
+            "En help must mention --signer for peer verification"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

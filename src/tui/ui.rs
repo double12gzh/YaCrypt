@@ -1588,16 +1588,18 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
                 (CompanionInstrStatus::Skipped, UiLang::Zh) => {
                     lines.push(Line::from("  伴随解密指引：      已跳过生成（默认防泄密）"));
                 }
-                (CompanionInstrStatus::NotOverwritten(p), UiLang::En) => {
+                (CompanionInstrStatus::NotWritten { path, reason }, UiLang::En) => {
                     lines.push(Line::from(format!(
-                        "  Companion Guide:    Existing file preserved ({})",
-                        p.display()
+                        "  Companion Guide:    Not written ({}: {})",
+                        path.display(),
+                        reason.as_deref().unwrap_or("already exists; not overwritten")
                     )));
                 }
-                (CompanionInstrStatus::NotOverwritten(p), UiLang::Zh) => {
+                (CompanionInstrStatus::NotWritten { path, reason }, UiLang::Zh) => {
                     lines.push(Line::from(format!(
-                        "  伴随解密指引：      保留已有同名文件未覆盖 ({})",
-                        p.display()
+                        "  伴随解密指引：      未写入 ({}：{})",
+                        path.display(),
+                        reason.as_deref().unwrap_or("已存在未覆盖")
                     )));
                 }
                 (CompanionInstrStatus::None, _) => {}
@@ -1758,20 +1760,17 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
                 return;
             }
 
-            // Clip headers instead of wrapping them, and give up header rows before
-            // the last entry row. The list's capacity is its actual inner viewport.
-            let header_height = inner_area.height.saturating_sub(1).min(3);
-            let header_area = Rect { height: header_height, ..inner_area };
-            let list_area = Rect {
-                y: inner_area.y + header_height,
-                height: inner_area.height - header_height,
-                ..inner_area
-            };
             let hidden_label = if *show_hidden {
                 app.lang.pick("ON", "开启")
             } else {
                 app.lang.pick("OFF", "关闭")
             };
+            let allow_dir_space = !app.browser_for_recipient_key
+                && matches!(
+                    target,
+                    crate::tui::app::FileBrowserTarget::EncryptOutput
+                        | crate::tui::app::FileBrowserTarget::DecryptOutput
+                );
             let mut header_lines = vec![
                 Line::from(Span::styled(
                     format!(
@@ -1781,19 +1780,43 @@ fn render_modal(frame: &mut Frame, app: &TuiApp) {
                     ),
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 )),
-                Line::from(match app.lang {
-                    UiLang::En => format!(
+                Line::from(match (app.lang, allow_dir_space) {
+                    (UiLang::En, true) => format!(
+                        "  [↑/↓] Move [Enter] Open [Space] Use Dir [←] Up [.] Hidden: {} [Esc]",
+                        hidden_label
+                    ),
+                    (UiLang::Zh, true) => format!(
+                        "  [↑/↓] 移动 [Enter] 打开 [空格] 选目录 [←] 上级 [.] 隐藏: {} [Esc] 取消",
+                        hidden_label
+                    ),
+                    (UiLang::En, false) => format!(
                         "  [↑/↓] Move  [Enter] Open/Select  [Backspace/←] Parent  [.] Hidden: {}  [Esc] Cancel",
                         hidden_label
                     ),
-                    UiLang::Zh => format!(
+                    (UiLang::Zh, false) => format!(
                         "  [↑/↓] 移动  [Enter] 打开/选定  [退格/←] 上级目录  [.] 隐藏文件: {}  [Esc] 取消",
                         hidden_label
                     ),
                 }),
-                Line::from(""),
             ];
-            push_modal_error(&mut header_lines, &app.modal_error);
+            if let Some(ref err) = app.modal_error {
+                header_lines.push(Line::from(Span::styled(
+                    format!("  {}", file_browser_single_line(err)),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+            }
+            header_lines.push(Line::from(""));
+
+            // Clip headers instead of wrapping them, and give up header rows before
+            // the last entry row. The list's capacity is its actual inner viewport.
+            let desired_header = header_lines.len().min(u16::MAX as usize) as u16;
+            let header_height = inner_area.height.saturating_sub(1).min(desired_header);
+            let header_area = Rect { height: header_height, ..inner_area };
+            let list_area = Rect {
+                y: inner_area.y + header_height,
+                height: inner_area.height - header_height,
+                ..inner_area
+            };
             frame.render_widget(Paragraph::new(header_lines), header_area);
 
             let visible_count = usize::from(list_area.height);
@@ -2286,5 +2309,52 @@ mod tests {
         let insp_en = render_logical_text(&mut terminal, &app);
         assert!(insp_en.contains("256 KiB"), "expected 256 KiB instead of 0 MiB:\n{}", insp_en);
         assert!(!insp_en.contains(" 0 MiB,"), "must not render 0 MiB:\n{}", insp_en);
+    }
+
+    #[test]
+    fn file_browser_renders_modal_error_and_output_space_hint() {
+        let fb_dir = std::env::temp_dir().join(format!("yacrypt_ui_fb_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fb_dir);
+        std::fs::create_dir_all(&fb_dir).unwrap();
+        std::fs::write(fb_dir.join("target.txt"), b"ok").unwrap();
+
+        let mut app = TuiApp::new(fb_dir.join("ks"));
+        app.open_file_browser_in_dir(
+            crate::tui::app::FileBrowserTarget::EncryptOutput,
+            fb_dir.clone(),
+            false,
+        );
+        app.modal_error = Some("⚠️ Cannot read directory: Permission denied".into());
+
+        let mut term_std = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        let rendered_en = render_logical_text(&mut term_std, &app);
+        assert!(
+            rendered_en.contains("Permission denied"),
+            "FileBrowser must render modal_error instead of clipping it:\n{}",
+            rendered_en
+        );
+        assert!(
+            rendered_en.contains("[Space]"),
+            "Output FileBrowser must advertise [Space] directory selection:\n{}",
+            rendered_en
+        );
+
+        let mut term_80x12 = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let rendered_compact = render_logical_text(&mut term_80x12, &app);
+        assert!(
+            rendered_compact.contains("Permission denied"),
+            "80x12 FileBrowser must still display modal_error:\n{}",
+            rendered_compact
+        );
+
+        app.lang = UiLang::Zh;
+        let rendered_zh = render_logical_text(&mut term_std, &app);
+        assert!(
+            rendered_zh.contains("[空格]"),
+            "Zh Output FileBrowser must advertise [空格] directory selection:\n{}",
+            rendered_zh
+        );
+
+        let _ = std::fs::remove_dir_all(&fb_dir);
     }
 }
