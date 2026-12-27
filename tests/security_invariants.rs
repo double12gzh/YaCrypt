@@ -574,3 +574,77 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn redline_tui_privacy_by_default_and_signature_enforcement() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use yacrypt::tui::app::{ActiveTab, ModalState, TuiApp};
+    use yacrypt_core::constants::MAX_PASSWORD_LENGTH;
+
+    let dir = temp_test_dir("redline_tui_defaults");
+    let ks = dir.join("keystore");
+    let work = dir.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let _ = generate_and_store_keys_in_dir(&ks, Some("tui-redline-pass-1234")).unwrap();
+
+    let mut app = TuiApp::new(ks.clone());
+
+    // 1. Privacy-by-Default TUI switches must never silently downgrade
+    assert!(
+        app.dec_require_sig,
+        "TUI Decrypt MUST enforce Ed25519 signature verification by default"
+    );
+    assert!(app.enc_no_instructions, "TUI Encrypt MUST skip companion .decrypt.txt by default");
+    assert!(app.enc_sign_file, "TUI Encrypt MUST enable Ed25519 signing by default");
+    assert!(!app.enc_force, "TUI Encrypt MUST NOT overwrite existing files by default");
+    assert!(!app.dec_force, "TUI Decrypt MUST NOT overwrite existing files by default");
+    assert!(
+        app.enc_output_path.is_empty(),
+        "TUI Encrypt output path MUST default to empty (anonymous output)"
+    );
+    assert_eq!(
+        app.dec_signer_choice, 0,
+        "TUI Decrypt signer anchor MUST default to decryption key owner"
+    );
+    assert!(app.dec_signer_arg.is_empty());
+
+    // 2. Preallocated Zeroizing secret buffers must reserve >= MAX_PASSWORD_LENGTH on startup
+    assert!(app.password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+    assert!(app.confirm_buf.capacity() >= MAX_PASSWORD_LENGTH);
+    assert!(app.old_password_buf.capacity() >= MAX_PASSWORD_LENGTH);
+
+    // 3. New keypair modal MUST default to auto-generating a high-entropy backup password
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(
+        matches!(app.modal, ModalState::NewKeypair { auto_generate: true, .. }),
+        "NewKeypair modal must default to auto_generate = true, got {:?}",
+        app.modal
+    );
+    app.modal = ModalState::None;
+
+    // 4. Default TUI encryption output produces an anonymous <16hex>.pubenc and zero .decrypt.txt files
+    let sensitive_src = work.join("confidential_board_memo.txt");
+    fs::write(&sensitive_src, b"tui privacy by default redline payload").unwrap();
+
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = sensitive_src.to_string_lossy().to_string();
+    app.enc_key_choice = 2; // existing generated keypair
+    app.enc_sign_file = false; // isolate output naming + no-instructions default without interactive password prompt
+    app.enc_focus = 7; // Submit button
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    let produced: Vec<std::path::PathBuf> = fs::read_dir(&work)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p != &sensitive_src)
+        .collect();
+    assert_eq!(
+        produced.len(),
+        1,
+        "Default TUI encrypt must emit only one anonymous .pubenc and no .decrypt.txt, got: {:?}",
+        produced
+    );
+    assert_is_16_hex_with_ext(&produced[0], "pubenc");
+
+    let _ = fs::remove_dir_all(&dir);
+}
