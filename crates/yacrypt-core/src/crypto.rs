@@ -8,7 +8,7 @@ use crate::constants::{
 use crate::error::CryptError;
 use argon2::{Argon2, Params};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, AeadInPlace, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
 use hkdf::Hkdf;
@@ -36,6 +36,8 @@ pub(crate) struct SgpgHeader {
     pub mem_kib: u32,
     pub t_cost: u32,
     pub p_cost: u32,
+    pub salt: [u8; SALT_LEN],
+    pub nonce: [u8; XNONCE_LEN],
     pub aad: Vec<u8>,
     pub salt_offset: usize,
     pub nonce_offset: usize,
@@ -135,6 +137,8 @@ pub(crate) fn read_sgpg_header_after_magic<R: Read>(
         mem_kib,
         t_cost,
         p_cost,
+        salt,
+        nonce,
         aad,
         salt_offset,
         nonce_offset,
@@ -531,6 +535,68 @@ pub fn decrypt_with_aad(
         .map_err(|_| {
             CryptError::Crypto("Decryption failed — wrong password or file tampered".into())
         })
+}
+
+/// 使用 XChaCha20-Poly1305 原地加密缓冲区并在尾部追加 16 字节 Poly1305 认证标签（消除整份密文二次堆分配）
+pub fn encrypt_in_place_with_aad(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8],
+    aad: &[u8],
+    buffer: &mut Vec<u8>,
+) -> Result<(), CryptError> {
+    if nonce.len() != XNONCE_LEN {
+        return Err(CryptError::Crypto(format!(
+            "Invalid nonce length: expected {}, got {}",
+            XNONCE_LEN,
+            nonce.len()
+        )));
+    }
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    let xnonce = XNonce::from_slice(nonce);
+    let tag = cipher
+        .encrypt_in_place_detached(xnonce, aad, buffer)
+        .map_err(|e| CryptError::Crypto(format!("Encryption failed: {}", e)))?;
+    buffer.extend_from_slice(&tag);
+    Ok(())
+}
+
+/// 使用 XChaCha20-Poly1305 原地验证 Poly1305 标签并解密缓冲区（原地擦除并截断尾部 16 字节标签；认证失败时不写入明文）
+pub fn decrypt_in_place_with_aad(
+    key: &[u8; KEY_LEN],
+    nonce: &[u8],
+    aad: &[u8],
+    buffer: &mut Vec<u8>,
+) -> Result<(), CryptError> {
+    if nonce.len() != XNONCE_LEN {
+        return Err(CryptError::Crypto(format!(
+            "Invalid nonce length: expected {}, got {}",
+            XNONCE_LEN,
+            nonce.len()
+        )));
+    }
+    if buffer.len() < 16 {
+        return Err(CryptError::Crypto(
+            "Decryption failed — wrong password or file tampered".into(),
+        ));
+    }
+    let msg_len = buffer.len() - 16;
+    let mut tag_bytes = [0u8; 16];
+    tag_bytes.copy_from_slice(&buffer[msg_len..]);
+    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key));
+    let xnonce = XNonce::from_slice(nonce);
+    cipher
+        .decrypt_in_place_detached(
+            xnonce,
+            aad,
+            &mut buffer[..msg_len],
+            chacha20poly1305::Tag::from_slice(&tag_bytes),
+        )
+        .map_err(|_| {
+            CryptError::Crypto("Decryption failed — wrong password or file tampered".into())
+        })?;
+    buffer[msg_len..].zeroize();
+    buffer.truncate(msg_len);
+    Ok(())
 }
 
 /// 使用 HKDF 从 X25519 共享密钥派生对称加密密钥
@@ -1322,5 +1388,42 @@ mod tests {
         assert_eq!(scf_hdr.aad.as_slice(), scf_view.aad);
         assert_eq!(scf_hdr.ciphertext_len, scf_view.ciphertext.len());
         assert_eq!(scf_cur.position() as usize + PUBENC_V2_MAGIC.len(), scf_hdr.header_len);
+    }
+
+    #[test]
+    fn aead_in_place_matches_allocating_aead_and_avoids_reallocation() {
+        let key = [0x42u8; KEY_LEN];
+        let nonce = [0x24u8; XNONCE_LEN];
+        let aad = b"v=2|ephemeral_pub=00";
+        let pt = b"in-place XChaCha20-Poly1305 payload verification";
+
+        let expected_ct = encrypt_with_aad(&key, &nonce, pt, aad).unwrap();
+
+        let mut buf = Zeroizing::new(Vec::with_capacity(pt.len() + 16));
+        buf.extend_from_slice(pt);
+        let initial_ptr = buf.as_ptr();
+        let initial_cap = buf.capacity();
+
+        encrypt_in_place_with_aad(&key, &nonce, aad, &mut buf).unwrap();
+        assert_eq!(&*buf, &expected_ct);
+        assert_eq!(buf.as_ptr(), initial_ptr, "encrypt_in_place must not reallocate");
+        assert_eq!(buf.capacity(), initial_cap);
+
+        // Wrong key, wrong AAD, tampered tag, bad nonce, and short buffer all fail closed
+        let mut wrong_key = key;
+        wrong_key[0] ^= 0x01;
+        let mut copy = buf.clone();
+        assert!(decrypt_in_place_with_aad(&wrong_key, &nonce, aad, &mut copy).is_err());
+        assert!(decrypt_in_place_with_aad(&key, &nonce, b"wrong-aad", &mut copy).is_err());
+        assert!(decrypt_in_place_with_aad(&key, &[0u8; 12], aad, &mut copy).is_err());
+        let mut short_buf = vec![0u8; 15];
+        assert!(decrypt_in_place_with_aad(&key, &nonce, aad, &mut short_buf).is_err());
+        copy[0] ^= 0xFF;
+        assert!(decrypt_in_place_with_aad(&key, &nonce, aad, &mut copy).is_err());
+
+        // Valid in-place decryption restores exact plaintext without reallocating
+        decrypt_in_place_with_aad(&key, &nonce, aad, &mut buf).unwrap();
+        assert_eq!(buf.as_slice(), pt);
+        assert_eq!(buf.as_ptr(), initial_ptr, "decrypt_in_place must not reallocate");
     }
 }

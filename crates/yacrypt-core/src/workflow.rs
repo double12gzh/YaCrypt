@@ -4,10 +4,9 @@ use crate::constants::{
     MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES, PUBENC_V2_MAGIC,
 };
 use crate::crypto::{
-    build_pubenc_v2_sig_transcript, derive_pubenc_v2_symmetric_key,
+    build_pubenc_v2_sig_transcript, decrypt_in_place_with_aad, derive_pubenc_v2_symmetric_key,
     read_pubenc_v2_header_after_magic, read_sgpg_header_after_magic, unpack_encrypted_blob_ref,
-    unpack_pubenc_v2_blob_ref, unpack_pubenc_v2_inner_payload, validate_argon2_params,
-    PubencSignature,
+    unpack_pubenc_v2_inner_payload, validate_argon2_params, PubencSignature, PubencV2Header,
 };
 use crate::error::CryptError;
 use crate::file_ops::encrypt_file_with_key_in_dir;
@@ -25,7 +24,7 @@ use base64::{engine::general_purpose, Engine as _};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use std::{
     fs::File,
-    io::{ErrorKind, Read, Seek, SeekFrom},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -99,11 +98,11 @@ fn read_exact_or_format<R: Read>(
     }
 }
 
-/// 流式解析 `SCFv2` 头部（复用 `crypto::read_pubenc_v2_header_after_magic` 单一二进制解析器），不读取密文载荷
-fn inspect_pubenc_v2_stream_after_magic(
+/// 流式解析并校验 `SCFv2` 头部与封闭 AAD（返回完整头部信息且将文件指针停在密文体首字节）
+fn read_and_validate_pubenc_v2_header(
     f: &mut File,
     file_len: u64,
-) -> Result<PubencInfo, CryptError> {
+) -> Result<(PubencV2Header, String), CryptError> {
     let hdr = read_pubenc_v2_header_after_magic(f, file_len)?;
 
     let aad_map = parse_aad_map(&hdr.aad)
@@ -134,6 +133,15 @@ fn inspect_pubenc_v2_stream_after_magic(
         ));
     }
 
+    Ok((hdr, expected_eph_hex))
+}
+
+/// 流式解析 `SCFv2` 头部（复用 `crypto::read_pubenc_v2_header_after_magic` 单一二进制解析器），不读取密文载荷
+fn inspect_pubenc_v2_stream_after_magic(
+    f: &mut File,
+    file_len: u64,
+) -> Result<PubencInfo, CryptError> {
+    let (hdr, expected_eph_hex) = read_and_validate_pubenc_v2_header(f, file_len)?;
     Ok(PubencInfo {
         format_version: 2,
         ephemeral_pub_hex: expected_eph_hex,
@@ -743,7 +751,7 @@ pub fn decrypt_workflow_with_password_in_dir(
     } else if &magic_buf != PUBENC_V2_MAGIC {
         return Err(CryptError::Format("bad magic — not a valid SCFv2 pubenc file".into()));
     }
-    inspect_pubenc_v2_stream_after_magic(&mut in_file, in_len)?;
+    let (pubenc_hdr, _) = read_and_validate_pubenc_v2_header(&mut in_file, in_len)?;
     if in_len > MAX_IN_MEMORY_CONTAINER_BYTES {
         return Err(CryptError::Format(format!(
             "Encrypted file '{}' ({} bytes) exceeds in-memory decryption limit ({} bytes)",
@@ -808,84 +816,45 @@ pub fn decrypt_workflow_with_password_in_dir(
     drop(key);
     drop(key_data);
 
-    // 复用已校验的同一文件句柄回绕读取密文（Argon2 64 MiB 块已在此前释放，不与大密文缓冲重叠驻留）
-    in_file.seek(SeekFrom::Start(0))?;
-    let mut enc_blob = Vec::with_capacity(in_len as usize);
-    in_file.take(MAX_IN_MEMORY_CONTAINER_BYTES + 1).read_to_end(&mut enc_blob)?;
-    if enc_blob.len() as u64 > MAX_IN_MEMORY_CONTAINER_BYTES {
-        return Err(CryptError::Format(format!(
-            "Encrypted file '{}' exceeds in-memory decryption limit ({} bytes)",
-            sanitize_for_terminal(&input.display().to_string()),
-            MAX_IN_MEMORY_CONTAINER_BYTES
-        )));
+    // 直接从当前已定位到密文体首字节的句柄读入单份密文缓冲并原地认证解密（Argon2 64 MiB 块已释放，零二次大缓冲拷贝）
+    let ephemeral_pub_bytes = pubenc_hdr.ephemeral_pub;
+    let ephemeral_public = X25519PublicKey::from(ephemeral_pub_bytes);
+    let recipient_public_bytes = X25519PublicKey::from(&static_secret).to_bytes();
+
+    let shared_secret = static_secret.diffie_hellman(&ephemeral_public);
+    if !shared_secret.was_contributory() {
+        return Err(CryptError::Crypto(
+            "Invalid ephemeral X25519 public key in file (non-contributory / low-order point)"
+                .into(),
+        ));
     }
+    let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
+    let sym_key_array = derive_pubenc_v2_symmetric_key(
+        &shared_secret_bytes,
+        &ephemeral_pub_bytes,
+        &recipient_public_bytes,
+    );
+    drop(shared_secret_bytes);
+
+    let mut inner_payload = Zeroizing::new(Vec::with_capacity(pubenc_hdr.ciphertext_len));
+    in_file.take(pubenc_hdr.ciphertext_len as u64 + 1).read_to_end(&mut inner_payload)?;
+    if inner_payload.len() < pubenc_hdr.ciphertext_len {
+        return Err(CryptError::Format("missing ciphertext bytes".into()));
+    }
+    if inner_payload.len() > pubenc_hdr.ciphertext_len {
+        return Err(CryptError::Format("unexpected trailing bytes in encrypted blob".into()));
+    }
+
+    decrypt_in_place_with_aad(
+        &sym_key_array,
+        &pubenc_hdr.nonce,
+        &pubenc_hdr.aad,
+        &mut inner_payload,
+    )?;
+    drop(sym_key_array);
 
     let trusted_fp = explicit_signer_fp.as_deref().or(Some(key_owner_fp.as_str()));
     let must_have_sig = require_signature || explicit_signer_fp.is_some();
-
-    let (ephemeral_pub_bytes, recipient_public_bytes, inner_payload) = {
-        let pubenc2 = unpack_pubenc_v2_blob_ref(&enc_blob)
-            .map_err(|s| CryptError::Format(format!("Invalid SCFv2 pubenc file format: {}", s)))?;
-
-        let aad_map = parse_aad_map(pubenc2.aad)
-            .map_err(|e| CryptError::Format(format!("Invalid SCFv2 AAD format: {}", e)))?;
-        if aad_map.get("v").map(String::as_str) != Some("2") {
-            return Err(CryptError::Format(
-                "❌ Header integrity check FAILED — missing or invalid SCFv2 AAD version. Decrypted content NOT written to disk."
-                    .into(),
-            ));
-        }
-        let expected_eph_hex = hex::encode(pubenc2.ephemeral_pub);
-        match aad_map.get("ephemeral_pub") {
-            Some(eph) if eph.eq_ignore_ascii_case(&expected_eph_hex) => {}
-            _ => {
-                return Err(CryptError::Format(
-                    "❌ Header integrity check FAILED — AAD ephemeral_pub mismatch. Decrypted content NOT written to disk."
-                        .into(),
-                ));
-            }
-        }
-        if aad_map.contains_key("sig_vk") || aad_map.contains_key("flags") {
-            return Err(CryptError::Format(
-                "❌ Header integrity check FAILED — unexpected plaintext signature field in SCFv2 AAD. Decrypted content NOT written to disk."
-                    .into(),
-            ));
-        }
-        if aad_map.len() != 2 {
-            return Err(CryptError::Format(
-                "❌ Header integrity check FAILED — unexpected extra fields in SCFv2 AAD. Decrypted content NOT written to disk."
-                    .into(),
-            ));
-        }
-
-        let ephemeral_public = X25519PublicKey::from(pubenc2.ephemeral_pub);
-        let recipient_pub = X25519PublicKey::from(&static_secret).to_bytes();
-
-        let shared_secret = static_secret.diffie_hellman(&ephemeral_public);
-        if !shared_secret.was_contributory() {
-            return Err(CryptError::Crypto(
-                "Invalid ephemeral X25519 public key in file (non-contributory / low-order point)"
-                    .into(),
-            ));
-        }
-        let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
-
-        let sym_key_array = derive_pubenc_v2_symmetric_key(
-            &shared_secret_bytes,
-            &pubenc2.ephemeral_pub,
-            &recipient_pub,
-        );
-
-        let decrypted_inner = crate::crypto::decrypt_with_aad(
-            &sym_key_array,
-            &pubenc2.nonce,
-            pubenc2.ciphertext,
-            pubenc2.aad,
-        )?;
-        (pubenc2.ephemeral_pub, recipient_pub, decrypted_inner)
-    };
-    // 立即释放外层密文缓冲，后续验签与落盘阶段仅保留一份已认证的内层明文缓冲
-    drop(enc_blob);
 
     let verified_signer_fingerprint = {
         let (plaintext_slice, inner_sig) = unpack_pubenc_v2_inner_payload(&inner_payload)?;
