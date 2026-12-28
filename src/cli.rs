@@ -1492,16 +1492,32 @@ fn render_powershell_completions(
         "# PowerShell completion for yacrypt\n\
 Register-ArgumentCompleter -Native -CommandName yacrypt -ScriptBlock {{\n\
     param($wordToComplete, $commandAst, $cursorPosition)\n\
-    $tokens = $commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }}\n\
+    $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }})\n\
+    $prev = if ($wordToComplete -and $tokens.Count -ge 2) {{\n\
+        $tokens[$tokens.Count - 2]\n\
+    }} elseif (-not $wordToComplete -and $tokens.Count -ge 2) {{\n\
+        $tokens[$tokens.Count - 1]\n\
+    }} else {{\n\
+        $null\n\
+    }}\n\
+    if ($prev -eq '--keystore-dir' -or $prev -eq '-keystore-dir') {{\n\
+        [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete) |\n\
+            Where-Object {{ $_.ResultType -eq 'ProviderContainer' }}\n\
+        return\n\
+    }}\n\
     $subcmd = $null\n\
     for ($i = 1; $i -lt $tokens.Count; $i++) {{\n\
         $tok = $tokens[$i]\n\
-        if ($tok -eq $wordToComplete) {{ continue }}\n\
+        if ($wordToComplete -and $i -eq ($tokens.Count - 1) -and $tok -eq $wordToComplete) {{ continue }}\n\
         if ($tok -eq '--keystore-dir' -or $tok -eq '-keystore-dir') {{ $i++; continue }}\n\
         if ($tok.StartsWith('--keystore-dir=')) {{ continue }}\n\
         if ($tok.StartsWith('-')) {{ continue }}\n\
         $subcmd = $tok\n\
         break\n\
+    }}\n\
+    if ($null -ne $subcmd -and $subcmd -ne 'completions' -and -not $wordToComplete.StartsWith('-')) {{\n\
+        [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete)\n\
+        return\n\
     }}\n\
     $candidates = @({top})\n\
     switch ($subcmd) {{\n\
@@ -1626,6 +1642,15 @@ mod tests {
         assert!(fish.contains("-l 'output' -r"));
         assert!(fish.contains("-l 'signer' -r"));
         assert!(!fish.contains("-l 'force' -r"));
+
+        // PowerShell completions provide native directory completion for --keystore-dir and file path completion for non-flag subcommand args
+        let pwsh = render_completions_script(CompletionShell::PowerShell);
+        assert!(pwsh.contains("CompleteFilename($wordToComplete)"));
+        assert!(pwsh.contains("ProviderContainer"));
+        assert!(
+            pwsh.contains("$subcmd -ne 'completions' -and -not $wordToComplete.StartsWith('-')")
+        );
+        assert!(pwsh.contains("$tokens = @("));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

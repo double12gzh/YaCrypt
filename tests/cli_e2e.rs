@@ -1523,6 +1523,8 @@ fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
             && pwsh_src.contains("'--allow-unsigned'")
             && pwsh_src.contains("'--no-instructions'")
             && pwsh_src.contains("'pwsh'")
+            && pwsh_src.contains("CompleteFilename($wordToComplete)")
+            && pwsh_src.contains("ProviderContainer")
     );
 
     let _ = fs::remove_dir_all(&dir);
