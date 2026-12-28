@@ -122,7 +122,7 @@ pub enum Commands {
     DecryptPrivateKey {
         /// Encrypted Ed25519 backup path, local label, or >=16-char fingerprint prefix (interactive on TTY if omitted)
         enc_path: Option<String>,
-        /// Output DER file path (default: <stem>.der, stripping .asc.enc)
+        /// Output DER file path (default: <stem>.der in the input key's directory, stripping .asc.enc)
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Overwrite output file if it already exists
@@ -785,7 +785,13 @@ pub fn cmd_decrypt_backup(
     let pass = Zeroizing::new(Password::new().with_prompt("Enter backup password").interact()?);
     let out_path = decrypt_backup_with_password(&enc_path, &pass, out, force)?;
 
-    println!("✅ Decrypted private key written to: {}", safe_path(&out_path));
+    println!(
+        "✅ Decrypted plaintext Ed25519 private key (PKCS#8 DER, mode 0600) written to: {}",
+        safe_path(&out_path)
+    );
+    println!(
+        "⚠️  SENSITIVE PLAINTEXT PRIVATE KEY: protect this .der file and securely delete it once no longer needed."
+    );
     Ok(())
 }
 

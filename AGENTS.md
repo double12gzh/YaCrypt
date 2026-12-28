@@ -97,7 +97,7 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
 | `gen-keypair` | `cli::cmd_generate_protected_key` | 生成受口令保护的 Ed25519 + X25519 密钥对（可选 `--label`） |
 | `gen-password` | `cli::cmd_generate_strong_password` | 基于拒绝采样生成无模偏差的高强度随机口令 |
 | `encrypt-file-with-key` | `cli::cmd_encrypt_file_with_key_cli` | 使用已有的 X25519 公钥/别名直接加密文件（`SCFv2`，输出 `<16hex>.pubenc`，可选 `--sign-key`） |
-| `decrypt-private-key` | `cli::cmd_decrypt_backup` | 解密并导出原始 Ed25519 私钥 PKCS#8 DER 数据（默认 `<stem>.der`） |
+| `decrypt-private-key` | `cli::cmd_decrypt_backup` | 解密并导出原始 Ed25519 私钥 PKCS#8 DER 数据（默认落于输入密钥所在目录 `<stem>.der`，如 `0700` keystore） |
 | `completions` | `cli::cmd_completions` | 生成 `bash` / `zsh` / `fish` / `powershell` 自动补全脚本 |
 
 ---

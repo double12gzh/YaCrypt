@@ -671,28 +671,51 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert_eq!(sig_bc, None, "process panicked/aborted on bad_ctlen.pubenc: {}", out_bc);
     assert_ne!(code_bc, 0);
 
-    // 6. L-5 & Phase 3.1: decrypt-private-key rejects X25519 key backup, accepts Ed25519 key backup and defaults to .der (not .asc.der)
+    // 6. L-5 & Phase 3.1: decrypt-private-key rejects X25519 key backup, accepts Ed25519 key backup and defaults to keystore .der (not CWD / .asc.der)
+    assert_decrypt_private_key_cli_export(&dir, &x_priv_path, &ed_priv_path, &fp, &pw);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_decrypt_private_key_cli_export(
+    dir: &Path,
+    x_priv_path: &Path,
+    ed_priv_path: &Path,
+    fp: &str,
+    pw: &str,
+) {
     let (code_l5_bad, sig_l5_bad, out_l5_bad) = run_with_pty(
-        &dir,
+        dir,
         &["decrypt-private-key", x_priv_path.to_str().unwrap(), "-o", "x.der"],
-        &[("Enter backup password", &pw)],
+        &[("Enter backup password", pw)],
     );
     assert_eq!(sig_l5_bad, None);
     assert_ne!(code_l5_bad, 0);
     assert!(out_l5_bad.contains("Cannot export 'x25519' key as PKCS#8 DER"));
     assert!(!dir.join("x.der").exists());
 
-    let (code_l5_ok, sig_l5_ok, _) = run_with_pty(
-        &dir,
+    let (code_l5_ok, sig_l5_ok, out_l5_ok) = run_with_pty(
+        dir,
         &["decrypt-private-key", ed_priv_path.to_str().unwrap()],
-        &[("Enter backup password", &pw)],
+        &[("Enter backup password", pw)],
     );
     assert_eq!(sig_l5_ok, None);
     assert_eq!(code_l5_ok, 0);
-    assert!(dir.join(format!("private_{}.der", fp)).exists());
-    assert!(!dir.join(format!("private_{}.asc.der", fp)).exists());
-
-    let _ = fs::remove_dir_all(&dir);
+    let expected_der = ed_priv_path.parent().unwrap().join(format!("private_{}.der", fp));
+    assert!(
+        expected_der.exists(),
+        "default .der must land beside the encrypted key backup in keystore"
+    );
+    assert!(
+        !dir.join(format!("private_{}.der", fp)).exists(),
+        "default .der must NOT leak unencrypted private key into CWD"
+    );
+    assert!(!ed_priv_path.parent().unwrap().join(format!("private_{}.asc.der", fp)).exists());
+    assert!(
+        out_l5_ok.contains("SENSITIVE PLAINTEXT PRIVATE KEY"),
+        "decrypt-private-key must warn that output is an unencrypted plaintext private key: {}",
+        out_l5_ok
+    );
 }
 
 #[test]

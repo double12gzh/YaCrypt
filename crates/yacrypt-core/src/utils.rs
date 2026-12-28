@@ -462,7 +462,7 @@ pub fn companion_instructions_path(encrypted_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 默认私钥导出 `.der` 路径：剥离 `.asc.enc` 或 `.enc` 后追加 `.der`（避免产生 `.asc.der`）
+/// 默认私钥导出 `.der` 路径：放置于输入密钥备份同目录（通常为 `0700` keystore 目录，避免裸私钥默认落入当前工作目录），剥离 `.asc.enc` 或 `.enc` 后追加 `.der`
 pub fn default_der_output_path(enc_path: &Path) -> PathBuf {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -475,8 +475,9 @@ pub fn default_der_output_path(enc_path: &Path) -> PathBuf {
         if !stripped.is_empty() && stripped != b"." && stripped != b".." {
             let mut out = stripped.to_vec();
             out.extend_from_slice(b".der");
-            return PathBuf::from(OsString::from_vec(out));
+            return enc_path.with_file_name(OsString::from_vec(out));
         }
+        return enc_path.with_file_name("private_out.der");
     }
     PathBuf::from("private_out.der")
 }
@@ -747,10 +748,18 @@ mod tests {
             PathBuf::from("/tmp/report.pdf.pubenc.decrypt.txt")
         );
 
-        // 5. DER default output strips .asc.enc cleanly without leaving .asc.der
+        // 5. DER default output strips .asc.enc cleanly and stays in the input key's directory (never CWD)
         assert_eq!(
             default_der_output_path(Path::new("keystore/private_ABCD1234.asc.enc")),
+            PathBuf::from("keystore/private_ABCD1234.der")
+        );
+        assert_eq!(
+            default_der_output_path(Path::new("private_ABCD1234.asc.enc")),
             PathBuf::from("private_ABCD1234.der")
+        );
+        assert_eq!(
+            default_der_output_path(Path::new("keystore/.enc")),
+            PathBuf::from("keystore/private_out.der")
         );
     }
 

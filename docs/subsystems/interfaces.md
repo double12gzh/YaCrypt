@@ -6,7 +6,7 @@
 其他子命令进入 [cli.rs](../../src/cli.rs)（含 `key-export`、`key-import`、`change-key-password`、
 `key-label`、`completions`），在选钥与提示口令前先通过 `O_NONBLOCK` 有界普通文件检查、输出路径冲突/父目录/`(dev, ino)`、
 公钥算法类型及 `inspect_file`（含 `SGPGv1`/`SGPGv2` 子类型、`--sign-key` / `--private-key` / `key-export` / `change-key-password` 密钥角色预检与签名要求拒绝）完成预检，且口令确认交互在首次输入后即校验长度（`12..=1024`，与 `gen-password` 边界一致）；交互式 TTY 下省略选钥时通过
-`dialoguer::Select` 列表选钥，`encrypt --sign-key` 显式依赖 `--key`，冲突参数通过 Clap `conflicts_with` 前置拒绝。CLI `gen-keypair` 已移除易留存 Shell 历史的 `name`/`email` 位置参数，且新建私钥备份口令交互默认首选自动生成 48 字节高熵随机口令；CLI `encrypt` 默认输出匿名 `<16hex>.pubenc`/`.enc` 并默认跳过 `.decrypt.txt`（需显式 `--instructions` 才写入）；CLI `decrypt` 对 `.pubenc` 默认要求有效 Ed25519 签名（与 TUI 对齐，无签名 `.pubenc` 需显式 `--allow-unsigned` 放行），对 `.enc` 对称容器仅在显式传入 `--require-signature` 或 `--signer` 时拒绝。
+`dialoguer::Select` 列表选钥，`encrypt --sign-key` 显式依赖 `--key`，冲突参数通过 Clap `conflicts_with` 前置拒绝。CLI `gen-keypair` 已移除易留存 Shell 历史的 `name`/`email` 位置参数，且新建私钥备份口令交互默认首选自动生成 48 字节高熵随机口令；CLI `encrypt` 默认输出匿名 `<16hex>.pubenc`/`.enc` 并默认跳过 `.decrypt.txt`（需显式 `--instructions` 才写入）；CLI `decrypt-private-key` 未指定 `--out` 时默认在输入密钥同目录（通常为 `0700` keystore）生成 `<stem>.der`（避免裸私钥落入当前工作目录）并显式打印明文私钥风险告警；CLI `decrypt` 对 `.pubenc` 默认要求有效 Ed25519 签名（与 TUI 对齐，无签名 `.pubenc` 需显式 `--allow-unsigned` 放行），对 `.enc` 对称容器仅在显式传入 `--require-signature` 或 `--signer` 时拒绝。
 
 TUI 的 [app/](../../src/tui/app/mod.rs)（按 `types`/`keyring`/`browser`/`encrypt`/`decrypt`/`modals` 拆分子模块）管理 4 个标签页、弹窗、口令缓冲（`Drop` 兜底清零）与操作状态；
 [i18n.rs](../../src/tui/i18n.rs) 提供双语（`UiLang::{En, Zh}`）支持与内置文件指南：`TuiApp::new` 固定默认 `En` 保证测试确定性，
