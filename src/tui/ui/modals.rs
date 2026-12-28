@@ -33,6 +33,19 @@ pub(super) fn render_modal(frame: &mut Frame, app: &TuiApp) {
         ModalState::SetKeyLabel { display_name, .. } => {
             render_set_key_label_modal(frame, app, display_name)
         }
+        ModalState::ExportKeyBundle { display_name, output_path, force, focus_field, .. } => {
+            render_export_key_bundle_modal(
+                frame,
+                app,
+                display_name,
+                output_path,
+                *force,
+                *focus_field,
+            )
+        }
+        ModalState::ImportKeyBundle { bundle_path, label, force, focus_field } => {
+            render_import_key_bundle_modal(frame, app, bundle_path, label, *force, *focus_field)
+        }
         ModalState::GeneratedPasswordDisplay { fingerprint, confirmed_saved, .. } => {
             render_generated_password_modal(frame, app, fingerprint, *confirmed_saved)
         }
@@ -230,17 +243,36 @@ fn render_new_keypair_modal(
             ),
             focus_style(focus_field, 2),
         )),
+        Line::from(Span::styled(
+            format!(
+                "  {} {} {}",
+                if focus_field == 3 { "▶" } else { " " },
+                pad_display_width(
+                    app.lang.pick("Local Label (optional):", "本机别名（可选，仅本地）:"),
+                    31
+                ),
+                if app.label_input_buf.is_empty() {
+                    app.lang.pick(
+                        "<none — stored only in 0600 labels.tsv>",
+                        "<留空 — 仅存本机 0600 索引>",
+                    )
+                } else {
+                    app.label_input_buf.as_str()
+                }
+            ),
+            focus_style(focus_field, 3),
+        )),
         Line::from(""),
         Line::from(Span::styled(
             format!(
                 "  {} {}",
-                if focus_field == 3 { "▶" } else { " " },
+                if focus_field == 4 { "▶" } else { " " },
                 app.lang.pick(
                     "[ 🔐 Generate & Encrypt Keys (Argon2id 64 MiB) ]",
                     "[ 🔐 生成并加密存储密钥对 (Argon2id 64 MiB) ]",
                 ),
             ),
-            focus_style(focus_field, 3),
+            focus_style(focus_field, 4),
         )),
     ];
     push_modal_error(&mut lines, &app.modal_error);
@@ -358,6 +390,187 @@ fn render_set_key_label_modal(frame: &mut Frame, app: &TuiApp, display_name: &st
                 .borders(Borders::ALL)
                 .style(Style::default().fg(Color::Cyan))
                 .title(app.lang.pick(" 🏷️  Local Key Label ", " 🏷️  本机密钥别名 ")),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(block, area);
+}
+
+fn render_export_key_bundle_modal(
+    frame: &mut Frame,
+    app: &TuiApp,
+    display_name: &str,
+    output_path: &str,
+    force: bool,
+    focus_field: usize,
+) {
+    let area = centered_rect_min(74, 62, 66, 15, frame.area());
+    frame.render_widget(Clear, area);
+    let pw_mask = "*".repeat(app.password_buf.chars().count());
+    let path_display = if output_path.is_empty() {
+        app.lang
+            .pick("<default: ./<label|fp>.bundle.asc>", "<默认: 当前目录 <别名|指纹>.bundle.asc>")
+    } else {
+        output_path
+    };
+    let mut lines = vec![
+        Line::from(match app.lang {
+            UiLang::En => {
+                format!("  Export Ed25519 self-signed public key bundle for {}:", display_name)
+            }
+            UiLang::Zh => {
+                format!(
+                    "  导出 {} 的 Ed25519 自签名合并公钥包（含双公钥，不含私钥）：",
+                    display_name
+                )
+            }
+        }),
+        Line::from(app.lang.pick(
+            "  ↑/↓/Tab: Move | Ctrl+O: Browse Output | Space: Toggle Overwrite | Esc: Cancel",
+            "  ↑/↓/Tab 切换 | Ctrl+O 浏览输出路径 | 空格 切换覆盖 | Ctrl+U 清空 | Esc 取消",
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "  {} {} {}",
+                if focus_field == 0 { "▶" } else { " " },
+                pad_display_width(app.lang.pick("Output File (opt):", "输出路径（可选）:"), 26),
+                path_display
+            ),
+            focus_style(focus_field, 0),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  {} {} {}",
+                if focus_field == 1 { "▶" } else { " " },
+                pad_display_width(app.lang.pick("Ed25519 Key Password:", "Ed25519 私钥口令:"), 26),
+                pw_mask
+            ),
+            focus_style(focus_field, 1),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  {} {} {}",
+                if focus_field == 2 { "▶" } else { " " },
+                pad_display_width(app.lang.pick("Overwrite (--force):", "覆盖已有输出:"), 26),
+                if force {
+                    app.lang.pick("[x] Yes", "[x] 允许覆盖")
+                } else {
+                    app.lang.pick("[ ] No (Safe create_new)", "[ ] 否（安全禁止覆盖）")
+                }
+            ),
+            focus_style(focus_field, 2),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "  {} {}",
+                if focus_field == 3 { "▶" } else { " " },
+                app.lang.pick(
+                    "[ 📤 Sign & Export Public Key Bundle (.bundle.asc) ]",
+                    "[ 📤 签名并导出合并公钥包 (.bundle.asc) ]",
+                ),
+            ),
+            focus_style(focus_field, 3),
+        )),
+    ];
+    push_modal_error(&mut lines, &app.modal_error);
+    let block = Paragraph::new(lines)
+        .block(
+            Block::default().borders(Borders::ALL).style(Style::default().fg(Color::Cyan)).title(
+                app.lang.pick(" 📤 Export Signed Public Key Bundle ", " 📤 导出自签名公钥包 "),
+            ),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(block, area);
+}
+
+fn render_import_key_bundle_modal(
+    frame: &mut Frame,
+    app: &TuiApp,
+    bundle_path: &str,
+    label: &str,
+    force: bool,
+    focus_field: usize,
+) {
+    let area = centered_rect_min(74, 62, 66, 15, frame.area());
+    frame.render_widget(Clear, area);
+    let path_display = if bundle_path.is_empty() {
+        app.lang.pick(
+            "<type path or press Ctrl+O to browse .bundle.asc>",
+            "<输入路径或按 Ctrl+O 浏览 .bundle.asc>",
+        )
+    } else {
+        bundle_path
+    };
+    let label_display = if label.is_empty() {
+        app.lang.pick(
+            "<optional local alias in 0600 labels.tsv>",
+            "<可选本机别名，仅存 0600 labels.tsv>",
+        )
+    } else {
+        label
+    };
+    let mut lines = vec![
+        Line::from(app.lang.pick(
+            "  Verify Ed25519 self-signature & L-1 curve check, then import peer public keys:",
+            "  验证对端 Ed25519 自签名绑定与 L-1 低阶点检查后导入本机密钥环：",
+        )),
+        Line::from(app.lang.pick(
+            "  ↑/↓/Tab: Move | Ctrl+O: Browse Bundle | Space: Toggle Overwrite | Esc: Cancel",
+            "  ↑/↓/Tab 切换 | Ctrl+O 浏览公钥包 | 空格 切换覆盖 | Ctrl+U 清空 | Esc 取消",
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "  {} {} {}",
+                if focus_field == 0 { "▶" } else { " " },
+                pad_display_width(app.lang.pick("Bundle File (.asc):", "公钥包文件 (.asc):"), 26),
+                path_display
+            ),
+            focus_style(focus_field, 0),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  {} {} {}",
+                if focus_field == 1 { "▶" } else { " " },
+                pad_display_width(app.lang.pick("Local Label (opt):", "本机别名（可选）:"), 26),
+                label_display
+            ),
+            focus_style(focus_field, 1),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  {} {} {}",
+                if focus_field == 2 { "▶" } else { " " },
+                pad_display_width(app.lang.pick("Overwrite (--force):", "覆盖已有公钥:"), 26),
+                if force {
+                    app.lang.pick("[x] Yes", "[x] 允许覆盖")
+                } else {
+                    app.lang.pick("[ ] No", "[ ] 否")
+                }
+            ),
+            focus_style(focus_field, 2),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!(
+                "  {} {}",
+                if focus_field == 3 { "▶" } else { " " },
+                app.lang.pick(
+                    "[ 📥 Verify Self-Signature & Import Peer Bundle ]",
+                    "[ 📥 验签并导入对端合并公钥包 ]",
+                ),
+            ),
+            focus_style(focus_field, 3),
+        )),
+    ];
+    push_modal_error(&mut lines, &app.modal_error);
+    let block = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().fg(Color::Cyan))
+                .title(app.lang.pick(" 📥 Import Peer Public Key Bundle ", " 📥 导入对端公钥包 ")),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(block, area);
@@ -741,6 +954,10 @@ fn file_browser_title(
         (FileBrowserTarget::DecryptInput, UiLang::Zh) => "选择待解密密文 (.pubenc / .enc)",
         (FileBrowserTarget::DecryptOutput, UiLang::En) => "Select Decryption Output Path",
         (FileBrowserTarget::DecryptOutput, UiLang::Zh) => "选择解密输出路径",
+        (FileBrowserTarget::KeyExportOutput, UiLang::En) => "Select Public Key Bundle Output Path",
+        (FileBrowserTarget::KeyExportOutput, UiLang::Zh) => "选择公钥包导出路径",
+        (FileBrowserTarget::KeyImportBundle, UiLang::En) => "Select Peer Public Key Bundle (.asc)",
+        (FileBrowserTarget::KeyImportBundle, UiLang::Zh) => "选择待导入的对端公钥包 (.asc)",
     }
 }
 
@@ -840,7 +1057,12 @@ fn render_file_browser_modal(
     let hidden_label =
         if show_hidden { app.lang.pick("ON", "开启") } else { app.lang.pick("OFF", "关闭") };
     let allow_dir_space = !app.browser_for_recipient_key
-        && matches!(target, FileBrowserTarget::EncryptOutput | FileBrowserTarget::DecryptOutput);
+        && matches!(
+            target,
+            FileBrowserTarget::EncryptOutput
+                | FileBrowserTarget::DecryptOutput
+                | FileBrowserTarget::KeyExportOutput
+        );
     let mut header_lines = vec![
         Line::from(Span::styled(
             format!(

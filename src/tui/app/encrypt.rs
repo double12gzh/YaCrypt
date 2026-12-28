@@ -235,6 +235,7 @@ impl TuiApp {
 
         if self.enc_key_choice == 0 {
             self.clear_secret_buffers();
+            self.label_input_buf.clear();
             self.pending_encrypt_output = Some(planned_out);
             self.modal_error = None;
             self.modal =

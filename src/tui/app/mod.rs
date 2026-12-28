@@ -94,6 +94,7 @@ pub struct TuiApp {
 
     pub(super) drain_events_requested: bool,
     pub browser_for_recipient_key: bool,
+    pub(super) pending_browser_return_modal: Option<ModalState>,
 }
 
 impl Drop for TuiApp {
@@ -164,6 +165,7 @@ impl TuiApp {
                 .into(),
             drain_events_requested: false,
             browser_for_recipient_key: false,
+            pending_browser_return_modal: None,
         };
         app.refresh_keyring();
         // 默认优先选中本地已有的完整自有密钥对，避免在已有密钥时误触发反复新建密钥对
@@ -239,64 +241,79 @@ impl TuiApp {
         self.pw_plain_copy_mode = false;
     }
 
-    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符，避免粘贴换行提前误提交半截口令或触发随机快捷键。
-    /// 全路径直接流式迭代字符并写入预分配 `Zeroizing<String>` 或目标字段，严禁在堆上分配未清零的临时明文副本。
-    pub fn handle_paste_event(&mut self, pasted: &str) {
-        let mut filtered = pasted.chars().filter(|c| !c.is_control()).peekable();
-        if filtered.peek().is_none() {
-            return;
+    fn paste_into_secret_buf(buf: &mut Zeroizing<String>, chars: impl Iterator<Item = char>) {
+        for c in chars {
+            push_secret_char(buf, c);
         }
+    }
 
-        match &self.modal {
+    fn paste_into_modal(&mut self, filtered: impl Iterator<Item = char>) {
+        match &mut self.modal {
             ModalState::PasswordPrompt { .. } => {
-                for c in filtered {
-                    push_secret_char(&mut self.password_buf, c);
-                }
+                Self::paste_into_secret_buf(&mut self.password_buf, filtered);
                 self.modal_error = None;
             }
-            ModalState::SymmetricPassword { focus_field } => {
-                if *focus_field == 0 {
-                    for c in filtered {
-                        push_secret_char(&mut self.password_buf, c);
-                    }
-                    self.modal_error = None;
-                } else if *focus_field == 1 {
-                    for c in filtered {
-                        push_secret_char(&mut self.confirm_buf, c);
-                    }
+            ModalState::SymmetricPassword { focus_field } => match *focus_field {
+                0 => {
+                    Self::paste_into_secret_buf(&mut self.password_buf, filtered);
                     self.modal_error = None;
                 }
-            }
-            ModalState::NewKeypair { auto_generate: false, focus_field, .. } => {
-                if *focus_field == 1 {
-                    for c in filtered {
-                        push_secret_char(&mut self.password_buf, c);
-                    }
+                1 => {
+                    Self::paste_into_secret_buf(&mut self.confirm_buf, filtered);
                     self.modal_error = None;
-                } else if *focus_field == 2 {
-                    for c in filtered {
-                        push_secret_char(&mut self.confirm_buf, c);
-                    }
+                }
+                _ => {}
+            },
+            ModalState::NewKeypair { auto_generate, focus_field, .. } => match *focus_field {
+                1 if !*auto_generate => {
+                    Self::paste_into_secret_buf(&mut self.password_buf, filtered);
                     self.modal_error = None;
+                }
+                2 if !*auto_generate => {
+                    Self::paste_into_secret_buf(&mut self.confirm_buf, filtered);
+                    self.modal_error = None;
+                }
+                3 => {
+                    self.label_input_buf.extend(filtered);
+                    self.modal_error = None;
+                }
+                _ => {}
+            },
+            ModalState::ExportKeyBundle { output_path, focus_field, .. } => match *focus_field {
+                0 => {
+                    output_path.extend(filtered);
+                    self.modal_error = None;
+                }
+                1 => {
+                    Self::paste_into_secret_buf(&mut self.password_buf, filtered);
+                    self.modal_error = None;
+                }
+                _ => {}
+            },
+            ModalState::ImportKeyBundle { bundle_path, label, focus_field, .. } => {
+                match *focus_field {
+                    0 => {
+                        bundle_path.extend(filtered);
+                        self.modal_error = None;
+                    }
+                    1 => {
+                        label.extend(filtered);
+                        self.modal_error = None;
+                    }
+                    _ => {}
                 }
             }
             ModalState::ChangeKeyPassword { focus_field, .. } => match *focus_field {
                 0 => {
-                    for c in filtered {
-                        push_secret_char(&mut self.old_password_buf, c);
-                    }
+                    Self::paste_into_secret_buf(&mut self.old_password_buf, filtered);
                     self.modal_error = None;
                 }
                 1 => {
-                    for c in filtered {
-                        push_secret_char(&mut self.password_buf, c);
-                    }
+                    Self::paste_into_secret_buf(&mut self.password_buf, filtered);
                     self.modal_error = None;
                 }
                 2 => {
-                    for c in filtered {
-                        push_secret_char(&mut self.confirm_buf, c);
-                    }
+                    Self::paste_into_secret_buf(&mut self.confirm_buf, filtered);
                     self.modal_error = None;
                 }
                 _ => {}
@@ -305,28 +322,43 @@ impl TuiApp {
                 self.label_input_buf.extend(filtered);
                 self.modal_error = None;
             }
-            ModalState::None => match self.active_tab {
-                ActiveTab::Encrypt => match self.enc_focus {
-                    0 => self.enc_input_path.extend(filtered),
-                    1 => self.enc_output_path.extend(filtered),
-                    3 => {
-                        self.enc_key_choice = self.external_recipient_choice_idx();
-                        self.enc_external_pub_path.extend(filtered);
-                    }
-                    _ => {}
-                },
-                ActiveTab::Decrypt => match self.dec_focus {
-                    0 => {
-                        self.dec_input_path.extend(filtered);
-                        self.update_decrypt_inspection();
-                    }
-                    1 => self.dec_output_path.extend(filtered),
-                    3 => self.dec_signer_arg.extend(filtered),
-                    _ => {}
-                },
-                ActiveTab::Keyring | ActiveTab::Password => {}
-            },
             _ => {}
+        }
+    }
+
+    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符，避免粘贴换行提前误提交半截口令或触发随机快捷键。
+    /// 全路径直接流式迭代字符并写入预分配 `Zeroizing<String>` 或目标字段，严禁在堆上分配未清零的临时明文副本。
+    pub fn handle_paste_event(&mut self, pasted: &str) {
+        let mut filtered = pasted.chars().filter(|c| !c.is_control()).peekable();
+        if filtered.peek().is_none() {
+            return;
+        }
+
+        if self.modal != ModalState::None {
+            self.paste_into_modal(filtered);
+            return;
+        }
+
+        match self.active_tab {
+            ActiveTab::Encrypt => match self.enc_focus {
+                0 => self.enc_input_path.extend(filtered),
+                1 => self.enc_output_path.extend(filtered),
+                3 => {
+                    self.enc_key_choice = self.external_recipient_choice_idx();
+                    self.enc_external_pub_path.extend(filtered);
+                }
+                _ => {}
+            },
+            ActiveTab::Decrypt => match self.dec_focus {
+                0 => {
+                    self.dec_input_path.extend(filtered);
+                    self.update_decrypt_inspection();
+                }
+                1 => self.dec_output_path.extend(filtered),
+                3 => self.dec_signer_arg.extend(filtered),
+                _ => {}
+            },
+            ActiveTab::Keyring | ActiveTab::Password => {}
         }
     }
 

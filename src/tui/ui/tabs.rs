@@ -26,11 +26,11 @@ pub(super) fn render_keyring_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
 fn render_keyring_list(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usize) {
     let list_title = match app.lang {
         UiLang::En => format!(
-            " Local Keyring ({}) (↑/↓ | Enter: Use Key | n: New | l: Label | p: Passwd | r: Refresh) ",
+            " Local Keyring ({}) (↑/↓ | Enter: Use | n: New | e: Export | i: Import | l: Label | p: Passwd | r: Refresh) ",
             app.keyring.len()
         ),
         UiLang::Zh => format!(
-            " 本地密钥环 ({}) (↑/↓ | Enter: 选用此钥 | n: 新建 | l: 别名 | p: 改密 | r: 刷新) ",
+            " 本地密钥环 ({}) (↑/↓ | Enter: 选用 | n: 新建 | e: 导出 | i: 导入 | l: 别名 | p: 改密 | r: 刷新) ",
             app.keyring.len()
         ),
     };

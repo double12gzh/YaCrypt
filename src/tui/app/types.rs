@@ -53,6 +53,8 @@ pub enum FileBrowserTarget {
     EncryptOutput,
     DecryptInput,
     DecryptOutput,
+    KeyExportOutput,
+    KeyImportBundle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,11 +87,11 @@ pub enum CompanionInstrStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     None,
-    /// 生成新密钥对（或在新密钥加密流程中设置备份口令）
+    /// 生成新密钥对（或在新密钥加密流程中设置备份口令与可选本机别名）
     NewKeypair {
         for_encrypt: bool,
         auto_generate: bool,
-        focus_field: usize, // 0: auto_generate toggle, 1: password, 2: confirm, 3: submit
+        focus_field: usize, // 0: auto_generate toggle, 1: password, 2: confirm, 3: optional label, 4: submit
     },
     /// 纯口令对称加密双框确认弹窗（防止单次盲输错口令导致数据永久不可解）
     SymmetricPassword {
@@ -110,6 +112,21 @@ pub enum ModalState {
     SetKeyLabel {
         fingerprint: String,
         display_name: String,
+    },
+    /// 导出自签名合并公钥包弹窗（`e` 键触发）
+    ExportKeyBundle {
+        fingerprint: String,
+        display_name: String,
+        output_path: String,
+        force: bool,
+        focus_field: usize, // 0: output_path, 1: ed25519 password, 2: force toggle, 3: submit
+    },
+    /// 验证自签名并导入对端合并公钥包弹窗（`i` 键触发）
+    ImportKeyBundle {
+        bundle_path: String,
+        label: String,
+        force: bool,
+        focus_field: usize, // 0: bundle_path, 1: optional label, 2: force toggle, 3: submit
     },
     /// 一次性展示自动生成的备份口令（含已保存复选确认锁与无边框纯文本复制模式）
     GeneratedPasswordDisplay {

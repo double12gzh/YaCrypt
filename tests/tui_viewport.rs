@@ -362,6 +362,9 @@ fn confirming_a_clipped_filename_preserves_the_full_path_for_all_targets() {
                 "keep decrypt input",
                 expected.as_ref(),
             ],
+            FileBrowserTarget::KeyExportOutput | FileBrowserTarget::KeyImportBundle => {
+                unreachable!("key bundle browser targets return into key bundle modals")
+            }
         };
         assert_eq!(
             [

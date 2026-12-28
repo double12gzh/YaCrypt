@@ -10,6 +10,14 @@ impl TuiApp {
             FileBrowserTarget::EncryptOutput => self.enc_output_path.trim(),
             FileBrowserTarget::DecryptInput => self.dec_input_path.trim(),
             FileBrowserTarget::DecryptOutput => self.dec_output_path.trim(),
+            FileBrowserTarget::KeyExportOutput => match &self.modal {
+                ModalState::ExportKeyBundle { output_path, .. } => output_path.trim(),
+                _ => "",
+            },
+            FileBrowserTarget::KeyImportBundle => match &self.modal {
+                ModalState::ImportKeyBundle { bundle_path, .. } => bundle_path.trim(),
+                _ => "",
+            },
         };
         let initial_dir = Self::initial_browser_dir_from_value(current_val);
         self.open_file_browser_in_dir(target, initial_dir, false);
@@ -247,6 +255,9 @@ impl TuiApp {
             FileBrowserTarget::EncryptOutput => self.enc_output_path.clone(),
             FileBrowserTarget::DecryptInput => self.dec_input_path.clone(),
             FileBrowserTarget::DecryptOutput => self.dec_output_path.clone(),
+            FileBrowserTarget::KeyExportOutput | FileBrowserTarget::KeyImportBundle => {
+                String::new()
+            }
         };
 
         if current.trim().is_empty() {
@@ -264,6 +275,7 @@ impl TuiApp {
                         self.update_decrypt_inspection();
                     }
                     FileBrowserTarget::DecryptOutput => self.dec_output_path = completed,
+                    FileBrowserTarget::KeyExportOutput | FileBrowserTarget::KeyImportBundle => {}
                 }
                 if count > 1 {
                     let msg = match self.lang {

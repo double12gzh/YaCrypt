@@ -485,7 +485,7 @@ fn operation_summary_and_help_guide_across_encrypt_decrypt_flows() {
         app.modal,
         ModalState::NewKeypair { for_encrypt: true, auto_generate: true, focus_field: 0 }
     ));
-    app.modal = ModalState::NewKeypair { for_encrypt: true, auto_generate: false, focus_field: 3 };
+    app.modal = ModalState::NewKeypair { for_encrypt: true, auto_generate: false, focus_field: 4 };
     app.password_buf = Zeroizing::new("manual-keypair-pw-123".into());
     app.confirm_buf = Zeroizing::new("manual-keypair-pw-123".into());
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -573,7 +573,7 @@ fn operation_summary_and_help_guide_across_encrypt_decrypt_flows() {
     let auto_pubenc = dir.join("memo_auto.pubenc");
     app.enc_output_path = auto_pubenc.to_string_lossy().to_string();
     app.trigger_encrypt_action();
-    app.modal = ModalState::NewKeypair { for_encrypt: true, auto_generate: true, focus_field: 3 };
+    app.modal = ModalState::NewKeypair { for_encrypt: true, auto_generate: true, focus_field: 4 };
     app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(matches!(app.modal, ModalState::GeneratedPasswordDisplay { .. }));
     assert_eq!(app.backup_modal_encrypted_file.as_ref(), Some(&auto_pubenc));
@@ -780,7 +780,7 @@ fn symlinks_paste_new_keypair_focus_busy_existing_encrypt_and_password_gen_bound
     assert_eq!(c2, 1);
     assert!(comp_dir.ends_with("sym_dir/"));
 
-    // 2. NewKeypair with auto_generate=true skips disabled password fields 1 & 2 on Down/Tab
+    // 2. NewKeypair with auto_generate=true skips disabled password fields 1 & 2, visits label (3) and submit (4)
     let ks = dir.join("ks");
     let _ = yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("tui-item9-pw-1234"))
         .unwrap();
@@ -790,6 +790,11 @@ fn symlinks_paste_new_keypair_focus_busy_existing_encrypt_and_password_gen_bound
     assert_eq!(
         app.modal,
         ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 3 }
+    );
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(
+        app.modal,
+        ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 4 }
     );
     app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     assert_eq!(
@@ -958,6 +963,103 @@ fn file_browser_clears_modal_error_and_encrypt_surfaces_instructions_error() {
         .join("\n");
     assert!(!en_help.contains("Not secret."), "En help must not claim recovery file is Not secret");
     assert!(en_help.contains("--signer"), "En help must mention --signer for peer verification");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::cognitive_complexity)] // 连续测试新建别名 + 导出/导入公钥包全链路复用单套密钥夹具
+fn tui_new_keypair_label_and_keyring_bundle_export_import_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_bundle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let alice_ks = dir.join("alice_ks");
+    let bob_ks = dir.join("bob_ks");
+    let pw = "alice-bundle-pw-1234";
+
+    // 1. NewKeypair rejects invalid label in-modal (focus stays on field 3), then succeeds with valid local label
+    let mut alice = TuiApp::new(alice_ks.clone());
+    alice.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    alice.modal =
+        ModalState::NewKeypair { for_encrypt: false, auto_generate: false, focus_field: 3 };
+    alice.password_buf = Zeroizing::new(pw.into());
+    alice.confirm_buf = Zeroizing::new(pw.into());
+    alice.handle_paste_event("bad/label");
+    alice.modal =
+        ModalState::NewKeypair { for_encrypt: false, auto_generate: false, focus_field: 4 };
+    alice.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(alice.modal, ModalState::NewKeypair { focus_field: 3, .. }));
+    assert!(alice.modal_error.is_some());
+
+    alice.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    alice.handle_paste_event("alice-self");
+    alice.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // 3 -> 4
+    alice.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // submit
+    assert_eq!(alice.modal, ModalState::None);
+    assert_eq!(alice.keyring.len(), 1);
+    assert_eq!(alice.keyring[0].label.as_deref(), Some("alice-self"));
+    let alice_fp = alice.keyring[0].fingerprint.clone();
+
+    // 2. Keyring 'e' opens ExportKeyBundle; wrong password wipes buffer & stays in modal; right password exports bundle
+    alice.switch_tab(ActiveTab::Keyring);
+    alice.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(matches!(alice.modal, ModalState::ExportKeyBundle { focus_field: 0, .. }));
+    let bundle_path = dir.join("alice.bundle.asc");
+    alice.handle_paste_event(&bundle_path.to_string_lossy());
+    alice.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)); // focus 1 (password)
+    alice.handle_paste_event("wrong-password-1234");
+    alice.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(alice.modal, ModalState::ExportKeyBundle { focus_field: 1, .. }));
+    assert!(alice.password_buf.is_empty(), "password buffer must be wiped after failed export");
+    assert!(alice.modal_error.is_some());
+
+    alice.handle_paste_event(pw);
+    alice.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(alice.modal, ModalState::None);
+    assert!(alice.password_buf.is_empty());
+    assert!(bundle_path.is_file());
+
+    // 3. Keyring 'i' on Bob's empty keystore opens ImportKeyBundle, supports FileBrowser roundtrip, rejects tampered bundle, and imports valid bundle with local label
+    let mut bob = TuiApp::new(bob_ks.clone());
+    bob.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    assert!(matches!(bob.modal, ModalState::ImportKeyBundle { focus_field: 0, .. }));
+
+    // Ctrl+O opens FileBrowser and Esc restores ImportKeyBundle cleanly
+    bob.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        bob.modal,
+        ModalState::FileBrowser { target: FileBrowserTarget::KeyImportBundle, .. }
+    ));
+    bob.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(bob.modal, ModalState::ImportKeyBundle { .. }));
+
+    // Tampered bundle fails closed and stays in modal
+    let bad_bundle = dir.join("tampered.bundle.asc");
+    std::fs::write(&bad_bundle, b"not a valid bundle").unwrap();
+    bob.handle_paste_event(&bad_bundle.to_string_lossy());
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // 0 -> 1
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // 1 -> 3
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // submit
+    assert!(matches!(bob.modal, ModalState::ImportKeyBundle { .. }));
+    assert!(bob.modal_error.is_some());
+
+    // Valid bundle imports cleanly with local label "alice-peer"
+    bob.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    bob.handle_paste_event(&bundle_path.to_string_lossy());
+    bob.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)); // focus 1 (label)
+    bob.handle_paste_event("alice-peer");
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // 1 -> 3
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)); // submit
+    assert_eq!(bob.modal, ModalState::None);
+    assert_eq!(bob.keyring.len(), 1);
+    assert_eq!(bob.keyring[0].fingerprint, alice_fp);
+    assert_eq!(bob.keyring[0].label.as_deref(), Some("alice-peer"));
+
+    // 4. Attempting 'e' on imported public-only peer key is rejected cleanly before opening modal
+    bob.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert_eq!(bob.modal, ModalState::None);
+    assert_eq!(bob.status_kind, StatusKind::Error);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

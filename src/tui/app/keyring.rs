@@ -130,6 +130,7 @@ impl TuiApp {
                     }
                 } else {
                     self.clear_secret_buffers();
+                    self.label_input_buf.clear();
                     self.pending_encrypt_output = None;
                     self.modal_error = None;
                     self.modal = ModalState::NewKeypair {
@@ -162,11 +163,26 @@ impl TuiApp {
                 }
                 Some('n') => {
                     self.clear_secret_buffers();
+                    self.label_input_buf.clear();
                     self.pending_encrypt_output = None;
                     self.modal_error = None;
                     self.modal = ModalState::NewKeypair {
                         for_encrypt: false,
                         auto_generate: true,
+                        focus_field: 0,
+                    };
+                }
+                Some('e') => {
+                    self.open_export_key_bundle_modal();
+                }
+                Some('i') => {
+                    self.clear_secret_buffers();
+                    self.pending_browser_return_modal = None;
+                    self.modal_error = None;
+                    self.modal = ModalState::ImportKeyBundle {
+                        bundle_path: String::new(),
+                        label: String::new(),
+                        force: false,
                         focus_field: 0,
                     };
                 }
@@ -222,6 +238,44 @@ impl TuiApp {
                 _ => {}
             },
         }
+    }
+
+    fn open_export_key_bundle_modal(&mut self) {
+        let Some(entry) = self.keyring.get(self.selected_key_idx).cloned() else {
+            let msg = self
+                .lang
+                .pick("No keypair selected to export.", "当前未选中任何密钥对，无法导出公钥包。");
+            self.set_status(StatusKind::Warning, msg);
+            return;
+        };
+        if entry.ed25519_enc_path.is_none()
+            || entry.ed25519_pub_path.is_none()
+            || entry.x25519_pub_path.is_none()
+        {
+            let disp = entry.display_name();
+            let msg = match self.lang {
+                UiLang::En => format!(
+                    "Key {} cannot be exported as a self-signed bundle — requires own Ed25519 private key plus both public keys.",
+                    disp
+                ),
+                UiLang::Zh => format!(
+                    "密钥 {} 无法导出自签名公钥包（需要本机 Ed25519 私钥及双公钥齐全）。",
+                    disp
+                ),
+            };
+            self.set_status(StatusKind::Error, msg);
+            return;
+        }
+        self.clear_secret_buffers();
+        self.pending_browser_return_modal = None;
+        self.modal_error = None;
+        self.modal = ModalState::ExportKeyBundle {
+            fingerprint: entry.fingerprint.clone(),
+            display_name: entry.display_name(),
+            output_path: String::new(),
+            force: false,
+            focus_field: 0,
+        };
     }
 
     pub(super) fn handle_password_key(&mut self, key: KeyEvent) {

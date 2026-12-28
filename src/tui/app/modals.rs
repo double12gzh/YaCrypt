@@ -7,7 +7,7 @@ use super::{
     StatusKind, SummaryKind, TuiApp,
 };
 use crate::tui::i18n::{help_guide_lines, UiLang};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use yacrypt_core::{
     constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH},
@@ -16,8 +16,9 @@ use yacrypt_core::{
         decrypt_file_symmetric, encrypt_file_symmetric, preflight_validate_recipient_pubkey,
     },
     keystore::{
-        change_keypair_password, generate_and_store_keys_in_dir, load_signing_key_with_password,
-        set_key_label,
+        change_keypair_password, export_public_key_bundle, generate_and_store_keys_with_label,
+        import_public_key_bundle, load_signing_key_with_password, set_key_label,
+        validate_key_label,
     },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
@@ -58,8 +59,17 @@ impl TuiApp {
         }
 
         if key.code == KeyCode::Esc {
+            if matches!(self.modal, ModalState::FileBrowser { .. }) {
+                if let Some(return_modal) = self.pending_browser_return_modal.take() {
+                    self.modal_error = None;
+                    self.browser_for_recipient_key = false;
+                    self.modal = return_modal;
+                    return;
+                }
+            }
             self.clear_secret_buffers();
             self.pending_encrypt_output = None;
+            self.pending_browser_return_modal = None;
             self.label_input_buf.clear();
             self.modal_error = None;
             self.browser_for_recipient_key = false;
@@ -103,6 +113,26 @@ impl TuiApp {
             }
             ModalState::SetKeyLabel { fingerprint, .. } => {
                 self.handle_set_key_label_modal(key, fingerprint);
+            }
+            ModalState::ExportKeyBundle {
+                fingerprint,
+                display_name,
+                output_path,
+                force,
+                focus_field,
+            } => {
+                self.handle_export_key_bundle_modal(
+                    key,
+                    fingerprint,
+                    display_name,
+                    output_path,
+                    force,
+                    focus_field,
+                    pre_heavy_op,
+                );
+            }
+            ModalState::ImportKeyBundle { bundle_path, label, force, focus_field } => {
+                self.handle_import_key_bundle_modal(key, bundle_path, label, force, focus_field);
             }
             ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden } => {
                 self.handle_file_browser_modal(
@@ -334,15 +364,18 @@ impl TuiApp {
 
     fn step_new_keypair_focus(auto_generate: bool, focus_field: usize, forward: bool) -> usize {
         if auto_generate {
-            if focus_field == 0 {
-                3
-            } else {
-                0
+            match (focus_field, forward) {
+                (0, true) => 3,
+                (3, true) => 4,
+                (4, true) => 0,
+                (0, false) => 4,
+                (4, false) => 3,
+                _ => 0,
             }
         } else if forward {
-            (focus_field + 1) % 4
+            (focus_field + 1) % 5
         } else {
-            (focus_field + 3) % 4
+            (focus_field + 4) % 5
         }
     }
 
@@ -370,6 +403,47 @@ impl TuiApp {
         }
     }
 
+    fn edit_new_keypair_field(
+        &mut self,
+        key: KeyEvent,
+        auto_generate: bool,
+        focus_field: usize,
+    ) -> bool {
+        if is_clear_line_key(key) {
+            if focus_field == 3 {
+                self.label_input_buf.clear();
+            } else if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field)
+            {
+                reset_secret_buffer(buf);
+            }
+            self.modal_error = None;
+            return true;
+        }
+        if is_backspace_key(key) {
+            if focus_field == 3 {
+                self.label_input_buf.pop();
+            } else if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field)
+            {
+                pop_secret_char(buf);
+            }
+            self.modal_error = None;
+            return true;
+        }
+        if let Some(c) = plain_char(key) {
+            if focus_field == 3 {
+                self.label_input_buf.push(c);
+                self.modal_error = None;
+                return true;
+            }
+            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
+                push_secret_char(buf, c);
+                self.modal_error = None;
+                return true;
+            }
+        }
+        false
+    }
+
     fn handle_new_keypair_modal<F>(
         &mut self,
         key: KeyEvent,
@@ -389,31 +463,29 @@ impl TuiApp {
         } else if plain_char(key) == Some(' ') && focus_field == 0 {
             self.toggle_new_keypair_auto_generate(&mut auto_generate);
             self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
-        } else if is_clear_line_key(key) {
-            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
-                reset_secret_buffer(buf);
-            }
-            self.modal_error = None;
-        } else if is_backspace_key(key) {
-            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
-                pop_secret_char(buf);
-            }
-            self.modal_error = None;
         } else if key.code == KeyCode::Enter {
-            if focus_field == 0 {
-                self.toggle_new_keypair_auto_generate(&mut auto_generate);
-                self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
-            } else if !auto_generate && focus_field == 1 {
-                focus_field = 2;
-                self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
-            } else if (auto_generate && focus_field == 3) || (!auto_generate && focus_field >= 2) {
-                self.submit_new_keypair(for_encrypt, auto_generate, pre_heavy_op);
+            match focus_field {
+                0 => {
+                    self.toggle_new_keypair_auto_generate(&mut auto_generate);
+                    self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
+                }
+                1 if !auto_generate => {
+                    self.modal =
+                        ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 2 };
+                }
+                2 if !auto_generate => {
+                    self.modal =
+                        ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 3 };
+                }
+                3 => {
+                    self.modal =
+                        ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 4 };
+                }
+                4 => self.submit_new_keypair(for_encrypt, auto_generate, pre_heavy_op),
+                _ => {}
             }
-        } else if let Some(c) = plain_char(key) {
-            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
-                push_secret_char(buf, c);
-                self.modal_error = None;
-            }
+        } else {
+            self.edit_new_keypair_field(key, auto_generate, focus_field);
         }
     }
 
@@ -521,6 +593,410 @@ impl TuiApp {
         }
     }
 
+    fn is_open_browser_ctrl_o(key: KeyEvent) -> bool {
+        key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
+            && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O'))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_export_key_bundle_modal<F>(
+        &mut self,
+        key: KeyEvent,
+        fingerprint: String,
+        display_name: String,
+        mut output_path: String,
+        mut force: bool,
+        mut focus_field: usize,
+        pre_heavy_op: &mut F,
+    ) where
+        F: FnMut(&Self),
+    {
+        if Self::is_open_browser_ctrl_o(key) && focus_field == 0 {
+            self.pending_browser_return_modal = Some(ModalState::ExportKeyBundle {
+                fingerprint,
+                display_name,
+                output_path,
+                force,
+                focus_field: 0,
+            });
+            self.open_file_browser(FileBrowserTarget::KeyExportOutput);
+            return;
+        }
+        if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
+            focus_field = (focus_field + 3) % 4;
+        } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
+            focus_field = (focus_field + 1) % 4;
+        } else if plain_char(key) == Some(' ') && focus_field == 2 {
+            force = !force;
+            self.modal_error = None;
+        } else if is_clear_line_key(key) {
+            if focus_field == 0 {
+                output_path.clear();
+            } else if focus_field == 1 {
+                reset_secret_buffer(&mut self.password_buf);
+            }
+            self.modal_error = None;
+        } else if is_backspace_key(key) {
+            if focus_field == 0 {
+                output_path.pop();
+            } else if focus_field == 1 {
+                pop_secret_char(&mut self.password_buf);
+            }
+            self.modal_error = None;
+        } else if key.code == KeyCode::Enter {
+            match focus_field {
+                0 => focus_field = 1,
+                2 => {
+                    force = !force;
+                    self.modal_error = None;
+                }
+                1 | 3 => {
+                    self.submit_export_key_bundle(
+                        fingerprint,
+                        display_name,
+                        output_path,
+                        force,
+                        pre_heavy_op,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        } else if let Some(c) = plain_char(key) {
+            if focus_field == 0 {
+                output_path.push(c);
+                self.modal_error = None;
+            } else if focus_field == 1 {
+                push_secret_char(&mut self.password_buf, c);
+                self.modal_error = None;
+            }
+        }
+        self.modal = ModalState::ExportKeyBundle {
+            fingerprint,
+            display_name,
+            output_path,
+            force,
+            focus_field,
+        };
+    }
+
+    fn submit_export_key_bundle<F>(
+        &mut self,
+        fingerprint: String,
+        display_name: String,
+        output_path: String,
+        force: bool,
+        pre_heavy_op: &mut F,
+    ) where
+        F: FnMut(&Self),
+    {
+        if self.password_buf.is_empty() {
+            let warn = self.lang.pick(
+                "Please enter the Ed25519 signing key backup password.",
+                "请输入 Ed25519 签名私钥的备份口令。",
+            );
+            self.modal_error = Some(format!("❌ {}", warn));
+            self.modal = ModalState::ExportKeyBundle {
+                fingerprint,
+                display_name,
+                output_path,
+                force,
+                focus_field: 1,
+            };
+            self.set_status(StatusKind::Error, warn);
+            return;
+        }
+        let pass = self.password_buf.clone();
+        self.clear_secret_buffers();
+        self.modal_error = None;
+        self.modal = ModalState::None;
+
+        let ks_dir = self.keystore_dir.clone();
+        let trimmed_out = output_path.trim();
+        let out_opt = (!trimmed_out.is_empty()).then(|| PathBuf::from(trimmed_out));
+        let busy_msg = self.lang.pick(
+            "⏳ Unlocking Ed25519 key (Argon2id 64 MiB) & exporting signed public key bundle...",
+            "⏳ 正在解锁 Ed25519 私钥（Argon2id 64 MiB）并签发合并公钥包...",
+        );
+        let res = self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| {
+            export_public_key_bundle(&ks_dir, &fingerprint, &pass, out_opt.as_deref(), force)
+        });
+        match res {
+            Ok((fp, written_path)) => {
+                let msg = match self.lang {
+                    UiLang::En => format!(
+                        "✅ Exported self-signed public key bundle ({}) -> {}",
+                        &fp[..12],
+                        written_path.display()
+                    ),
+                    UiLang::Zh => format!(
+                        "✅ 已导出自签名合并公钥包 ({}) -> {}",
+                        &fp[..12],
+                        written_path.display()
+                    ),
+                };
+                self.set_status(StatusKind::Success, msg);
+            }
+            Err(e) => {
+                self.modal_error = Some(format!("❌ {}", e));
+                self.modal = ModalState::ExportKeyBundle {
+                    fingerprint,
+                    display_name,
+                    output_path,
+                    force,
+                    focus_field: 1,
+                };
+                let prefix = self.lang.pick("❌ Key export failed", "❌ 公钥包导出失败");
+                self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
+            }
+        }
+    }
+
+    fn handle_import_key_bundle_modal(
+        &mut self,
+        key: KeyEvent,
+        mut bundle_path: String,
+        mut label: String,
+        mut force: bool,
+        mut focus_field: usize,
+    ) {
+        if Self::is_open_browser_ctrl_o(key) && focus_field == 0 {
+            self.pending_browser_return_modal =
+                Some(ModalState::ImportKeyBundle { bundle_path, label, force, focus_field: 0 });
+            self.open_file_browser(FileBrowserTarget::KeyImportBundle);
+            return;
+        }
+        if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
+            focus_field = (focus_field + 3) % 4;
+        } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
+            focus_field = (focus_field + 1) % 4;
+        } else if plain_char(key) == Some(' ') && focus_field == 2 {
+            force = !force;
+            self.modal_error = None;
+        } else if is_clear_line_key(key) {
+            if focus_field == 0 {
+                bundle_path.clear();
+            } else if focus_field == 1 {
+                label.clear();
+            }
+            self.modal_error = None;
+        } else if is_backspace_key(key) {
+            if focus_field == 0 {
+                bundle_path.pop();
+            } else if focus_field == 1 {
+                label.pop();
+            }
+            self.modal_error = None;
+        } else if key.code == KeyCode::Enter {
+            match focus_field {
+                0 => focus_field = 1,
+                1 => focus_field = 3,
+                2 => {
+                    force = !force;
+                    self.modal_error = None;
+                }
+                3 => {
+                    self.submit_import_key_bundle(bundle_path, label, force);
+                    return;
+                }
+                _ => {}
+            }
+        } else if let Some(c) = plain_char(key) {
+            if focus_field == 0 {
+                bundle_path.push(c);
+                self.modal_error = None;
+            } else if focus_field == 1 {
+                label.push(c);
+                self.modal_error = None;
+            }
+        }
+        self.modal = ModalState::ImportKeyBundle { bundle_path, label, force, focus_field };
+    }
+
+    fn submit_import_key_bundle(&mut self, bundle_path: String, label: String, force: bool) {
+        let trimmed_path = bundle_path.trim();
+        if trimmed_path.is_empty() {
+            let warn = self.lang.pick(
+                "Please specify a public key bundle (.asc) file path (or press Ctrl+O to browse).",
+                "请输入合并公钥包（.asc）路径，或按 Ctrl+O 打开文件浏览器选择。",
+            );
+            self.modal_error = Some(format!("❌ {}", warn));
+            self.modal = ModalState::ImportKeyBundle { bundle_path, label, force, focus_field: 0 };
+            self.set_status(StatusKind::Error, warn);
+            return;
+        }
+        let trimmed_label = label.trim();
+        let label_opt = (!trimmed_label.is_empty()).then_some(trimmed_label);
+        match import_public_key_bundle(
+            &self.keystore_dir,
+            &PathBuf::from(trimmed_path),
+            label_opt,
+            force,
+        ) {
+            Ok(fp) => {
+                self.modal_error = None;
+                self.modal = ModalState::None;
+                self.refresh_keyring();
+                if let Some(pos) = self.keyring.iter().position(|k| k.fingerprint == fp) {
+                    self.selected_key_idx = pos;
+                }
+                let msg = match (label_opt, self.lang) {
+                    (Some(lbl), UiLang::En) => format!(
+                        "✅ Verified & imported peer public key bundle [{}] ({})",
+                        lbl,
+                        &fp[..12]
+                    ),
+                    (Some(lbl), UiLang::Zh) => {
+                        format!("✅ 已验签并导入对端公钥包 [{}] ({})", lbl, &fp[..12])
+                    }
+                    (None, UiLang::En) => {
+                        format!("✅ Verified & imported peer public key bundle ({})", &fp[..12])
+                    }
+                    (None, UiLang::Zh) => {
+                        format!("✅ 已验签并导入对端公钥包 ({})", &fp[..12])
+                    }
+                };
+                self.set_status(StatusKind::Success, msg);
+            }
+            Err(e) => {
+                self.modal_error = Some(format!("❌ {}", e));
+                self.modal =
+                    ModalState::ImportKeyBundle { bundle_path, label, force, focus_field: 0 };
+                let prefix = self.lang.pick("❌ Key import failed", "❌ 公钥包导入失败");
+                self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
+            }
+        }
+    }
+
+    fn apply_file_browser_dir_prefix(&mut self, target: FileBrowserTarget, formatted: String) {
+        self.modal_error = None;
+        if target == FileBrowserTarget::KeyExportOutput {
+            if let Some(ModalState::ExportKeyBundle { fingerprint, display_name, force, .. }) =
+                self.pending_browser_return_modal.take()
+            {
+                self.modal = ModalState::ExportKeyBundle {
+                    fingerprint,
+                    display_name,
+                    output_path: formatted.clone(),
+                    force,
+                    focus_field: 0,
+                };
+            } else {
+                self.modal = ModalState::None;
+            }
+        } else {
+            self.modal = ModalState::None;
+            match target {
+                FileBrowserTarget::EncryptOutput => self.enc_output_path = formatted.clone(),
+                FileBrowserTarget::DecryptOutput => self.dec_output_path = formatted.clone(),
+                _ => {}
+            }
+        }
+        let msg = match self.lang {
+            UiLang::En => {
+                format!("Selected output directory prefix: {} (append filename)", formatted)
+            }
+            UiLang::Zh => {
+                format!("已选择输出目录前缀: {}（请补充输出文件名）", formatted)
+            }
+        };
+        self.set_status(StatusKind::Info, msg);
+    }
+
+    fn apply_file_browser_selected_file(
+        &mut self,
+        target: FileBrowserTarget,
+        for_rec_key: bool,
+        formatted: String,
+    ) {
+        self.browser_for_recipient_key = false;
+        self.modal_error = None;
+        self.modal = ModalState::None;
+        if for_rec_key {
+            self.enc_external_pub_path = formatted.clone();
+            let msg = match self.lang {
+                UiLang::En => format!("Selected external recipient public key: {}", formatted),
+                UiLang::Zh => format!("已选择外部接收方公钥: {}", formatted),
+            };
+            self.set_status(StatusKind::Info, msg);
+            return;
+        }
+        match target {
+            FileBrowserTarget::EncryptInput => {
+                self.enc_input_path = formatted.clone();
+                let msg = match self.lang {
+                    UiLang::En => format!("Selected input file: {}", formatted),
+                    UiLang::Zh => format!("已选择待加密文件: {}", formatted),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
+            FileBrowserTarget::EncryptOutput => {
+                self.enc_output_path = formatted.clone();
+                let msg = match self.lang {
+                    UiLang::En => format!("Selected output path: {}", formatted),
+                    UiLang::Zh => format!("已选择输出路径: {}", formatted),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
+            FileBrowserTarget::DecryptInput => {
+                self.dec_input_path = formatted.clone();
+                self.update_decrypt_inspection();
+                let msg = match self.lang {
+                    UiLang::En => format!("Selected & inspected encrypted file: {}", formatted),
+                    UiLang::Zh => format!("已选择并透视加密文件: {}", formatted),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
+            FileBrowserTarget::DecryptOutput => {
+                self.dec_output_path = formatted.clone();
+                let msg = match self.lang {
+                    UiLang::En => format!("Selected output path: {}", formatted),
+                    UiLang::Zh => format!("已选择输出路径: {}", formatted),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
+            FileBrowserTarget::KeyExportOutput => {
+                if let Some(ModalState::ExportKeyBundle {
+                    fingerprint, display_name, force, ..
+                }) = self.pending_browser_return_modal.take()
+                {
+                    self.modal = ModalState::ExportKeyBundle {
+                        fingerprint,
+                        display_name,
+                        output_path: formatted.clone(),
+                        force,
+                        focus_field: 1,
+                    };
+                }
+                let msg = match self.lang {
+                    UiLang::En => format!("Selected bundle output path: {}", formatted),
+                    UiLang::Zh => format!("已选择公钥包输出路径: {}", formatted),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
+            FileBrowserTarget::KeyImportBundle => {
+                if let Some(ModalState::ImportKeyBundle { label, force, .. }) =
+                    self.pending_browser_return_modal.take()
+                {
+                    self.modal = ModalState::ImportKeyBundle {
+                        bundle_path: formatted.clone(),
+                        label,
+                        force,
+                        focus_field: 1,
+                    };
+                }
+                let msg = match self.lang {
+                    UiLang::En => format!("Selected peer bundle: {}", formatted),
+                    UiLang::Zh => format!("已选择对端公钥包: {}", formatted),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
+        }
+    }
+
     fn handle_file_browser_modal(
         &mut self,
         key: KeyEvent,
@@ -551,7 +1027,12 @@ impl TuiApp {
             }
         } else if ch == Some(' ')
             && !self.browser_for_recipient_key
-            && matches!(target, FileBrowserTarget::EncryptOutput | FileBrowserTarget::DecryptOutput)
+            && matches!(
+                target,
+                FileBrowserTarget::EncryptOutput
+                    | FileBrowserTarget::DecryptOutput
+                    | FileBrowserTarget::KeyExportOutput
+            )
         {
             let dir_path = entries
                 .get(selected_idx)
@@ -562,22 +1043,7 @@ impl TuiApp {
             if !formatted.ends_with('/') {
                 formatted.push('/');
             }
-            self.modal_error = None;
-            self.modal = ModalState::None;
-            match target {
-                FileBrowserTarget::EncryptOutput => self.enc_output_path = formatted.clone(),
-                FileBrowserTarget::DecryptOutput => self.dec_output_path = formatted.clone(),
-                _ => {}
-            }
-            let msg = match self.lang {
-                UiLang::En => {
-                    format!("Selected output directory prefix: {} (append filename)", formatted)
-                }
-                UiLang::Zh => {
-                    format!("已选择输出目录前缀: {}（请补充输出文件名）", formatted)
-                }
-            };
-            self.set_status(StatusKind::Info, msg);
+            self.apply_file_browser_dir_prefix(target, formatted);
         } else if matches!(key.code, KeyCode::Enter | KeyCode::Right) || ch == Some('l') {
             let Some(chosen) = entries.get(selected_idx).cloned() else {
                 return;
@@ -587,59 +1053,7 @@ impl TuiApp {
             } else if key.code == KeyCode::Enter {
                 let formatted = Self::format_selected_path(&chosen.path);
                 let for_rec_key = self.browser_for_recipient_key;
-                self.browser_for_recipient_key = false;
-                self.modal_error = None;
-                self.modal = ModalState::None;
-                if for_rec_key {
-                    self.enc_external_pub_path = formatted.clone();
-                    let msg = match self.lang {
-                        UiLang::En => {
-                            format!("Selected external recipient public key: {}", formatted)
-                        }
-                        UiLang::Zh => format!("已选择外部接收方公钥: {}", formatted),
-                    };
-                    self.set_status(StatusKind::Info, msg);
-                } else {
-                    match target {
-                        FileBrowserTarget::EncryptInput => {
-                            self.enc_input_path = formatted.clone();
-                            let msg = match self.lang {
-                                UiLang::En => format!("Selected input file: {}", formatted),
-                                UiLang::Zh => format!("已选择待加密文件: {}", formatted),
-                            };
-                            self.set_status(StatusKind::Info, msg);
-                        }
-                        FileBrowserTarget::EncryptOutput => {
-                            self.enc_output_path = formatted.clone();
-                            let msg = match self.lang {
-                                UiLang::En => format!("Selected output path: {}", formatted),
-                                UiLang::Zh => format!("已选择输出路径: {}", formatted),
-                            };
-                            self.set_status(StatusKind::Info, msg);
-                        }
-                        FileBrowserTarget::DecryptInput => {
-                            self.dec_input_path = formatted.clone();
-                            self.update_decrypt_inspection();
-                            let msg = match self.lang {
-                                UiLang::En => {
-                                    format!("Selected & inspected encrypted file: {}", formatted)
-                                }
-                                UiLang::Zh => {
-                                    format!("已选择并透视加密文件: {}", formatted)
-                                }
-                            };
-                            self.set_status(StatusKind::Info, msg);
-                        }
-                        FileBrowserTarget::DecryptOutput => {
-                            self.dec_output_path = formatted.clone();
-                            let msg = match self.lang {
-                                UiLang::En => format!("Selected output path: {}", formatted),
-                                UiLang::Zh => format!("已选择输出路径: {}", formatted),
-                            };
-                            self.set_status(StatusKind::Info, msg);
-                        }
-                    }
-                }
+                self.apply_file_browser_selected_file(target, for_rec_key, formatted);
             }
         }
     }
@@ -749,6 +1163,21 @@ impl TuiApp {
         F: FnMut(&Self),
     {
         self.backup_modal_encrypted_file = None;
+        let trimmed_label = self.label_input_buf.trim().to_string();
+        let label_opt = if trimmed_label.is_empty() {
+            None
+        } else {
+            match validate_key_label(&trimmed_label) {
+                Ok(clean) => Some(clean),
+                Err(e) => {
+                    self.modal =
+                        ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 3 };
+                    self.modal_error = Some(format!("❌ {}", e));
+                    self.set_status(StatusKind::Error, format!("{}", e));
+                    return;
+                }
+            }
+        };
         let user_pw: Option<Zeroizing<String>> = if auto_generate {
             None
         } else {
@@ -766,6 +1195,7 @@ impl TuiApp {
         };
 
         self.clear_secret_buffers();
+        self.label_input_buf.clear();
         self.modal_error = None;
         self.modal = ModalState::None;
 
@@ -792,7 +1222,7 @@ impl TuiApp {
                     &input_path,
                     user_pw.as_deref().map(|s| s.as_str()),
                     out_opt.as_deref(),
-                    None,
+                    label_opt.as_deref(),
                     write_instr,
                     force,
                 )
@@ -881,7 +1311,11 @@ impl TuiApp {
                 "⏳ 正在生成 Ed25519+X25519 密钥对并加密私钥备份（Argon2id 2×64 MiB）...",
             );
             let res = self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| {
-                generate_and_store_keys_in_dir(&ks_dir, user_pw.as_deref().map(|s| s.as_str()))
+                generate_and_store_keys_with_label(
+                    &ks_dir,
+                    user_pw.as_deref().map(|s| s.as_str()),
+                    label_opt.as_deref(),
+                )
             });
 
             match res {

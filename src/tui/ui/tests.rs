@@ -421,3 +421,44 @@ fn file_browser_renders_modal_error_and_output_space_hint() {
 
     let _ = std::fs::remove_dir_all(&fb_dir);
 }
+
+#[test]
+fn export_import_bundle_and_new_keypair_label_modals_render_in_en_and_zh() {
+    let mut terminal = Terminal::new(TestBackend::new(112, 30)).unwrap();
+    let mut app = TuiApp::new(PathBuf::from("non_existent_keystore_for_test"));
+
+    app.label_input_buf = "work-laptop".into();
+    app.modal = ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 3 };
+    let nk_en = render_logical_text(&mut terminal, &app);
+    assert!(nk_en.contains("Local Label (optional):"), "missing En label field:\n{}", nk_en);
+    assert!(nk_en.contains("work-laptop"), "missing typed label:\n{}", nk_en);
+
+    app.modal = ModalState::ExportKeyBundle {
+        fingerprint: "A".repeat(64),
+        display_name: "alice".into(),
+        output_path: "alice.bundle.asc".into(),
+        force: false,
+        focus_field: 1,
+    };
+    let exp_en = render_logical_text(&mut terminal, &app);
+    assert!(
+        exp_en.contains("Export Signed Public Key Bundle"),
+        "missing En export title:\n{}",
+        exp_en
+    );
+    assert!(exp_en.contains("alice.bundle.asc"));
+
+    app.lang = UiLang::Zh;
+    let exp_zh = render_logical_text(&mut terminal, &app);
+    assert!(exp_zh.contains("导出自签名公钥包"), "missing Zh export title:\n{}", exp_zh);
+
+    app.modal = ModalState::ImportKeyBundle {
+        bundle_path: "peer.bundle.asc".into(),
+        label: "bob".into(),
+        force: true,
+        focus_field: 0,
+    };
+    let imp_zh = render_logical_text(&mut terminal, &app);
+    assert!(imp_zh.contains("导入对端公钥包"), "missing Zh import title:\n{}", imp_zh);
+    assert!(imp_zh.contains("peer.bundle.asc"));
+}
