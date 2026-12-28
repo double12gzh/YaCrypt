@@ -462,3 +462,63 @@ fn export_import_bundle_and_new_keypair_label_modals_render_in_en_and_zh() {
     assert!(imp_zh.contains("导入对端公钥包"), "missing Zh import title:\n{}", imp_zh);
     assert!(imp_zh.contains("peer.bundle.asc"));
 }
+
+#[test]
+fn help_guide_max_scroll_matches_exact_ratatui_wrapped_bottom_row() {
+    use crate::tui::i18n::help_guide_lines;
+    use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+
+    let ks = PathBuf::from("/tmp/yacrypt_help_wrap_exact_test/keystore");
+    for (w, h) in [(120u16, 36u16), (80, 12)] {
+        for lang in [UiLang::En, UiLang::Zh] {
+            let max_scroll = super::help_guide_max_scroll(lang, &ks, w, h);
+            let lines = help_guide_lines(lang, &ks);
+            let help_area = super::centered_rect_min(86, 84, 72, 18, Rect::new(0, 0, w, h));
+            let bottom_y = help_area.y + help_area.height - 2;
+            let x_start = help_area.x + 1;
+            let x_end = help_area.x + help_area.width - 1;
+
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| {
+                let p = Paragraph::new(lines.clone())
+                    .block(Block::default().borders(Borders::ALL))
+                    .wrap(Wrap { trim: false })
+                    .scroll((max_scroll, 0));
+                f.render_widget(p, help_area);
+            })
+            .unwrap();
+            let row_at_max: String = (x_start..x_end)
+                .map(|x| term.backend().buffer().cell((x, bottom_y)).unwrap().symbol())
+                .collect();
+            assert!(
+                !row_at_max.trim().is_empty(),
+                "viewport {}x{} {:?}: bottom row should contain final wrapped line at max_scroll={}",
+                w,
+                h,
+                lang,
+                max_scroll
+            );
+
+            term.draw(|f| {
+                let p = Paragraph::new(lines.clone())
+                    .block(Block::default().borders(Borders::ALL))
+                    .wrap(Wrap { trim: false })
+                    .scroll((max_scroll.saturating_add(1), 0));
+                f.render_widget(p, help_area);
+            })
+            .unwrap();
+            let row_past_max: String = (x_start..x_end)
+                .map(|x| term.backend().buffer().cell((x, bottom_y)).unwrap().symbol())
+                .collect();
+            assert!(
+                row_past_max.trim().is_empty(),
+                "viewport {}x{} {:?}: bottom row should be blank at max_scroll+1 ({}), got {:?}",
+                w,
+                h,
+                lang,
+                max_scroll + 1,
+                row_past_max
+            );
+        }
+    }
+}

@@ -3,6 +3,8 @@
 mod modals;
 mod tabs;
 
+pub(crate) use modals::help_guide_max_scroll;
+
 #[cfg(test)]
 mod tests;
 

@@ -6,7 +6,7 @@ use super::{
     CompanionInstrStatus, FileBrowserEntry, FileBrowserTarget, ModalState, PasswordAction,
     StatusKind, SummaryKind, TuiApp,
 };
-use crate::tui::i18n::{help_guide_lines, UiLang};
+use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use yacrypt_core::{
@@ -247,17 +247,13 @@ impl TuiApp {
         }
     }
 
-    fn handle_help_guide_modal(&mut self, key: KeyEvent, mut scroll: u16) {
-        let max_scroll = help_guide_lines(self.lang, &self.keystore_dir)
-            .iter()
-            .map(|l| l.width().max(1).div_ceil(56))
-            .sum::<usize>()
-            .saturating_sub(6)
-            .min(u16::MAX as usize) as u16;
+    fn handle_help_guide_modal(&mut self, key: KeyEvent, scroll: u16) {
         if key.code == KeyCode::F(2) || plain_char(key) == Some('L') {
             self.toggle_lang();
             return;
         }
+        let max_scroll = self.help_guide_max_scroll();
+        let mut scroll = scroll.min(max_scroll);
         let ch = plain_char(key);
         if key.code == KeyCode::Up || ch == Some('k') {
             scroll = scroll.saturating_sub(1);
@@ -281,6 +277,10 @@ impl TuiApp {
         }
         if key.code == KeyCode::Home || ch == Some('g') {
             self.modal = ModalState::HelpGuide { scroll: 0 };
+            return;
+        }
+        if key.code == KeyCode::End || ch == Some('G') {
+            self.modal = ModalState::HelpGuide { scroll: max_scroll };
             return;
         }
         if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::F(1))

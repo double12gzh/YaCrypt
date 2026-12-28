@@ -145,6 +145,9 @@ fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut TuiApp,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(sz) = terminal.size() {
+        app.set_viewport_size(sz.width, sz.height);
+    }
     let mut needs_redraw = true;
     loop {
         if needs_redraw {
@@ -173,7 +176,8 @@ fn run_event_loop(
                     dispatch_paste_event(app, &mut pasted);
                     needs_redraw = true;
                 }
-                Event::Resize(_, _) => {
+                Event::Resize(w, h) => {
+                    app.set_viewport_size(w, h);
                     needs_redraw = true;
                 }
                 _ => {}

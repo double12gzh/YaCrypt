@@ -95,6 +95,7 @@ pub struct TuiApp {
     pub(super) drain_events_requested: bool,
     pub browser_for_recipient_key: bool,
     pub(super) pending_browser_return_modal: Option<ModalState>,
+    pub viewport_size: (u16, u16),
 }
 
 impl Drop for TuiApp {
@@ -166,6 +167,7 @@ impl TuiApp {
             drain_events_requested: false,
             browser_for_recipient_key: false,
             pending_browser_return_modal: None,
+            viewport_size: (80, 24),
         };
         app.refresh_keyring();
         // 默认优先选中本地已有的完整自有密钥对，避免在已有密钥时误触发反复新建密钥对
@@ -207,9 +209,34 @@ impl TuiApp {
         true
     }
 
+    /// 同步终端当前视口尺寸，并在 `HelpGuide` 打开时立即按新视口折行上限收口滚动偏移
+    pub fn set_viewport_size(&mut self, width: u16, height: u16) {
+        self.viewport_size = (width, height);
+        self.clamp_help_guide_scroll();
+    }
+
+    pub(crate) fn help_guide_max_scroll(&self) -> u16 {
+        crate::tui::ui::help_guide_max_scroll(
+            self.lang,
+            &self.keystore_dir,
+            self.viewport_size.0,
+            self.viewport_size.1,
+        )
+    }
+
+    pub(super) fn clamp_help_guide_scroll(&mut self) {
+        if let ModalState::HelpGuide { scroll } = self.modal {
+            let max_scroll = self.help_guide_max_scroll();
+            if scroll > max_scroll {
+                self.modal = ModalState::HelpGuide { scroll: max_scroll };
+            }
+        }
+    }
+
     pub fn toggle_lang(&mut self) {
         self.lang = self.lang.toggle();
         self.lang.persist_if_keystore_exists(&self.keystore_dir);
+        self.clamp_help_guide_scroll();
         let msg = match self.lang {
             UiLang::Zh => "界面语言已切换为简体中文（按 Shift+L 或 F2 可切回英文）",
             UiLang::En => "Switched UI language to English (press Shift+L or F2 to switch to 中文)",

@@ -1063,3 +1063,49 @@ fn tui_new_keypair_label_and_keyring_bundle_export_import_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn help_guide_scroll_tracks_actual_viewport_size_and_clamps_on_resize_and_lang_switch() {
+    let ks = PathBuf::from("non_existent_keystore_help_scroll");
+    let mut app = TuiApp::new(ks);
+
+    // Narrow 80x12 viewport has strictly larger max_scroll than wide 140x40 viewport
+    app.set_viewport_size(80, 12);
+    let max_narrow = app.help_guide_max_scroll();
+    app.set_viewport_size(140, 40);
+    let max_wide = app.help_guide_max_scroll();
+    assert!(
+        max_narrow > max_wide && max_wide > 0,
+        "expected max_narrow ({}) > max_wide ({}) > 0",
+        max_narrow,
+        max_wide
+    );
+
+    // Spam PageDown/Down on wide viewport: scroll must stop at exact max_wide with zero ghost steps
+    app.modal = ModalState::HelpGuide { scroll: 0 };
+    for _ in 0..40 {
+        app.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    }
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: max_wide });
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: max_wide });
+    // Single Up press immediately scrolls up by 1 without eating excess scroll
+    app.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: max_wide - 1 });
+
+    // End / G jumps straight to exact bottom; resize from narrow to wide clamps scroll immediately
+    app.set_viewport_size(80, 12);
+    app.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: max_narrow });
+    app.set_viewport_size(140, 40);
+    assert_eq!(app.modal, ModalState::HelpGuide { scroll: max_wide });
+
+    // Toggling language while at bottom clamps scroll to the new language's exact max_scroll
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT));
+    let max_zh_wide = app.help_guide_max_scroll();
+    if let ModalState::HelpGuide { scroll } = app.modal {
+        assert!(scroll <= max_zh_wide, "scroll {} exceeded Zh max {}", scroll, max_zh_wide);
+    } else {
+        panic!("expected HelpGuide modal to remain open");
+    }
+}
