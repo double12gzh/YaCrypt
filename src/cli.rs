@@ -135,7 +135,7 @@ pub enum Commands {
         #[arg(short, long)]
         input: PathBuf,
         /// Recipient X25519 public key: .asc path, local label, or >=16-char fingerprint prefix (interactive on TTY if omitted)
-        #[arg(short, long, num_args = 0..=1, default_missing_value = "")]
+        #[arg(short, long)]
         public_key: Option<String>,
         /// Output encrypted file (default: anonymous <random>.pubenc in input directory)
         #[arg(short, long)]
@@ -1526,6 +1526,34 @@ mod tests {
     #[test]
     fn clap_conflicts_and_decrypt_private_key_require_value() {
         assert!(Cli::try_parse_from(["yacrypt", "decrypt", "secret.pubenc", "-p"]).is_err());
+        assert!(Cli::try_parse_from([
+            "yacrypt",
+            "encrypt-file-with-key",
+            "-i",
+            "secret.txt",
+            "-p"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "yacrypt",
+            "encrypt-file-with-key",
+            "-i",
+            "secret.txt",
+            "--public-key"
+        ])
+        .is_err());
+        assert!(
+            Cli::try_parse_from(["yacrypt", "encrypt-file-with-key", "-i", "secret.txt"]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "yacrypt",
+            "encrypt-file-with-key",
+            "-i",
+            "secret.txt",
+            "--public-key",
+            "alice"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["yacrypt", "decrypt", "secret.pubenc", "-c", "-p", "alice"])
             .is_err());
         assert!(Cli::try_parse_from([
