@@ -201,7 +201,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             Line::from(Span::styled("三、跨电脑迁移与常用命令速查", sec_style)),
             Line::from("  • 公钥模式跨电脑解密：带走 .pubenc + 整个 ~/.yacrypt/keystore（或 x25519_private）+ 口令；他人签名需另带发送方 public_<FP>.asc 并传 --signer。"),
             Line::from("  • 对称模式跨电脑解密：只带一个 .enc 文件 + 口令即可。"),
-            Line::from("  • 交换公钥给他人：CLI 运行 `yacrypt key-export <别名>`；导入他人：`yacrypt key-import <包> --label <名>`。"),
+            Line::from("  • 交换公钥给他人：在 [1] 密钥环按 `e` 导出 / 按 `i` 导入，或 CLI 运行 `yacrypt key-export <别名>` / `yacrypt key-import <包> --label <名>`。"),
             Line::from(Span::styled("  • 临时电脑用完提醒：拷贝走私钥备份后，记得清理该机 keystore 与明文文件。", dim_style)),
         ],
         UiLang::En => vec![
@@ -279,7 +279,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             Line::from(Span::styled("3. Cross-Machine & Key Exchange Cheat Sheet", sec_style)),
             Line::from("  • Pubkey mode (.pubenc): Copy .pubenc + keystore (or x25519_private) + password; for peer-signed files also bring sender's public_<FP>.asc (--signer)."),
             Line::from("  • Symmetric mode (.enc): Copy the single .enc file + remember password (no keystore needed)."),
-            Line::from("  • Exchange keys with peers: CLI `yacrypt key-export <label>` / `yacrypt key-import <file>`."),
+            Line::from("  • Exchange keys with peers: Press `e` (export) / `i` (import) in [1] Keyring, or CLI `yacrypt key-export <label>` / `yacrypt key-import <file>`."),
             Line::from(Span::styled("  • Shared machines: After copying keys out, wipe plaintext & local keystore.", dim_style)),
         ],
     }

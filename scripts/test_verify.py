@@ -229,10 +229,23 @@ fi
 
     def test_delivery_ci_makefile_and_packaging_contracts(self):
         cicd = (ROOT / ".github/workflows/cicd.yml").read_text(encoding="utf-8")
-        # 1. Least-privilege default permissions, no doc paths-ignore bypass, unconditional Linux check, PR/tag/dispatch-only macOS check+build, and fail-closed macOS cancellation fallback
+        # 1. Least-privilege default permissions, all GitHub Actions pinned to 40-char Commit SHA, no doc paths-ignore bypass, MSRV 1.88 check, unconditional Linux check, PR/tag/dispatch-only macOS check+build, cargo-deny binary cache, no redundant strip, and fail-closed macOS cancellation fallback
+        import re
         self.assertIn("\npermissions:\n  contents: read\n", cicd)
         self.assertNotIn("paths-ignore:", cicd)
+        uses_lines = re.findall(r"(?m)^\s*-?\s*uses:\s*(\S+)", cicd)
+        self.assertGreaterEqual(len(uses_lines), 10)
+        for ref in uses_lines:
+            self.assertRegex(
+                ref,
+                r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$",
+                f"CI action must be pinned to a 40-char commit SHA, got: {ref}",
+            )
+        self.assertNotIn('strip "target/', cicd, "redundant external strip should rely on Cargo.toml strip = true")
+        self.assertIn("~/.cargo/bin/cargo-deny", cicd)
         check_sec = cicd.split("publish-crate:", 1)[0]
+        self.assertIn("\n  check-msrv:\n", check_sec)
+        self.assertIn("cargo check --locked --workspace --all-targets --all-features", check_sec)
         self.assertIn("\n  check-linux:\n", check_sec)
         self.assertIn("runs-on: ubuntu-24.04", check_sec)
         self.assertIn("\n  check-macos:\n", check_sec)
@@ -253,8 +266,9 @@ fi
 
         # 2. publish-crate least privilege, fail-closed upstream checks, tag-vs-Cargo.toml version check, and crates.io User-Agent
         publish_sec = cicd.split("publish-crate:", 1)[1].split("create-release:", 1)[0]
-        self.assertIn("needs: [check-linux, check-macos, check-macos-fallback]", publish_sec)
+        self.assertIn("needs: [check-linux, check-msrv, check-macos, check-macos-fallback]", publish_sec)
         self.assertIn("needs.check-linux.result == 'success'", publish_sec)
+        self.assertIn("needs.check-msrv.result == 'success'", publish_sec)
         self.assertIn("(needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')", publish_sec)
         self.assertNotIn("contents: write", publish_sec)
         self.assertIn("GITHUB_REF_NAME", publish_sec)
@@ -263,8 +277,9 @@ fi
 
         # 3. create-release environment protection, fail-closed upstream checks, all 3 archive check, flat artifact checksums, SHA-pinned sigstore action (no bare pip PEP 668), verified git-cliff, random output delimiter
         release_sec = cicd.split("create-release:", 1)[1]
-        self.assertIn("needs: [check-linux, check-macos, check-macos-fallback]", release_sec)
+        self.assertIn("needs: [check-linux, check-msrv, check-macos, check-macos-fallback]", release_sec)
         self.assertIn("needs.check-linux.result == 'success'", release_sec)
+        self.assertIn("needs.check-msrv.result == 'success'", release_sec)
         self.assertIn("(needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')", release_sec)
         self.assertIn("yacrypt-macos-aarch64.tar.gz", release_sec)
         self.assertIn("yacrypt-macos-x86_64.tar.gz", release_sec)

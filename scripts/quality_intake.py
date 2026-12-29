@@ -10,7 +10,7 @@ from agentctl import git, require
 from agy_runner import worktree_digest
 
 BACKLOG_KIND = 'approved_backlog'
-SAFE_SOURCE = {'src/cli.rs', 'src/tui/mod.rs', 'src/tui/i18n.rs', 'docs/subsystems/interfaces.md'}
+SAFE_SOURCE = {'src/tui/mod.rs', 'src/tui/i18n.rs', 'docs/subsystems/interfaces.md'}
 PROTECTED_REDLINE_TESTS = {'tests/security_invariants.rs'}
 
 
@@ -90,6 +90,7 @@ def allowed_path(root, name):
     # Exact paths only; no directories, protected red-line tests, policy, crypto, dependencies or secret stores.
     safe = (
         name in SAFE_SOURCE
+        or (name.startswith('src/cli/') and name.endswith('.rs'))
         or (name.startswith('src/tui/app/') and name.endswith('.rs'))
         or (name.startswith('src/tui/ui/') and name.endswith('.rs'))
         or (name.startswith('tests/') and name.endswith('.rs'))

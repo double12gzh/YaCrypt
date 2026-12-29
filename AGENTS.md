@@ -24,7 +24,7 @@
 YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
   ├── src/main.rs           — 入口：disable_core_dumps / try_mlockall + CLI/TUI 路由分发（无参或 `tui` 启动 TUI）
   ├── src/lib.rs            — 前端共享库目标（避免二进制与集成测试重复编译及重复执行 TUI 单元测试）
-  ├── src/cli.rs            — Clap CLI 参数定义、dialoguer 终端密码提示与打印回显
+  ├── src/cli/              — Clap CLI 参数定义、终端交互与密钥/加解密/4-Shell 补全子模块（mod/args/helpers/key_cmds/crypto_cmds/completions/tests）
   ├── src/tui/              — Ratatui + Crossterm 4 合 1 交互式终端工作台
   │     ├── mod.rs          — Raw Mode 终端守卫、panic 恢复钩子、Bracketed Paste 零化与事件循环
   │     ├── app/            — 4 标签页状态机（mod/types/keyring/browser/encrypt/decrypt/modals/tests）与口令缓冲即时擦除
@@ -36,7 +36,7 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
         ├── src/error.rs    — 统一密码学与 I/O 错误类型 CryptError
         ├── src/workflow.rs — 高层工作流编排（加解密、新增密钥回滚、复用 crypto 流式头解析的免口令透视 inspect_file）
         ├── src/file_ops.rs — X25519 混合公钥加解密 (SCFv2) + 纯口令对称文件加解密 (SGPGv2) + Ed25519 签名验签
-        ├── src/keystore.rs — 密钥对生成、基于口令的私钥加密存储与恢复、本地密钥环扫描 (scan_keystore)
+        ├── src/keystore/   — 密钥对生成、私钥备份与改密、别名索引、自签名公钥包与密钥环扫描（mod/labels/ops/bundle/tests）
         ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, SGPGv1/SGPGv2 与 SCFv2 统一流式/零拷贝解包与打包)
         ├── src/password.rs — 拒绝采样高熵随机口令生成
         └── src/utils.rs    — 安全 I/O 辅助函数 (write_file_strict)、公钥指纹计算、AAD 转义与解析

@@ -172,8 +172,8 @@ class EvolutionTests(unittest.TestCase):
 
         # 1. Root Markdown broken links are detected while inline backtick code spans `[demo](fake.md)` are ignored
         (self.root/'README.md').write_text('Inline sample `[demo](not_a_real_link.md)` and real [broken](missing_root.md)\n')
-        (self.root/'src').mkdir();(self.root/'src/cli.rs').write_text('v0\n')
-        (self.root/'src/tui').mkdir();(self.root/'src/tui/app').mkdir();(self.root/'src/tui/app/mod.rs').write_text('v0\n')
+        (self.root/'src/cli').mkdir(parents=True);(self.root/'src/cli/mod.rs').write_text('v0\n')
+        (self.root/'src/tui/app').mkdir(parents=True);(self.root/'src/tui/app/mod.rs').write_text('v0\n')
         (self.root/'tests').mkdir()
         (self.root/'scripts').mkdir()
         for helper in ('agentctl.py','agy_runner.py'):
@@ -193,8 +193,8 @@ class EvolutionTests(unittest.TestCase):
         b1=Path(self.tmp.name)/'b1.json'
         b1.write_text(json.dumps(dict(
             title='Fix cli behavior',
-            goal='Fix src/cli.rs; optional new test file allowed.',
-            allowed_paths=['src/cli.rs','tests/optional_new.rs'],
+            goal='Fix src/cli/mod.rs; optional new test file allowed.',
+            allowed_paths=['src/cli/mod.rs','tests/optional_new.rs'],
             acceptance=['Behavior fixed'],
             reproduction=['cargo test'],
             evidence='Operator repro 1',
@@ -221,7 +221,7 @@ class EvolutionTests(unittest.TestCase):
                 p.read_text()
                 .replace(
                     "Path('docs/result.md').write_text('real fixture subprocess\\n')",
-                    "(Path('src/tui/app/mod.rs') if 'src/tui/app/mod.rs' in a[-1] else Path('src/cli.rs')).write_text('real fixture subprocess\\n')",
+                    "(Path('src/tui/app/mod.rs') if 'src/tui/app/mod.rs' in a[-1] else Path('src/cli/mod.rs')).write_text('real fixture subprocess\\n')",
                 )
                 .replace("['test-gemini','test-claude']","['o3-mini','claude-test']")
                 .replace("test-gemini","o3-mini")

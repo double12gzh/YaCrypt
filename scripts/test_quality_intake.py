@@ -18,12 +18,12 @@ import quality_intake as quality
 class QualityTests(unittest.TestCase):
     def setUp(self):
         fixtures.LedgerTests.setUp(self)
-        (self.root/'src').mkdir()
-        (self.root/'src/cli.rs').write_text('original fixture')
+        (self.root/'src/cli').mkdir(parents=True)
+        (self.root/'src/cli/mod.rs').write_text('original fixture')
         (self.root/'scripts').mkdir()
         (self.root/'scripts/verify.sh').write_text('''#!/bin/sh
 echo '>>> fixture gate'
-if [ "$DIRTY_GATE" = 1 ]; then echo changed >> src/cli.rs; fi
+if [ "$DIRTY_GATE" = 1 ]; then echo changed >> src/cli/mod.rs; fi
 if [ "$FAIL_GATE" = 1 ]; then echo 'test concrete_behavior ... FAILED'; exit 1; fi
 if [ "$FAIL_GATE" = env ]; then echo 'cargo: command not found'; exit 127; fi
 echo 'VERIFY PASS'
@@ -32,7 +32,7 @@ echo 'VERIFY PASS'
         self.flow=Evolution(self.ledger)
         self.backlog=Path(self.tmp.name)/'backlog.json'
         self.spec=dict(title='Concrete UI regression',goal='Fix the demonstrated behavior and add a regression.',
-                       allowed_paths=['src/cli.rs'],acceptance=['Original reproduction passes','Meaningful regression added'],
+                       allowed_paths=['src/cli/mod.rs'],acceptance=['Original reproduction passes','Meaningful regression added'],
                        reproduction=['Inspect the deterministic fixture'],evidence='Reproduced by operator in isolated fixture')
         self.backlog.write_text(json.dumps(self.spec))
 
@@ -81,7 +81,7 @@ echo 'VERIFY PASS'
         adapters.AdapterTests.fake_tools(self)
         for name in ('pi','omp'):
             p=Path(self.tmp.name)/'bin'/name
-            p.write_text(p.read_text().replace("Path('docs/result.md')","Path('src/cli.rs')"))
+            p.write_text(p.read_text().replace("Path('docs/result.md')","Path('src/cli/mod.rs')"))
         with patch('evolution.snapshot_probe',return_value={'stable':True}),patch('evolution.coauthor',return_value='Co-Authored-By: GPT <noreply@openai.com>'):
             result=self.flow.tick(self.root,policy)
             self.assertEqual(result['state'],'complete',result)
@@ -108,12 +108,12 @@ echo 'VERIFY PASS'
             quality.approve(self.flow,self.root,other['id'],'operator','reviewed')
 
     def test_sensitive_traversal_directory_and_symlink_paths_are_report_only(self):
-        for name in ['crates/yacrypt-core/src/crypto.rs','Cargo.toml','scripts/verify.sh','AGENTS.md','src','tests/../src/cli.rs','/tmp/x.rs']:
+        for name in ['crates/yacrypt-core/src/crypto.rs','Cargo.toml','scripts/verify.sh','AGENTS.md','src','tests/../src/cli/mod.rs','/tmp/x.rs']:
             with self.subTest(name=name):
                 self.backlog.write_text(json.dumps(dict(self.spec,allowed_paths=[name])))
                 proposal=quality.propose(self.flow,self.root,backlog=self.backlog)
                 self.assertEqual(proposal['payload']['risk'],'report_only')
-        (self.root/'tests').mkdir();(self.root/'tests/link.rs').symlink_to('../src/cli.rs')
+        (self.root/'tests').mkdir();(self.root/'tests/link.rs').symlink_to('../src/cli/mod.rs')
         git(self.root,'add','.');git(self.root,'commit','-m','symlink fixture')
         self.assertFalse(quality.allowed_path(self.root,'tests/link.rs'))
 
@@ -139,17 +139,17 @@ echo 'VERIFY PASS'
         self.assertFalse(quality.allowed_path(self.root,'tests/security_invariants.rs'))
         self.assertTrue(quality.allowed_path(self.root,'tests/normal_e2e.rs'))
 
-        # Dead split paths (src/tui/app.rs, src/tui/ui.rs) must NOT be in allowed scope,
-        # while live TUI entry modules (src/tui/mod.rs, src/tui/i18n.rs) are allowed.
+        # Dead split paths (src/cli.rs, src/tui/app.rs, src/tui/ui.rs) must NOT be in allowed scope,
+        # while live CLI/TUI modules are allowed.
         (self.root/'src/tui').mkdir(exist_ok=True)
-        for live in ('src/tui/mod.rs','src/tui/i18n.rs'):
-            (self.root/live).write_text('// live tui module\n')
-        for dead in ('src/tui/app.rs','src/tui/ui.rs'):
+        for live in ('src/cli/completions.rs','src/tui/mod.rs','src/tui/i18n.rs'):
+            (self.root/live).write_text('// live module\n')
+        for dead in ('src/cli.rs','src/tui/app.rs','src/tui/ui.rs'):
             (self.root/dead).write_text('// dead legacy path\n')
         git(self.root,'add','.');git(self.root,'commit','-m','add tui path fixtures')
-        for live in ('src/tui/mod.rs','src/tui/i18n.rs'):
+        for live in ('src/cli/completions.rs','src/tui/mod.rs','src/tui/i18n.rs'):
             self.assertTrue(quality.allowed_path(self.root,live))
-        for dead in ('src/tui/app.rs','src/tui/ui.rs'):
+        for dead in ('src/cli.rs','src/tui/app.rs','src/tui/ui.rs'):
             self.assertFalse(quality.allowed_path(self.root,dead))
 
         self.backlog.write_text(json.dumps(dict(self.spec,allowed_paths=['tests/security_invariants.rs'])))

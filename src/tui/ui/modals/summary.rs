@@ -1,0 +1,269 @@
+//! 加解密结果摘要弹窗渲染
+
+use crate::tui::app::{CompanionInstrStatus, SummaryKind, TuiApp};
+use crate::tui::i18n::UiLang;
+use crate::tui::ui::centered_rect_min;
+use ratatui::{
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    Frame,
+};
+use std::path::Path;
+use yacrypt_core::utils::sanitize_for_terminal;
+
+fn summary_title_and_mode(kind: &SummaryKind, lang: UiLang) -> (&'static str, &'static str) {
+    match (kind, lang) {
+        (SummaryKind::EncryptNewKeypair, UiLang::En) => {
+            (" ✅ Encryption Completed ", "Hybrid Public-Key + Ed25519 Signature (Fresh Keypair)")
+        }
+        (SummaryKind::EncryptNewKeypair, UiLang::Zh) => {
+            (" ✅ 加密已完成 ", "SCFv2 非对称公钥混合加密 + 内层加密 Ed25519 签名（新建密钥对）")
+        }
+        (SummaryKind::EncryptExistingSigned, UiLang::En) => {
+            (" ✅ Encryption Completed ", "Hybrid Public-Key + Encrypted Ed25519 Signature (SCFv2)")
+        }
+        (SummaryKind::EncryptExistingSigned, UiLang::Zh) => {
+            (" ✅ 加密已完成 ", "SCFv2 非对称公钥混合加密 + 内层加密 Ed25519 签名")
+        }
+        (SummaryKind::EncryptExistingUnsigned, UiLang::En) => {
+            (" ✅ Encryption Completed ", "Hybrid Public-Key Only — Unsigned (SCFv2)")
+        }
+        (SummaryKind::EncryptExistingUnsigned, UiLang::Zh) => {
+            (" ✅ 加密已完成 ", "SCFv2 非对称公钥混合加密（无签名，长度混淆填充）")
+        }
+        (SummaryKind::EncryptSymmetric, UiLang::En) => {
+            (" ✅ Encryption Completed ", "Symmetric Password-Only Encryption (SGPGv2)")
+        }
+        (SummaryKind::EncryptSymmetric, UiLang::Zh) => {
+            (" ✅ 加密已完成 ", "SGPGv2 纯口令对称加密（无需私钥，含长度混淆填充）")
+        }
+        (SummaryKind::DecryptPubenc, UiLang::En) => (
+            " ✅ Decryption & Verification Completed ",
+            "Hybrid Public-Key Decryption (SCFv2, Verified Before Write)",
+        ),
+        (SummaryKind::DecryptPubenc, UiLang::Zh) => {
+            (" ✅ 解密与验签已完成 ", "SCFv2 非对称公钥解密（已先验签后落盘）")
+        }
+        (SummaryKind::DecryptSymmetric, UiLang::En) => {
+            (" ✅ Decryption Completed ", "Symmetric Password-Only Decryption (SGPGv2)")
+        }
+        (SummaryKind::DecryptSymmetric, UiLang::Zh) => (" ✅ 解密已完成 ", "SGPGv2 纯口令对称解密"),
+    }
+}
+
+fn summary_signature_line(
+    kind: &SummaryKind,
+    verified_signer_fp: Option<&str>,
+    lang: UiLang,
+) -> Option<Line<'static>> {
+    match (kind, verified_signer_fp, lang) {
+        (SummaryKind::EncryptNewKeypair, _, UiLang::En)
+        | (SummaryKind::EncryptExistingSigned, _, UiLang::En) => {
+            Some(Line::from("  Signature:          ✅ Embedded Ed25519 signature"))
+        }
+        (SummaryKind::EncryptNewKeypair, _, UiLang::Zh)
+        | (SummaryKind::EncryptExistingSigned, _, UiLang::Zh) => {
+            Some(Line::from("  数字签名：          ✅ 已内嵌 Ed25519 防篡改签名"))
+        }
+        (SummaryKind::EncryptExistingUnsigned, _, UiLang::En) => Some(Line::from(Span::styled(
+            "  Signature:          ⚠️ Unsigned (confidentiality only)",
+            Style::default().fg(Color::Yellow),
+        ))),
+        (SummaryKind::EncryptExistingUnsigned, _, UiLang::Zh) => Some(Line::from(Span::styled(
+            "  数字签名：          ⚠️ 无签名（仅保密加密）",
+            Style::default().fg(Color::Yellow),
+        ))),
+        (SummaryKind::DecryptPubenc, Some(fp), UiLang::En) => Some(Line::from(Span::styled(
+            format!("  Verified Signer:    ✅ {}", fp),
+            Style::default().fg(Color::Green),
+        ))),
+        (SummaryKind::DecryptPubenc, Some(fp), UiLang::Zh) => Some(Line::from(Span::styled(
+            format!("  已验证签名方：      ✅ {}", fp),
+            Style::default().fg(Color::Green),
+        ))),
+        (SummaryKind::DecryptPubenc, None, UiLang::En) => Some(Line::from(Span::styled(
+            "  Signature Status:   ⚠️ No Ed25519 signature present (unsigned accepted)",
+            Style::default().fg(Color::Yellow),
+        ))),
+        (SummaryKind::DecryptPubenc, None, UiLang::Zh) => Some(Line::from(Span::styled(
+            "  签名状态：          ⚠️ 原密文无 Ed25519 签名（已按设置允许无签名解密）",
+            Style::default().fg(Color::Yellow),
+        ))),
+        (SummaryKind::EncryptSymmetric | SummaryKind::DecryptSymmetric, _, _) => None,
+    }
+}
+
+fn push_summary_companion_line(
+    lines: &mut Vec<Line<'static>>,
+    companion_instr: &CompanionInstrStatus,
+    lang: UiLang,
+) {
+    match (companion_instr, lang) {
+        (CompanionInstrStatus::Written(p), UiLang::En) => {
+            lines.push(Line::from(format!(
+                "  Companion Guide:    {} (filename-only note)",
+                sanitize_for_terminal(&p.display().to_string())
+            )));
+        }
+        (CompanionInstrStatus::Written(p), UiLang::Zh) => {
+            lines.push(Line::from(format!(
+                "  伴随解密指引：      {}（仅文件名参考，不含密码）",
+                sanitize_for_terminal(&p.display().to_string())
+            )));
+        }
+        (CompanionInstrStatus::Skipped, UiLang::En) => {
+            lines.push(Line::from("  Companion Guide:    Skipped (privacy default)"));
+        }
+        (CompanionInstrStatus::Skipped, UiLang::Zh) => {
+            lines.push(Line::from("  伴随解密指引：      已跳过生成（默认防泄密）"));
+        }
+        (CompanionInstrStatus::NotWritten { path, reason }, UiLang::En) => {
+            lines.push(Line::from(format!(
+                "  Companion Guide:    Not written ({}: {})",
+                sanitize_for_terminal(&path.display().to_string()),
+                sanitize_for_terminal(
+                    reason.as_deref().unwrap_or("already exists; not overwritten")
+                )
+            )));
+        }
+        (CompanionInstrStatus::NotWritten { path, reason }, UiLang::Zh) => {
+            lines.push(Line::from(format!(
+                "  伴随解密指引：      未写入 ({}：{})",
+                sanitize_for_terminal(&path.display().to_string()),
+                sanitize_for_terminal(reason.as_deref().unwrap_or("已存在未覆盖"))
+            )));
+        }
+        (CompanionInstrStatus::None, _) => {}
+    }
+}
+
+fn push_summary_guidance_lines(lines: &mut Vec<Line<'static>>, kind: &SummaryKind, lang: UiLang) {
+    match (kind, lang) {
+        (SummaryKind::EncryptSymmetric, UiLang::En) => {
+            lines.push(Line::from(
+                "  • Safe to cloud/USB: .enc is strongly encrypted; original plaintext was NOT deleted.",
+            ));
+            lines.push(Line::from(
+                "  • Cross-Machine: Carry ONLY this .enc file + your password (no keystore files needed).",
+            ));
+        }
+        (SummaryKind::EncryptSymmetric, UiLang::Zh) => {
+            lines.push(Line::from(
+                "  • 文件安全：.enc 已强加密可网盘保存/拷走；原明文未删除，涉密请清理。",
+            ));
+            lines.push(Line::from(
+                "  • 跨电脑解密：只需携带这一个 .enc 文件 + 您刚才设置的口令，无需本机密钥文件！",
+            ));
+        }
+        (
+            SummaryKind::EncryptNewKeypair
+            | SummaryKind::EncryptExistingSigned
+            | SummaryKind::EncryptExistingUnsigned,
+            UiLang::En,
+        ) => {
+            lines.push(Line::from(
+                "  • Safe to cloud/email: .pubenc is encrypted; original plaintext was NOT deleted.",
+            ));
+            lines.push(Line::from(
+                "  • Cross-Machine: Needs .pubenc + recipient x25519_private_*.asc.enc + backup password.",
+            ));
+            lines.push(Line::from(Span::styled(
+                "  • WARNING: Keep .asc.enc private files SEPARATE from .pubenc on cloud storage!",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        (
+            SummaryKind::EncryptNewKeypair
+            | SummaryKind::EncryptExistingSigned
+            | SummaryKind::EncryptExistingUnsigned,
+            UiLang::Zh,
+        ) => {
+            lines.push(Line::from(
+                "  • 文件安全：.pubenc 已强加密可网盘保存/发送；原明文未删除，涉密请清理。",
+            ));
+            lines.push(Line::from(
+                "  • 跨电脑解密：需携带 .pubenc + 接收方 x25519_private_*.asc.enc + 私钥口令。",
+            ));
+            lines.push(Line::from(Span::styled(
+                "  • 保密红线：严禁把 .asc.enc 私钥备份和 .pubenc 密文一起打包上传网盘！",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        (SummaryKind::DecryptPubenc | SummaryKind::DecryptSymmetric, UiLang::En) => {
+            lines.push(Line::from(
+                "  • Plaintext written with strict 0600 permissions; protect or wipe after reading.",
+            ));
+        }
+        (SummaryKind::DecryptPubenc | SummaryKind::DecryptSymmetric, UiLang::Zh) => {
+            lines.push(Line::from(
+                "  • 明文已按严格 0600 权限落盘；阅后如需继续保密请勿遗留未加密明文在公共目录。",
+            ));
+        }
+    }
+}
+
+pub(super) fn render_operation_summary_modal(
+    frame: &mut Frame,
+    app: &TuiApp,
+    kind: &SummaryKind,
+    output_path: &Path,
+    key_fingerprint: Option<&str>,
+    verified_signer_fp: Option<&str>,
+    companion_instr: &CompanionInstrStatus,
+) {
+    let sum_area = centered_rect_min(78, 72, 68, 17, frame.area());
+    frame.render_widget(Clear, sum_area);
+
+    let (title, mode_desc) = summary_title_and_mode(kind, app.lang);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("  {} {}", app.lang.pick("Mode:  ", "模式："), mode_desc),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  {} {}",
+                app.lang.pick("Output:", "产物："),
+                sanitize_for_terminal(&output_path.display().to_string())
+            ),
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    if let Some(fp) = key_fingerprint {
+        let lbl = match (kind, app.lang) {
+            (SummaryKind::DecryptPubenc, UiLang::En) => "Decryption Key FP:",
+            (SummaryKind::DecryptPubenc, UiLang::Zh) => "解密密钥指纹：",
+            (_, UiLang::En) => "Key Fingerprint:  ",
+            (_, UiLang::Zh) => "加密密钥指纹：",
+        };
+        lines.push(Line::from(format!("  {} {}", lbl, fp)));
+    }
+
+    if let Some(sig_line) = summary_signature_line(kind, verified_signer_fp, app.lang) {
+        lines.push(sig_line);
+    }
+
+    push_summary_companion_line(&mut lines, companion_instr, app.lang);
+    lines.push(Line::from(""));
+    push_summary_guidance_lines(&mut lines, kind, app.lang);
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.lang.pick(
+            "  [Enter / Esc] Close  |  [?] Full File & Secrecy Guide  |  [Shift+L] 中文",
+            "  [Enter / Esc] 关闭  |  [?] 打开完整文件与保密说明手册  |  [Shift+L] EN",
+        ),
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    )));
+
+    let block = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().fg(Color::Green))
+                .title(title),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(block, sum_area);
+}

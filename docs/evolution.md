@@ -90,7 +90,7 @@ python3 scripts/evolution.py tick --policy docs/templates/evolution-policy.json
 示例中的 ID 换成实际输出；backlog 模板必须替换为真实任务。diagnose 只运行既有完整 verify，不调用模型；要求干净 HEAD，保存原始日志、摘要、SHA、退出码、失败阶段及超时。失败/环境/源码漂移返回非零；完整门禁通过不会凭空生成任务。环境归类是保守启发式，不保证能自动诊断根因。
 propose 将诊断或操作者提供的 backlog 变成 common Git dir/agentctl/evolution/quality 下的 Markdown 任务卡；诊断指纹按同 HEAD、类别、失败阶段去重，不把每次时间戳变成新任务。backlog 必须包含 title、goal、allowed_paths（精确文件）、acceptance、reproduction 和 evidence。复现文字仅作审查依据，不由脚本当作 shell 执行；手填证据不是工具亲自验证的证明。完整门禁通过时仍可附有独立复现的覆盖缺口 backlog。
 
-风险分级：原两类固定探针仍按白名单自动处理；产品 backlog 一律 needs_approval。只有 src/cli.rs、src/tui/mod.rs、src/tui/i18n.rs、src/tui/app/*.rs、src/tui/ui/*.rs、tests 下除受保护红线测试 `tests/security_invariants.rs` 以外的 .rs 和 docs/subsystems/interfaces.md 可通过此入口批准；路径必须无 symlink/目录/穿越。`tests/security_invariants.rs`、密码学、密钥存储、依赖、门禁、权限、发布或未知范围标为 report_only，必须另走人工专项审查，不提供强制放行开关。路径分类不能证明语义安全，批准者仍须审查目标及验收，独立评审须阻断改变安全契约的越界实现。
+风险分级：原两类固定探针仍按白名单自动处理；产品 backlog 一律 needs_approval。只有 src/cli/*.rs、src/tui/mod.rs、src/tui/i18n.rs、src/tui/app/*.rs、src/tui/ui/*.rs、tests 下除受保护红线测试 `tests/security_invariants.rs` 以外的 .rs 和 docs/subsystems/interfaces.md 可通过此入口批准；路径必须无 symlink/目录/穿越。`tests/security_invariants.rs`、密码学、密钥存储、依赖、门禁、权限、发布或未知范围标为 report_only，必须另走人工专项审查，不提供强制放行开关。路径分类不能证明语义安全，批准者仍须审查目标及验收，独立评审须阻断改变安全契约的越界实现。
 
 approve 显式绑定当前干净提交、任务内容哈希、批准者和理由；不立即调用模型。模板 policy 中 approved_backlog 仅允许已批准任务。tick 再核对内容、范围、源码版本，继承 acceptance，原封不动保留批准证据。扫描发现批准版本已变化时标记 stale，返回 stale_proposals 提示；它不会堵住新批准任务，也不会自动迁移批准，需在新 HEAD 重新 propose/approve。旧批准保留作历史。
 

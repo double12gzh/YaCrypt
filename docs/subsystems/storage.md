@@ -2,7 +2,7 @@
 
 ## 来源与边界
 
-[keystore.rs](../../crates/yacrypt-core/src/keystore.rs) 的 `generate_and_store_keys_in_dir` /
+[keystore/](../../crates/yacrypt-core/src/keystore/mod.rs)（按 `labels`/`ops`/`bundle` 拆分子模块）的 `generate_and_store_keys_in_dir` /
 `generate_and_store_keys_with_label` 生成 Ed25519 / X25519 密钥，`scan_keystore` 列出配对、完备状态与本地别名；
 `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
 （`--force` 导入时若本地存在任一私钥备份，强制以非阻塞有界方式读取并校验既有 `x25519_public_<FP>.asc`，若缺失、不可读、Base64 损坏或公钥字节不一致均 Fail-Closed 拒绝覆盖）；

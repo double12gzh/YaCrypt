@@ -18,6 +18,7 @@
 
 - Rust 1.88+ (Edition 2021)
 - Linux / macOS
+- 单次内存文件加解密上限：明文 `512 MiB` / 容器 `576 MiB`（超大文件会在派生口令前前置拒绝，避免 OOM）
 
 ## 安装
 
@@ -51,7 +52,7 @@ yacrypt tui
 ```
 
 包含 4 个核心工作视图与全局快捷键（支持数字键 `1`-`4` 或 `Tab` / `Shift+Tab` 切换，按 `?` / `F1` 打开内置文件作用、受众、保密等级与跨电脑说明手册，按 `Shift+L` / `F2` 实时切换 **中文 / English** 并自动记住偏好，`q` / `Ctrl+C` 安全退出并擦除口令缓冲，`Esc` 关闭弹窗或退出编辑态）：
-- **`[1] Keyring`**：自动扫描 `keystore/` 目录，展示所有密钥对指纹、本地别名及 5 类关联文件的**用途与保密级别标注**（公钥可分享 / 私钥 `.asc.enc` 绝密需备份）；非空密钥环按 `Enter` 选中当前高亮密钥作为加密接收方并切换到 `[2] Encrypt`，按 `n` 可随时弹窗生成新密钥对（密钥环为空时按 `Enter` 亦可新建），按 `l` 设置/清除本地密钥别名，按 `p` 轮换本地私钥备份口令，按 `r` 刷新。
+- **`[1] Keyring`**：自动扫描 `keystore/` 目录，展示所有密钥对指纹、本地别名及 5 类关联文件的**用途与保密级别标注**（公钥可分享 / 私钥 `.asc.enc` 绝密需备份）；非空密钥环按 `Enter` 选中当前高亮密钥作为加密接收方并切换到 `[2] Encrypt`，按 `n` 可随时弹窗生成新密钥对（密钥环为空时按 `Enter` 亦可新建，支持可选本机 `0600` 别名），按 `e` 导出自签名合并公钥包（默认 `yacrypt_pubkey_<FP16>.asc`），按 `i` 验签并导入对端合并公钥包，按 `l` 设置/清除本地密钥别名，按 `p` 轮换本地私钥备份口令，按 `r` 刷新。
 - **`[2] Encrypt`**：支持 **自动生成新密钥对并签名加密**、**选择已有公钥加密（可选签名）** 以及 **纯口令对称加密（`.enc` / `SGPGv2`）** 三种模式；新生成的 `.pubenc` (`SCFv2`) 默认将 Ed25519 签名隐入 AEAD 密文内层，且 `.pubenc` (`SCFv2`) 与 `.enc` (`SGPGv2`) 默认启用长度混淆填充；加密完成后弹出居中完成摘要弹窗（展示输出文件、签名/密钥指纹与保密及跨机携带提示）；在文件路径栏按 `f` / `Ctrl+O` 唤起内置文件浏览器弹窗，编辑路径时按 `Tab` 自动补全。
 - **`[3] Decrypt & Verify`**：输入或通过 `f` / `Ctrl+O` 选择路径后实时调用免口令密文头透视（识别 `SCFv2` `.pubenc` 与 `SGPGv2` `.enc`），比对本地密钥环并固定预期签名者指纹信任锚（绝不盲信未认证密文头自动篡改选钥），对 `.pubenc` 默认在落盘前强制完成验签，解密完成后同样弹出居中结果与验签摘要弹窗。
 - **`[4] Password Gen`**：实时调节口令长度（`12..=1024`，`←` / `→` 步进 1，`[` / `]` 或 `PgDn` / `PgUp` 步进 16），按 `Enter` / `g` 基于拒绝采样生成无模偏差的高熵随机口令（`v` 切换遮蔽/明文，`p` 打开无边框纯文本复制视图，`c` 擦除内存）。
@@ -243,7 +244,7 @@ yacrypt gen-password [--length 32]
 ```bash
 yacrypt encrypt-file-with-key \
     --input document.txt \
-    [--public-key [x25519_public_*.asc | label | fp_prefix]] \
+    [--public-key <x25519_public_*.asc | label | fp_prefix>] \
     [--sign-key [private_*.asc.enc | label | fp_prefix]] \
     [--output <out.pubenc>] \
     [--force]
@@ -251,7 +252,7 @@ yacrypt encrypt-file-with-key \
 
 ### 13. `decrypt-private-key` — 导出原始 Ed25519 私钥
 
-解密本地 Ed25519 私钥备份并导出 PKCS#8 DER 文件（支持传入 `.asc.enc` 路径、本地别名或 `>=16` 位指纹前缀，交互式 TTY 下省略时可列表选钥）：
+解密本地 Ed25519 私钥备份并导出 PKCS#8 DER 文件（支持传入 `.asc.enc` 路径、本地别名或 `>=16` 位指纹前缀，交互式 TTY 下省略时可列表选钥；省略 `-o` 时默认在输入私钥备份所在目录生成 `<stem>.der`，通常位于 `0700` 权限的 keystore 目录而非当前工作目录）：
 
 ```bash
 yacrypt decrypt-private-key [keystore/private_<fp>.asc.enc | label | fp_prefix] [-o output.der] [--force]

@@ -29,21 +29,44 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # MSRV (Rust 1.88) 真实编译器检查：确保 workspace 及全部测试目标与声明的 rust-version 持续兼容
+  check-msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install Rust MSRV 1.88 toolchain
+        uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88
+
+      - name: Cache MSRV dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-msrv-1.88-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-msrv-1.88-cargo-
+
+      - name: Check workspace with MSRV 1.88
+        run: cargo check --locked --workspace --all-targets --all-features
+
   # Linux 全量门禁与（tag/dispatch 时）同机发布构建：所有 push / PR / tag / 手动触发均运行
   check-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -53,8 +76,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-linux-x86_64-cargo-
 
+      - name: Cache cargo-deny binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-deny-0.20.2
+
       - name: Install verification tools
-        run: cargo install cargo-deny --version 0.20.2 --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.20.2" ]; then
+            cargo install cargo-deny --version 0.20.2 --locked
+          fi
 
       - name: Verify workspace
         run: bash scripts/verify.sh
@@ -73,13 +107,12 @@ jobs:
           asset_name="yacrypt-linux-x86_64.tar.gz"
           echo "Building ${target} -> ${asset_name}"
           cargo build --release --locked --target "${target}"
-          strip "target/${target}/release/yacrypt" || true
           test -f "target/${target}/release/yacrypt"
           tar czf "dist/${asset_name}" -C "target/${target}/release" yacrypt
 
       - name: Upload build artifact
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linux-x86_64
           path: dist/*.tar.gz
@@ -91,17 +124,17 @@ jobs:
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -111,8 +144,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-macos-cargo-
 
+      - name: Cache cargo-deny binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-deny-0.20.2
+
       - name: Install verification tools
-        run: cargo install cargo-deny --version 0.20.2 --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.20.2" ]; then
+            cargo install cargo-deny --version 0.20.2 --locked
+          fi
 
       - name: Verify workspace
         run: bash scripts/verify.sh
@@ -142,14 +186,13 @@ jobs:
 
             echo "Building ${target} -> ${asset_name}"
             cargo build --release --locked --target "${target}"
-            strip "target/${target}/release/yacrypt" || true
             test -f "target/${target}/release/yacrypt"
             tar czf "dist/${asset_name}" -C "target/${target}/release" yacrypt
           done
 
       - name: Upload build artifact
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos
           path: dist/*.tar.gz
@@ -165,17 +208,17 @@ jobs:
       needs.check-macos.result == 'cancelled'
     runs-on: ${{ inputs.macos_runner == 'macos-15-intel' && 'macos-26' || 'macos-15-intel' }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy, rustfmt
 
       - name: Cache dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry
@@ -185,8 +228,19 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-macos-cargo-
 
+      - name: Cache cargo-deny binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-deny-0.20.2
+
       - name: Install verification tools
-        run: cargo install cargo-deny --version 0.20.2 --locked
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$(cargo-deny --version 2>/dev/null || true)" != "cargo-deny 0.20.2" ]; then
+            cargo install cargo-deny --version 0.20.2 --locked
+          fi
 
       - name: Verify workspace
         run: bash scripts/verify.sh
@@ -216,14 +270,13 @@ jobs:
 
             echo "Building ${target} -> ${asset_name}"
             cargo build --release --locked --target "${target}"
-            strip "target/${target}/release/yacrypt" || true
             test -f "target/${target}/release/yacrypt"
             tar czf "dist/${asset_name}" -C "target/${target}/release" yacrypt
           done
 
       - name: Upload build artifact
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-fallback
           path: dist/*.tar.gz
@@ -231,11 +284,12 @@ jobs:
 
   # 发布到 crates.io
   publish-crate:
-    needs: [check-linux, check-macos, check-macos-fallback]
+    needs: [check-linux, check-msrv, check-macos, check-macos-fallback]
     if: >-
       !cancelled() &&
       startsWith(github.ref, 'refs/tags/v') &&
       needs.check-linux.result == 'success' &&
+      needs.check-msrv.result == 'success' &&
       (needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')
     runs-on: ubuntu-24.04
     environment: release
@@ -243,12 +297,12 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Publish workspace crates to crates.io
         env:
@@ -283,11 +337,12 @@ jobs:
 
   # 创建 GitHub Release
   create-release:
-    needs: [check-linux, check-macos, check-macos-fallback]
+    needs: [check-linux, check-msrv, check-macos, check-macos-fallback]
     if: >-
       !cancelled() &&
       startsWith(github.ref, 'refs/tags/v') &&
       needs.check-linux.result == 'success' &&
+      needs.check-msrv.result == 'success' &&
       (needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')
     runs-on: ubuntu-24.04
     environment: release
@@ -296,13 +351,13 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
           merge-multiple: true
@@ -368,7 +423,7 @@ jobs:
 
       - name: Create Release
         id: create_release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Release ${{ github.ref_name }}
           body: ${{ steps.changelog.outputs.content }}

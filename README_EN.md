@@ -18,6 +18,7 @@
 
 - Rust 1.88+ (Edition 2021)
 - Linux / macOS
+- Single-shot in-memory processing limit: `512 MiB` plaintext / `576 MiB` container (larger inputs are rejected preflight before KDF to prevent OOM)
 
 ## Installation
 
@@ -51,7 +52,7 @@ yacrypt tui
 ```
 
 Includes 4 integrated views and global shortcuts (switch views with `1`-`4` or `Tab` / `Shift+Tab`, press `?` / `F1` to open the built-in File Guide explaining every file's role, audience, secrecy level, and cross-machine usage, press `Shift+L` / `F2` to toggle **English / 中文** live with preference persisted, quit safely and zeroize password buffers with `q` / `Ctrl+C`, close modals or exit edit mode with `Esc`):
-- **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty), `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
+- **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty, with optional local `0600` alias), `e` to export a self-signed combined public key bundle (default `yacrypt_pubkey_<FP16>.asc`), `i` to verify & import a peer's public key bundle, `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
 - **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv2`)**; fresh `.pubenc` (`SCFv2`) ciphertexts conceal Ed25519 signatures inside AEAD, and both `.pubenc` (`SCFv2`) and `.enc` (`SGPGv2`) apply length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
 - **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv2`) or `.enc` (`SGPGv2`) headers without a password as you type or select via `f` / `Ctrl+O`, cross-references local `keystore/` and pins explicit signer trust anchors (never blindly trusting unauthenticated headers to alter key selection), enforces signature verification by default for `.pubenc` prior to writing output, and displays a centered completion & verification summary dialog.
 - **`[4] Password Gen`**: Adjust password length in real time (`12..=1024`, `←` / `→` ±1, `[` / `]` or `PgDn` / `PgUp` ±16), press `Enter` / `g` to generate rejection-sampled high-entropy passwords without modulo bias (`v` to toggle mask, `p` for borderless plain-text copy view, `c` to wipe memory).
@@ -243,7 +244,7 @@ Generate a random password of specified length (`12..=1024`, default 32 characte
 ```bash
 yacrypt encrypt-file-with-key \
     --input document.txt \
-    [--public-key [x25519_public_*.asc | label | fp_prefix]] \
+    [--public-key <x25519_public_*.asc | label | fp_prefix>] \
     [--sign-key [private_*.asc.enc | label | fp_prefix]] \
     [--output <out.pubenc>] \
     [--force]
@@ -251,7 +252,7 @@ yacrypt encrypt-file-with-key \
 
 ### 13. `decrypt-private-key` — Export Raw Ed25519 Private Key
 
-Decrypt a local Ed25519 private key backup and export its PKCS#8 DER file (accepts `.asc.enc` path, local label, or `>=16`-char fingerprint prefix; omit on an interactive TTY to select from your keyring):
+Decrypt a local Ed25519 private key backup and export its PKCS#8 DER file (accepts `.asc.enc` path, local label, or `>=16`-char fingerprint prefix; omit on an interactive TTY to select from your keyring; omitting `-o` writes `<stem>.der` into the input key's directory — typically the `0700` keystore — rather than the current working directory):
 
 ```bash
 yacrypt decrypt-private-key [keystore/private_<fp>.asc.enc | label | fp_prefix] [-o output.der] [--force]

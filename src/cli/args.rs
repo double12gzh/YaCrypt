@@ -1,0 +1,178 @@
+//! Clap CLI 参数与子命令定义
+
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(name = "powershell", alias = "pwsh")]
+    PowerShell,
+}
+
+#[derive(Parser)]
+#[command(author, version, about)]
+pub struct Cli {
+    /// Custom keystore directory (overrides YACRYPT_KEYSTORE and ~/.yacrypt/keystore)
+    #[arg(long, global = true, value_name = "DIR")]
+    pub keystore_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Launch interactive 4-in-1 TUI workbench (default when run on a TTY with no subcommand)
+    Tui,
+    /// Inspect an encrypted file (.pubenc, .enc, or .asc.enc) without a password
+    Inspect {
+        /// Path to the encrypted file or key backup to inspect
+        file: PathBuf,
+    },
+    /// List all Ed25519 + X25519 keypairs stored in the local keystore directory
+    #[command(visible_alias = "keys")]
+    KeyList,
+    /// Generate a new Ed25519 and X25519 keypair with encrypted private key backup
+    GenKeypair {
+        /// Optional local petname/alias stored only in local 0600 keystore index (never in ciphertexts)
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Set or clear a local 0600 petname/alias for a keypair in the keystore
+    KeyLabel {
+        /// Key selector: existing label, >=16-char hex fingerprint prefix, or key file path
+        key: String,
+        /// New local label to assign (omit with --clear to remove label)
+        label: Option<String>,
+        /// Remove the local label from this keypair
+        #[arg(long, conflicts_with = "label")]
+        clear: bool,
+    },
+    /// Export a self-signed Ed25519 + X25519 public key bundle (.asc) for sharing
+    #[command(visible_alias = "export-key")]
+    KeyExport {
+        /// Key selector: local label, >=16-char fingerprint prefix, or key file path (interactive on TTY if omitted)
+        key: Option<String>,
+        /// Output bundle file path (default: yacrypt_pubkey_<FP16>.asc)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Overwrite output file if it already exists
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Verify self-signature and import a peer's Ed25519 + X25519 public key bundle into keystore
+    #[command(visible_alias = "import-key")]
+    KeyImport {
+        /// Path to the peer's exported public key bundle (.asc)
+        bundle: PathBuf,
+        /// Optional local petname/alias to assign in local 0600 keystore index
+        #[arg(long)]
+        label: Option<String>,
+        /// Overwrite existing public key files if already imported
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Rotate the backup encryption password for both Ed25519 and X25519 private keys
+    ChangeKeyPassword {
+        /// Key selector: local label, >=16-char fingerprint prefix, or key file path (interactive on TTY if omitted)
+        key: Option<String>,
+    },
+    /// Generate a strong password (print to stdout)
+    GenPassword {
+        /// Number of characters in the output password (12..=1024, default: 32)
+        #[arg(short, long, default_value_t = 32)]
+        length: usize,
+    },
+    /// Decrypt an encrypted Ed25519 private key backup file to produce plaintext private key (PKCS#8 DER format)
+    DecryptPrivateKey {
+        /// Encrypted Ed25519 backup path, local label, or >=16-char fingerprint prefix (interactive on TTY if omitted)
+        enc_path: Option<String>,
+        /// Output DER file path (default: <stem>.der in the input key's directory, stripping .asc.enc)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Overwrite output file if it already exists
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Encrypt a file using an existing X25519 public key (hybrid encryption: X25519 + XChaCha20-Poly1305)
+    EncryptFileWithKey {
+        /// Input file to encrypt
+        #[arg(short, long)]
+        input: PathBuf,
+        /// Recipient X25519 public key: .asc path, local label, or >=16-char fingerprint prefix (interactive on TTY if omitted)
+        #[arg(short, long)]
+        public_key: Option<String>,
+        /// Output encrypted file (default: anonymous <random>.pubenc in input directory)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Optional Ed25519 signing private key: .asc.enc path, local label, or >=16-char fingerprint prefix (interactive on TTY if flag value omitted)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        sign_key: Option<String>,
+        /// Overwrite output file if it already exists
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Encrypt file: generate keypair (or reuse existing via --key, or use password-only via --symmetric)
+    Encrypt {
+        /// Input file to encrypt
+        input: PathBuf,
+        /// Output encrypted file (default: anonymous <random>.pubenc, or <random>.enc with --symmetric)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Reuse existing recipient X25519 public key (.asc path, local label, or >=16-char fingerprint prefix; interactive on TTY if flag value omitted)
+        #[arg(short, long, num_args = 0..=1, default_missing_value = "")]
+        key: Option<String>,
+        /// Optional Ed25519 signing private key (.asc.enc path, local label, or >=16-char fingerprint prefix; interactive on TTY if flag value omitted) when using --key
+        #[arg(long, requires = "key", num_args = 0..=1, default_missing_value = "")]
+        sign_key: Option<String>,
+        /// Optional local petname/alias for newly generated keypair (stored only in local 0600 keystore index)
+        #[arg(long, conflicts_with_all = ["key", "symmetric"])]
+        label: Option<String>,
+        /// Encrypt directly with a password (Argon2id + XChaCha20-Poly1305, SGPGv2 padded format) without public/private keys
+        #[arg(short = 'c', long, conflicts_with_all = ["key", "sign_key"])]
+        symmetric: bool,
+        /// Write the companion <output>.decrypt.txt instructions file (disabled by default for privacy)
+        #[arg(long, conflicts_with = "symmetric")]
+        instructions: bool,
+        /// Skip writing the companion <output>.decrypt.txt instructions file (default behavior; kept for compatibility)
+        #[arg(long, conflicts_with = "instructions")]
+        no_instructions: bool,
+        /// Overwrite output file if it already exists
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Decrypt file: supports both .pubenc (hybrid public-key) and .enc (symmetric password-encrypted) files
+    Decrypt {
+        /// Input encrypted file to decrypt (.pubenc or .enc)
+        input: PathBuf,
+        /// Encrypted X25519 private key (.asc.enc path, local label, or >=16-char fingerprint prefix; interactive on TTY if omitted)
+        #[arg(short, long, conflicts_with = "symmetric")]
+        private_key: Option<String>,
+        /// Output decrypted file (default: input without .pubenc / .enc extension)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Expected signer Ed25519 full 64-char hex fingerprint, local label, or public_<FP>.asc path
+        #[arg(short, long, conflicts_with = "allow_unsigned")]
+        signer: Option<String>,
+        /// Explicitly require a valid Ed25519 signature (default for .pubenc; rejects unsigned .enc files)
+        #[arg(long)]
+        require_signature: bool,
+        /// Allow decrypting an unsigned .pubenc file (not recommended)
+        #[arg(long, conflicts_with = "require_signature")]
+        allow_unsigned: bool,
+        /// Force symmetric password decryption mode (auto-detected for SGPGv2 type=file .enc files)
+        #[arg(short = 'c', long)]
+        symmetric: bool,
+        /// Overwrite output file if it already exists
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Generate shell auto-completion script to stdout (bash, zsh, fish, powershell)
+    Completions {
+        /// Target shell
+        shell: CompletionShell,
+    },
+}

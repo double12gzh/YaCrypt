@@ -7,6 +7,7 @@ target/
 *.swo
 
 keystore/
+!crates/yacrypt-core/src/keystore/
 *.pubenc
 
 # Multi-agent local state & isolated worktrees
