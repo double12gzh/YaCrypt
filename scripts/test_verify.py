@@ -245,7 +245,9 @@ fi
         self.assertIn("~/.cargo/bin/cargo-deny", cicd)
         check_sec = cicd.split("publish-crate:", 1)[0]
         self.assertIn("\n  check-msrv:\n", check_sec)
-        self.assertIn("cargo check --locked --workspace --all-targets --all-features", check_sec)
+        msrv_sec = check_sec.split("\n  check-msrv:\n", 1)[1].split("\n  check-linux:\n", 1)[0]
+        self.assertIn('cargo "+${{ steps.msrv.outputs.name }}" check --locked --workspace --all-targets --all-features', msrv_sec)
+        self.assertIn('"rustc 1.88."*', msrv_sec)
         self.assertIn("\n  check-linux:\n", check_sec)
         self.assertIn("runs-on: ubuntu-24.04", check_sec)
         self.assertIn("\n  check-macos:\n", check_sec)

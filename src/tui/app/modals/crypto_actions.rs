@@ -15,8 +15,8 @@ use yacrypt_core::{
         validate_key_label,
     },
     utils::{
-        default_pubenc_output_path, preflight_check_output_path,
-        preflight_check_output_path_against,
+        companion_instructions_path, default_decrypt_output_path, default_pubenc_output_path,
+        preflight_check_output_path, preflight_check_output_path_against,
     },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
@@ -451,6 +451,15 @@ impl TuiApp {
             self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }
+        if !self.enc_no_instructions && self.enc_force {
+            let instr_path = companion_instructions_path(&planned_out);
+            if let Err(e) = preflight_check_output_path(Some(&ed_enc), &instr_path, true) {
+                self.modal = ModalState::None;
+                self.pending_encrypt_output = None;
+                self.set_status(StatusKind::Error, format!("❌ {}", e));
+                return;
+            }
+        }
 
         let busy_msg = self.lang.pick(
             "⏳ Unlocking Ed25519 signing key (Argon2id 64 MiB)...",
@@ -642,12 +651,15 @@ impl TuiApp {
                         return;
                     }
                 };
-            if let Some(ref planned) = out_opt {
-                if let Err(e) = preflight_check_output_path(Some(ed_pub), planned, self.dec_force) {
-                    self.modal = ModalState::None;
-                    self.set_status(StatusKind::Error, format!("❌ {}", e));
-                    return;
-                }
+            let effective_out = out_opt
+                .clone()
+                .unwrap_or_else(|| default_decrypt_output_path(&input_path, "pubenc"));
+            if let Err(e) =
+                preflight_check_output_path(Some(ed_pub), &effective_out, self.dec_force)
+            {
+                self.modal = ModalState::None;
+                self.set_status(StatusKind::Error, format!("❌ {}", e));
+                return;
             }
             Some(ed_pub.to_str().map(str::to_string).unwrap_or(verified_fp))
         } else {

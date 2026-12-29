@@ -313,5 +313,18 @@ class EvolutionTests(unittest.TestCase):
         self.assertEqual(saved['state'],'failed')
         self.assertIn('KeyboardInterrupt',saved['error'])
 
+        # Also verify KeyboardInterrupt during resume() persists failed state cleanly
+        flow2=Evolution(self.ledger)
+        with patch('evolution.snapshot_probe',return_value={'stable':True}),patch.dict(os.environ,{'EV_DOC_FIX':'1','EV_REVIEW_ISSUES':'1'}),patch('evolution.coauthor',return_value='Co-Authored-By: GPT <noreply@openai.com>'):
+            flow2.reconcile(saved['id'],True,'allow clean resume interrupt check')
+            failed2=flow2.tick(self.root,policy)
+            self.assertEqual(failed2['state'],'failed')
+        with patch('evolution.snapshot_probe',return_value={'stable':True}),patch('evolution.coauthor',return_value='Co-Authored-By: GPT <noreply@openai.com>'),patch('evolution.full_gate',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                flow2.resume(failed2['id'],True,'operator recheck interrupted')
+        saved2=json.loads((flow2.directory/failed2['id']/'cycle.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved2['state'],'failed')
+        self.assertIn('KeyboardInterrupt',saved2['error'])
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -228,11 +228,15 @@ pub fn cmd_key_export(
         Some(p) => p.to_path_buf(),
         None => default_bundle_output_path(&entry.fingerprint),
     };
-    preflight_check_output_path_against(
-        &[ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()],
-        &planned_out,
-        force,
-    )?;
+    let mut protected: Vec<&Path> =
+        vec![ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()];
+    if let Some(ref x_enc_path) = entry.x25519_enc_path {
+        protected.push(x_enc_path.as_path());
+    }
+    if let Some(ref instr_path) = entry.instr_path {
+        protected.push(instr_path.as_path());
+    }
+    preflight_check_output_path_against(&protected, &planned_out, force)?;
 
     let pass = Zeroizing::new(
         Password::new()

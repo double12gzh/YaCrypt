@@ -198,6 +198,9 @@ fn keystore_anti_hijacking_labels_and_dir_permissions() {
         "alice\u{200b}",
         "alice\u{200c}",
         "alice\u{200d}",
+        "alice\u{2028}bob",
+        "alice\u{2029}bob",
+        "alice\u{3164}",
         "alice\u{feff}",
     ] {
         assert!(
@@ -329,8 +332,14 @@ fn keystore_fail_closed_desync_guard_strict_aad_and_sanitized_bundle_errors() {
     let osc_err = import_public_key_bundle(&ks, &osc_bundle, None, false).unwrap_err();
     assert!(!osc_err.to_string().chars().any(|c| c.is_control()));
 
-    // 4. export_public_key_bundle MUST refuse self-overwriting any of its 3 source key files even with force=true
-    for source_key in [&alice.pub_path, &alice.x25519_pub_path, &alice.enc_path] {
+    // 4. export_public_key_bundle MUST refuse self-overwriting any of the keypair's local keystore files (including x25519_private & recovery note) even with force=true
+    for source_key in [
+        &alice.pub_path,
+        &alice.x25519_pub_path,
+        &alice.enc_path,
+        &alice.x25519_enc_path,
+        &alice.instr_path,
+    ] {
         let before = fs::read(source_key).unwrap();
         let err = export_public_key_bundle(&ks, &alice.fingerprint, pw, Some(source_key), true)
             .unwrap_err();

@@ -67,7 +67,15 @@ pub fn export_public_key_bundle(
         Some(p) => p.to_path_buf(),
         None => default_bundle_output_path(&entry.fingerprint),
     };
-    preflight_check_output_path_against(&[ed_pub_path, x_pub_path, ed_enc_path], &out_path, force)?;
+    let mut protected: Vec<&Path> =
+        vec![ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()];
+    if let Some(ref x_enc_path) = entry.x25519_enc_path {
+        protected.push(x_enc_path.as_path());
+    }
+    if let Some(ref instr_path) = entry.instr_path {
+        protected.push(instr_path.as_path());
+    }
+    preflight_check_output_path_against(&protected, &out_path, force)?;
 
     let ed_b64 =
         read_regular_string_bounded(ed_pub_path, MAX_KEY_TEXT_BYTES, "Ed25519 public key missing")?;

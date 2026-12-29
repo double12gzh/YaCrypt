@@ -1573,6 +1573,7 @@ fn cli_stderr_sanitization_and_self_overwrite_preflight_guards() {
     .unwrap();
 
     let ed_enc_before = fs::read(&alpha.enc_path).unwrap();
+    let x_enc_before = fs::read(&alpha.x25519_enc_path).unwrap();
     let ed_pub_before = fs::read(&alpha.pub_path).unwrap();
     let x_pub_before = fs::read(&alpha.x25519_pub_path).unwrap();
 
@@ -1627,6 +1628,15 @@ fn cli_stderr_sanitization_and_self_overwrite_preflight_guards() {
         vec![
             "--keystore-dir",
             ks.to_str().unwrap(),
+            "key-export",
+            "alpha",
+            "--force",
+            "-o",
+            alpha.x25519_enc_path.to_str().unwrap(),
+        ],
+        vec![
+            "--keystore-dir",
+            ks.to_str().unwrap(),
             "decrypt",
             msg_pubenc.to_str().unwrap(),
             "--private-key",
@@ -1654,6 +1664,7 @@ fn cli_stderr_sanitization_and_self_overwrite_preflight_guards() {
         );
     }
     assert_eq!(fs::read(&alpha.enc_path).unwrap(), ed_enc_before);
+    assert_eq!(fs::read(&alpha.x25519_enc_path).unwrap(), x_enc_before);
     assert_eq!(fs::read(&alpha.pub_path).unwrap(), ed_pub_before);
     assert_eq!(fs::read(&alpha.x25519_pub_path).unwrap(), x_pub_before);
 

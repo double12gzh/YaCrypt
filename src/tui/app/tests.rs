@@ -1180,6 +1180,9 @@ fn batch1_symlink_browser_guard_expected_signer_pubkey_check_paste_sanitization_
         assert!(app.modal_error.as_deref().is_some_and(|e| e.contains("symlink")));
         assert!(app.enc_output_path.is_empty());
         assert!(app.dec_output_path.is_empty());
+        // Navigating away from the refused symlink clears the stale modal_error
+        app.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert!(app.modal_error.is_none());
     }
     app.modal = ModalState::None;
     app.modal_error = None;

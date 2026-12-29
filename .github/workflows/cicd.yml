@@ -36,6 +36,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust MSRV 1.88 toolchain
+        id: msrv
         uses: dtolnay/rust-toolchain@b0370f15e7a32973a9170f1a645263f87c5f1d19 # 1.88
 
       - name: Cache MSRV dependencies
@@ -50,7 +51,14 @@ jobs:
             ${{ runner.os }}-${{ runner.arch }}-msrv-1.88-cargo-
 
       - name: Check workspace with MSRV 1.88
-        run: cargo check --locked --workspace --all-targets --all-features
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 显式使用 +toolchain 覆盖仓库根目录 rust-toolchain.toml (channel = "stable")，确保真正使用 Rust 1.88 编译
+          msrv_ver="$(rustc "+${{ steps.msrv.outputs.name }}" --version)"
+          echo "Using MSRV toolchain: ${msrv_ver}"
+          [[ "${msrv_ver}" == "rustc 1.88."* ]] || { echo "Expected rustc 1.88.x, got: ${msrv_ver}" >&2; exit 1; }
+          cargo "+${{ steps.msrv.outputs.name }}" check --locked --workspace --all-targets --all-features
 
   # Linux 全量门禁与（tag/dispatch 时）同机发布构建：所有 push / PR / tag / 手动触发均运行
   check-linux:

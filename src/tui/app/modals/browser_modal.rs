@@ -147,12 +147,14 @@ impl TuiApp {
         let ch = plain_char(key);
         if key.code == KeyCode::Up || ch == Some('k') {
             selected_idx = selected_idx.saturating_sub(1);
+            self.modal_error = None;
             self.modal =
                 ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
         } else if key.code == KeyCode::Down || ch == Some('j') {
             if selected_idx + 1 < entries.len() {
                 selected_idx += 1;
             }
+            self.modal_error = None;
             self.modal =
                 ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
         } else if ch == Some('.') {

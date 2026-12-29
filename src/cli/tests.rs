@@ -148,24 +148,35 @@ fn completions_support_help_subcommands_bash_equals_spaces_and_pwsh_cursor() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("space dir")).unwrap();
     std::fs::write(dir.join("my secret file.txt"), b"x").unwrap();
+    std::fs::write(dir.join("glob[1]test.txt"), b"x").unwrap();
+    std::fs::write(dir.join("glob1test.txt"), b"x").unwrap();
 
-    // 1. All 4 shells complete subcommands for `yacrypt help <TAB>`
+    // 1. All 4 shells complete subcommands for `yacrypt help <TAB>`, suppress files where appropriate,
+    //    and properly guard Zsh eval/compdef & PowerShell quoting/cursor slicing
     let bash = render_completions_script(CompletionShell::Bash);
     let zsh = render_completions_script(CompletionShell::Zsh);
     let fish = render_completions_script(CompletionShell::Fish);
     let pwsh = render_completions_script(CompletionShell::PowerShell);
 
     assert!(zsh.contains("help)\n") && zsh.contains("'1:subcommand:(tui "));
+    assert!(zsh.contains("compdef _yacrypt yacrypt") && zsh.contains("local -A opt_args"));
+    assert!(fish.contains("-l keystore-dir -r -f -a '(__fish_complete_directories)'"));
+    assert!(fish.contains("-n '__fish_use_subcommand' -f -a 'encrypt'"));
     assert!(fish.contains("__fish_seen_subcommand_from help' -f -a 'tui "));
+    assert!(fish.contains("__fish_seen_subcommand_from help' -f -l 'help'"));
     assert!(pwsh.contains("$subcmd -ne 'help' -and $subcmd -ne 'completions'"));
     assert!(pwsh.contains("'help' { $candidates = @('-h', '--help', 'tui'"));
-    assert!(pwsh.contains("$wordToComplete -like '--keystore-dir=*'"));
-    assert!(pwsh.contains("$_.Extent.StartOffset -lt $cursorPosition"));
+    assert!(pwsh.contains("$unquotedWord -like '--keystore-dir=*'"));
+    assert!(pwsh.contains("$_.Extent.EndOffset -lt $cursorPosition"));
+    assert!(pwsh.contains("$_.Extent.Text.Trim(\"'\", '\"')"));
 
     // 2. Real /bin/bash execution tests for `_yacrypt`:
     //    (a) `yacrypt help <TAB>` completes subcommands (encrypt/decrypt), not filenames
     //    (b) `yacrypt --keystore-dir = /tmp <TAB>` skips `= /tmp` and completes subcommands
-    //    (c) `yacrypt encrypt "my "` preserves filenames containing spaces without word splitting
+    //    (c) `yacrypt --keystore-dir =` (Bash 5.x `cur="=" prev="--keystore-dir"`) completes directories
+    //    (d) `yacrypt --keystore-dir=sp` with `=` in COMP_WORDBREAKS (Bash 3.2) does NOT double-prefix `--keystore-dir=`
+    //    (e) `yacrypt --keystore-dir=sp` without `=` in COMP_WORDBREAKS keeps `--keystore-dir=` prefix
+    //    (f) `yacrypt encrypt my` preserves spaces and `yacrypt encrypt glob` does NOT expand `[1]` globs
     let script_path = dir.join("yacrypt.bash");
     std::fs::write(&script_path, &bash).unwrap();
     let probe = r#"
@@ -183,17 +194,35 @@ COMP_CWORD=4
 _yacrypt
 printf 'EQSUB=%s\n' "${COMPREPLY[*]}"
 
-COMP_WORDS=(yacrypt --keystore-dir = sp)
-COMP_CWORD=3
+COMP_WORDS=(yacrypt --keystore-dir =)
+COMP_CWORD=2
 _yacrypt
-printf 'EQDIR_COUNT=%d\n' "${#COMPREPLY[@]}"
-printf 'EQDIR_ITEM=%s\n' "${COMPREPLY[0]}"
+printf 'B5EQ_COUNT=%d\n' "${#COMPREPLY[@]}"
+printf 'B5EQ_ITEM=%s\n' "${COMPREPLY[0]}"
+
+COMP_WORDBREAKS=$' \t\n"\'@><=;|&(:'
+COMP_WORDS=(yacrypt --keystore-dir=sp)
+COMP_CWORD=1
+_yacrypt
+printf 'B32EQ_ITEM=%s\n' "${COMPREPLY[0]}"
+
+COMP_WORDBREAKS=$' \t\n"\'@><;|&(:'
+COMP_WORDS=(yacrypt --keystore-dir=sp)
+COMP_CWORD=1
+_yacrypt
+printf 'NOEQ_ITEM=%s\n' "${COMPREPLY[0]}"
 
 COMP_WORDS=(yacrypt encrypt my)
 COMP_CWORD=2
 _yacrypt
 printf 'SPACE_COUNT=%d\n' "${#COMPREPLY[@]}"
 printf 'SPACE_ITEM=%s\n' "${COMPREPLY[0]}"
+
+COMP_WORDS=(yacrypt encrypt glob)
+COMP_CWORD=2
+_yacrypt
+printf 'GLOB_COUNT=%d\n' "${#COMPREPLY[@]}"
+for g in "${COMPREPLY[@]}"; do printf 'GLOB_ITEM=%s\n' "$g"; done
 "#;
     let out = Command::new("/bin/bash")
         .args(["-c", probe, "probe", script_path.to_str().unwrap(), dir.to_str().unwrap()])
@@ -213,10 +242,48 @@ printf 'SPACE_ITEM=%s\n' "${COMPREPLY[0]}"
         "unexpected EQSUB:\n{}",
         stdout
     );
-    assert!(stdout.contains("EQDIR_COUNT=1"), "dir with space split:\n{}", stdout);
-    assert!(stdout.contains("EQDIR_ITEM=space dir"), "unexpected EQDIR_ITEM:\n{}", stdout);
+    assert!(stdout.contains("B5EQ_COUNT=1"), "Bash 5.x --keystore-dir= failed:\n{}", stdout);
+    assert!(stdout.contains("B5EQ_ITEM=space dir"), "unexpected B5EQ_ITEM:\n{}", stdout);
+    assert!(
+        stdout.contains("B32EQ_ITEM=space dir"),
+        "Bash 3.2 --keystore-dir=sp must not double-prefix when = in COMP_WORDBREAKS:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("NOEQ_ITEM=--keystore-dir=space dir"),
+        "when = not in COMP_WORDBREAKS, must keep --keystore-dir= prefix:\n{}",
+        stdout
+    );
     assert!(stdout.contains("SPACE_COUNT=1"), "filename with space split:\n{}", stdout);
     assert!(stdout.contains("SPACE_ITEM=my secret file.txt"), "unexpected SPACE_ITEM:\n{}", stdout);
+    assert!(stdout.contains("GLOB_COUNT=2"), "unexpected glob count:\n{}", stdout);
+    assert!(
+        stdout.contains("GLOB_ITEM=glob[1]test.txt") && stdout.contains("GLOB_ITEM=glob1test.txt"),
+        "glob characters in filenames must not be expanded:\n{}",
+        stdout
+    );
+
+    // 3. Real Zsh eval/compdef check (when zsh is installed on host): sourcing/eval'ing the script
+    //    must register `_yacrypt` via `compdef` with zero stderr instead of throwing comparguments errors
+    if let Some(zsh_bin) =
+        ["/bin/zsh", "/usr/bin/zsh"].iter().find(|p| std::path::Path::new(p).exists())
+    {
+        let zsh_path = dir.join("yacrypt.zsh");
+        std::fs::write(&zsh_path, &zsh).unwrap();
+        let zcomp = dir.join("zcompdump");
+        let zsh_probe = format!(
+            "autoload -Uz compinit && compinit -u -d '{}' && source '{}' && [[ \"$_comps[yacrypt]\" == \"_yacrypt\" ]]",
+            zcomp.display(),
+            zsh_path.display()
+        );
+        let z_out = Command::new(zsh_bin).args(["-f", "-c", &zsh_probe]).output().unwrap();
+        assert!(
+            z_out.status.success() && z_out.stderr.is_empty(),
+            "zsh source/compdef probe failed (status={:?}, stderr={:?})",
+            z_out.status,
+            String::from_utf8_lossy(&z_out.stderr)
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

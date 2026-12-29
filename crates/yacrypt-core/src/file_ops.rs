@@ -177,7 +177,8 @@ fn grow_zeroizing_vec(buf: &mut Zeroizing<Vec<u8>>, min_cap: usize) {
     if min_cap <= buf.capacity() {
         return;
     }
-    let new_cap = min_cap.max(buf.capacity().saturating_mul(2));
+    let doubled = buf.capacity().saturating_mul(2).min(MAX_IN_MEMORY_CONTAINER_BYTES as usize);
+    let new_cap = min_cap.max(doubled);
     let mut next = Zeroizing::new(Vec::with_capacity(new_cap));
     next.extend_from_slice(buf.as_slice());
     let old = std::mem::replace(buf, next);
@@ -664,6 +665,32 @@ mod tests {
         .unwrap_err();
         assert!(err_same_pub.to_string().contains("same file inode"));
         assert_eq!(std::fs::read(&keys.x25519_pub_path).unwrap(), pub_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_and_pad_handles_concurrent_file_growth_via_grow_zeroizing_vec() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_grow_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write 80 KiB payload (> 64 KiB read chunk & > initial 1 KiB padding floor)
+        // but simulate a concurrent file that reported file_len=16 bytes at open time.
+        let path = dir.join("growing.bin");
+        let payload: Vec<u8> = (0..(80 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let f = File::open(&path).unwrap();
+
+        let header_len = 9usize;
+        let (buf, actual_len) = read_and_pad_into_single_buffer(f, 16, &path, header_len).unwrap();
+        assert_eq!(actual_len, payload.len());
+        assert_eq!(&buf[header_len..header_len + actual_len], payload.as_slice());
+        assert!(buf.len() >= header_len + actual_len);
+        assert!(
+            buf.capacity() >= buf.len() + 16,
+            "must preserve >= 16 bytes spare capacity for in-place Poly1305 tag"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

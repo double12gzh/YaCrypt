@@ -586,8 +586,10 @@ pub fn is_zero_width_or_invisible(ch: char) -> bool {
             | '\u{17B4}'..='\u{17B5}'
             | '\u{180E}'
             | '\u{200B}'..='\u{200D}'
+            | '\u{2028}'..='\u{2029}'
             | '\u{2060}'..='\u{2064}'
             | '\u{206A}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
             | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
@@ -956,11 +958,22 @@ mod tests {
         assert!(bidi.contains("\\u{202e}"), "expected escaped RLO notation: {}", bidi);
         assert!(parse_aad_map("type=file\u{202e}|v=2".as_bytes()).is_err());
 
-        // Zero-width and invisible spoofing characters must be escaped in terminal output and rejected in AAD
-        let zw = sanitize_for_terminal("alice\u{200b}\u{200c}\u{200d}\u{feff}\u{e0041}");
+        // Zero-width and invisible spoofing characters (including Hangul Filler U+3164 and line/para separators U+2028/U+2029)
+        let zw = sanitize_for_terminal(
+            "alice\u{200b}\u{200c}\u{200d}\u{2028}\u{2029}\u{3164}\u{feff}\u{e0041}",
+        );
         assert!(!zw.chars().any(is_zero_width_or_invisible), "zero-width leaked: {}", zw);
-        assert!(zw.contains("\\u{200b}") && zw.contains("\\u{feff}"), "got: {}", zw);
+        assert!(
+            zw.contains("\\u{200b}")
+                && zw.contains("\\u{2028}")
+                && zw.contains("\\u{3164}")
+                && zw.contains("\\u{feff}"),
+            "got: {}",
+            zw
+        );
         assert!(parse_aad_map("type=file\u{200b}|v=2".as_bytes()).is_err());
+        assert!(parse_aad_map("type=file\u{2028}|v=2".as_bytes()).is_err());
+        assert!(parse_aad_map("type=file\u{3164}|v=2".as_bytes()).is_err());
 
         // preflight_check_output_path rejects missing parent directory and file-as-parent
         assert!(preflight_check_output_path(

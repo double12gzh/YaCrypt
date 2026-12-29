@@ -121,7 +121,7 @@ fn render_bash_completions(global_opts: &[(String, bool)], subs: &[CompletionSub
             ));
         } else {
             cases.push_str(&format!(
-                "        {})\n            if [[ \"${{cur}}\" == -* ]]; then\n                COMPREPLY=( $(compgen -W \"{}\" -- \"${{cur}}\") )\n            else\n                local IFS=$'\\n'\n                COMPREPLY=( $(compgen -f -- \"${{cur}}\") )\n            fi\n            return 0\n            ;;\n",
+                "        {})\n            if [[ \"${{cur}}\" == -* ]]; then\n                COMPREPLY=( $(compgen -W \"{}\" -- \"${{cur}}\") )\n            else\n                _yacrypt_reply_paths -f \"\" \"${{cur}}\"\n            fi\n            return 0\n            ;;\n",
                 pat,
                 opt_words.join(" ")
             ));
@@ -129,6 +129,15 @@ fn render_bash_completions(global_opts: &[(String, bool)], subs: &[CompletionSub
     }
     format!(
         "# bash completion for yacrypt\n\
+_yacrypt_reply_paths() {{\n\
+    local flag=\"$1\" prefix=\"$2\" word=\"$3\" line\n\
+    if type compopt >/dev/null 2>&1; then\n\
+        compopt -o filenames 2>/dev/null || true\n\
+    fi\n\
+    while IFS= read -r line; do\n\
+        COMPREPLY+=(\"${{prefix}}${{line}}\")\n\
+    done < <(compgen \"${{flag}}\" -- \"${{word}}\")\n\
+}}\n\
 _yacrypt() {{\n\
     local cur prev subcmd\n\
     COMPREPLY=()\n\
@@ -137,20 +146,25 @@ _yacrypt() {{\n\
     if [[ $COMP_CWORD -gt 0 ]]; then\n\
         prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
     fi\n\
+    if [[ \"${{cur}}\" == \"=\" && \"${{prev}}\" == \"--keystore-dir\" ]]; then\n\
+        _yacrypt_reply_paths -d \"\" \"\"\n\
+        return 0\n\
+    fi\n\
     if [[ \"${{prev}}\" == \"--keystore-dir\" ]]; then\n\
-        local IFS=$'\\n'\n\
-        COMPREPLY=( $(compgen -d -- \"${{cur}}\") )\n\
+        _yacrypt_reply_paths -d \"\" \"${{cur}}\"\n\
         return 0\n\
     fi\n\
     if [[ \"${{prev}}\" == \"=\" && $COMP_CWORD -ge 2 && \"${{COMP_WORDS[COMP_CWORD-2]}}\" == \"--keystore-dir\" ]]; then\n\
-        local IFS=$'\\n'\n\
-        COMPREPLY=( $(compgen -d -- \"${{cur}}\") )\n\
+        _yacrypt_reply_paths -d \"\" \"${{cur}}\"\n\
         return 0\n\
     fi\n\
     if [[ \"${{cur}}\" == --keystore-dir=* ]]; then\n\
         local dir_cur=\"${{cur#--keystore-dir=}}\"\n\
-        local IFS=$'\\n'\n\
-        COMPREPLY=( $(compgen -d -P \"--keystore-dir=\" -- \"${{dir_cur}}\") )\n\
+        if [[ \"${{COMP_WORDBREAKS}}\" == *\"=\"* ]]; then\n\
+            _yacrypt_reply_paths -d \"\" \"${{dir_cur}}\"\n\
+        else\n\
+            _yacrypt_reply_paths -d \"--keystore-dir=\" \"${{dir_cur}}\"\n\
+        fi\n\
         return 0\n\
     fi\n\
     subcmd=\"\"\n\
@@ -185,13 +199,16 @@ _yacrypt() {{\n\
     fi\n\
     case \"${{subcmd}}\" in\n\
 {cases}        *)\n\
-            local IFS=$'\\n'\n\
-            COMPREPLY=( $(compgen -f -- \"${{cur}}\") )\n\
+            _yacrypt_reply_paths -f \"\" \"${{cur}}\"\n\
             return 0\n\
             ;;\n\
     esac\n\
 }}\n\
-complete -F _yacrypt yacrypt\n",
+if type compopt >/dev/null 2>&1; then\n\
+    complete -F _yacrypt yacrypt\n\
+else\n\
+    complete -o filenames -F _yacrypt yacrypt\n\
+fi\n",
         global = global_words.join(" "),
         subs = sub_words.join(" "),
         cases = cases,
@@ -249,7 +266,8 @@ fn render_zsh_completions(subs: &[CompletionSubSpec]) -> String {
     format!(
         "#compdef yacrypt\n\
 _yacrypt() {{\n\
-    local line state\n\
+    local context state state_descr line\n\
+    local -A opt_args\n\
     local -a subcommands\n\
     subcommands=(\n\
 {sub_entries}    )\n\
@@ -269,7 +287,11 @@ _yacrypt() {{\n\
             ;;\n\
     esac\n\
 }}\n\
-_yacrypt \"$@\"\n",
+if [ \"$funcstack[1]\" = \"_yacrypt\" ]; then\n\
+    _yacrypt \"$@\"\n\
+else\n\
+    compdef _yacrypt yacrypt\n\
+fi\n",
         sub_entries = sub_entries,
         sub_cases = sub_cases,
     )
@@ -279,16 +301,16 @@ fn render_fish_completions(subs: &[CompletionSubSpec]) -> String {
     let help_subs = help_target_subcommands(subs).join(" ");
     let mut out = String::from("# fish completion for yacrypt\n");
     out.push_str(
-        "complete -c yacrypt -l keystore-dir -r -a '(__fish_complete_directories)' -d 'Custom keystore directory'\n",
+        "complete -c yacrypt -l keystore-dir -r -f -a '(__fish_complete_directories)' -d 'Custom keystore directory'\n",
     );
     for s in subs {
         out.push_str(&format!(
-            "complete -c yacrypt -n '__fish_use_subcommand' -a '{}' -d '{}'\n",
+            "complete -c yacrypt -n '__fish_use_subcommand' -f -a '{}' -d '{}'\n",
             s.name, s.about
         ));
         for a in &s.aliases {
             out.push_str(&format!(
-                "complete -c yacrypt -n '__fish_use_subcommand' -a '{}' -d '{}'\n",
+                "complete -c yacrypt -n '__fish_use_subcommand' -f -a '{}' -d '{}'\n",
                 a, s.about
             ));
         }
@@ -297,6 +319,7 @@ fn render_fish_completions(subs: &[CompletionSubSpec]) -> String {
         } else {
             format!("__fish_seen_subcommand_from {} {}", s.name, s.aliases.join(" "))
         };
+        let no_files = matches!(s.name.as_str(), "completions" | "help");
         if s.name == "completions" {
             out.push_str(&format!(
                 "complete -c yacrypt -n '{}' -f -a 'bash zsh fish powershell pwsh'\n",
@@ -305,15 +328,22 @@ fn render_fish_completions(subs: &[CompletionSubSpec]) -> String {
         } else if s.name == "help" {
             out.push_str(&format!("complete -c yacrypt -n '{}' -f -a '{}'\n", cond, help_subs));
         }
+        let no_files_flag = if no_files { " -f" } else { "" };
         for (opt, takes_val) in &s.opts {
             if opt == "--keystore-dir" {
                 continue;
             }
             let req = if *takes_val { " -r" } else { "" };
             if let Some(long) = opt.strip_prefix("--") {
-                out.push_str(&format!("complete -c yacrypt -n '{}' -l '{}'{}\n", cond, long, req));
+                out.push_str(&format!(
+                    "complete -c yacrypt -n '{}'{} -l '{}'{}\n",
+                    cond, no_files_flag, long, req
+                ));
             } else if let Some(short) = opt.strip_prefix('-') {
-                out.push_str(&format!("complete -c yacrypt -n '{}' -s '{}'{}\n", cond, short, req));
+                out.push_str(&format!(
+                    "complete -c yacrypt -n '{}'{} -s '{}'{}\n",
+                    cond, no_files_flag, short, req
+                ));
             }
         }
     }
@@ -355,20 +385,21 @@ fn render_powershell_completions(
         "# PowerShell completion for yacrypt\n\
 Register-ArgumentCompleter -Native -CommandName yacrypt -ScriptBlock {{\n\
     param($wordToComplete, $commandAst, $cursorPosition)\n\
-    if ($wordToComplete -like '--keystore-dir=*') {{\n\
+    $unquotedWord = $wordToComplete.Trim(\"'\", '\"')\n\
+    if ($unquotedWord -like '--keystore-dir=*') {{\n\
         $prefix = '--keystore-dir='\n\
-        $dirPart = $wordToComplete.Substring($prefix.Length)\n\
+        $dirPart = $unquotedWord.Substring($prefix.Length)\n\
         [System.Management.Automation.CompletionCompleters]::CompleteFilename($dirPart) |\n\
             Where-Object {{ $_.ResultType -eq 'ProviderContainer' }} |\n\
             ForEach-Object {{\n\
-                [System.Management.Automation.CompletionResult]::new(\"$prefix$($_.CompletionText)\", $_.ListItemText, $_.ResultType, $_.ToolTip)\n\
+                $ct = $_.CompletionText.Trim(\"'\", '\"')\n\
+                $full = if ($ct -match '\\s') {{ \"'$prefix$($ct -replace \"'\", \"''\")'\" }} else {{ \"$prefix$ct\" }}\n\
+                [System.Management.Automation.CompletionResult]::new($full, $_.ListItemText, $_.ResultType, $_.ToolTip)\n\
             }}\n\
         return\n\
     }}\n\
-    $prefixElements = @($commandAst.CommandElements | Where-Object {{\n\
-        $_.Extent.StartOffset -lt $cursorPosition -and -not ($_.Extent.StartOffset -lt $cursorPosition -and $_.Extent.EndOffset -ge $cursorPosition)\n\
-    }})\n\
-    $tokens = @($prefixElements | ForEach-Object {{ $_.Extent.Text }})\n\
+    $prefixElements = @($commandAst.CommandElements | Where-Object {{ $_.Extent.EndOffset -lt $cursorPosition }})\n\
+    $tokens = @($prefixElements | ForEach-Object {{ $_.Extent.Text.Trim(\"'\", '\"') }})\n\
     $prev = if ($tokens.Count -ge 2) {{ $tokens[$tokens.Count - 1] }} else {{ $null }}\n\
     if ($prev -eq '--keystore-dir' -or $prev -eq '-keystore-dir') {{\n\
         [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete) |\n\
