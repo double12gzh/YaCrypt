@@ -8,8 +8,8 @@ use crate::constants::{
 use crate::crypto::{
     build_pubenc_v2_sig_transcript, compute_padded_target_len, decrypt_in_place_with_aad,
     derive_key, derive_pubenc_v2_symmetric_key, encode_encrypted_blob_header,
-    encode_pubenc_v2_header, encrypt_in_place_with_aad, read_sgpg_header_after_magic,
-    unpad_sgpg_v2_plaintext,
+    encode_pubenc_v2_header, encrypt_in_place_with_aad, read_exact_ciphertext_and_check_eof,
+    read_sgpg_header_after_magic, unpad_sgpg_v2_plaintext,
 };
 use crate::error::CryptError;
 use crate::keystore::{is_contributory_x25519_pubkey, resolve_keystore_dir, scan_keystore};
@@ -478,17 +478,10 @@ pub fn decrypt_file_symmetric(
         ));
     }
 
-    // 先完成 Argon2id 派生并释放工作块，再读入单份密文体原地解密，避免工作块与密文/明文叠加驻留
+    // 先完成 Argon2id 派生并释放工作块，再按精确长度读入单份密文体原地解密，避免工作块叠加与 EOF 探测扩容
     let sym_key = derive_key(password, &hdr.salt, hdr.mem_kib, hdr.t_cost, hdr.p_cost)?;
 
-    let mut ct_buf = Zeroizing::new(Vec::with_capacity(hdr.ciphertext_len));
-    f.take(hdr.ciphertext_len as u64 + 1).read_to_end(&mut ct_buf)?;
-    if ct_buf.len() < hdr.ciphertext_len {
-        return Err(CryptError::Format("missing ciphertext bytes".into()));
-    }
-    if ct_buf.len() > hdr.ciphertext_len {
-        return Err(CryptError::Format("unexpected trailing bytes in encrypted blob".into()));
-    }
+    let mut ct_buf = read_exact_ciphertext_and_check_eof(&mut f, hdr.ciphertext_len)?;
 
     decrypt_in_place_with_aad(&sym_key, &hdr.nonce, &hdr.aad, &mut ct_buf)?;
     drop(sym_key);

@@ -22,7 +22,7 @@ TUI 的 [app/](../../src/tui/app/mod.rs)（按 `types`/`keyring`/`browser`/`encr
 - `[1] Keyring` 与文件浏览器均按视口实际高度切片滚动，保证选中项始终可见，`HelpGuide` 亦随终端真实视口与 `Resize`/语言切换动态计算精确折行滚动上限（杜绝触底空滚与回滚空按），文件浏览器 `format_selected_path` 仅规范化父目录而不对叶节点调用 `canonicalize()`，显式标注符号链接并在输出路径浏览器（`EncryptOutput` / `DecryptOutput` / `KeyExportOutput`）中拒绝选中符号链接文件（维护 `O_NOFOLLOW` 保护），同时支持按空格选定目录前缀；导出/导入公钥包弹窗默认路径提示与后端 `yacrypt_pubkey_<FP16>.asc` 一致；耗时密码学与大文件加解密前先绘制进度遮罩并在返回后排空积压按键；输错口令立即清零旧缓冲并保留弹窗供重试；路径栏未进入编辑态时防单次误触 `'q'` 直接闪退。
 [tui_viewport.rs](../../tests/tui_viewport.rs) 固化 80×12 等窄小窗口与长 Unicode 路径/名称测试。
 
-[tui/mod.rs](../../src/tui/mod.rs) 开启 `EnableBracketedPaste`（流式剥离控制符、BiDi 欺骗符及零宽字符写入口令与路径框，无未清零中间堆副本，并在事件分发与排空丢弃时经 RAII/`Zeroize` 立即擦除粘贴缓冲）、支持 `KeyEventKind::Repeat` 并采用事件驱动重绘，使用 `TerminalSessionGuard`（RAII `Drop` 及同序 Panic Hook）按已成功进入的状态逆序恢复
+[tui/mod.rs](../../src/tui/mod.rs) 开启 `EnableBracketedPaste`（流式剥离控制符、BiDi 欺骗符及零宽字符写入口令与路径框，无未清零中间堆副本，并在事件分发与排空丢弃时经 RAII/`Zeroize` 立即擦除粘贴缓冲）、支持 `KeyEventKind::Repeat` 并采用事件驱动重绘，弹窗分发经 `std::mem::replace` 零克隆移动（避免 `FileBrowser` 每键深拷贝条目列表）且渲染口令视图直接借用 `Zeroizing<String>` 切片（不产生未清零临时堆副本），使用 `TerminalSessionGuard`（正常退出与提前返回经 RAII `Drop`、release `panic = "abort"` 下由同序 Panic Hook）按已成功进入的状态逆序恢复
 Bracketed Paste、Alternate Screen、光标可见性、Raw Mode 与 Panic Hook，并通过注入式 `TerminalLifecycleOps` 单测验证初始化半途失败回滚。
 
 验收：单测验证状态、恢复守卫与无头绘制，[cli_e2e.rs](../../tests/cli_e2e.rs) 使用 PTY 驱动口令交互与补全语法校验。

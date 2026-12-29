@@ -828,16 +828,25 @@ fn render_decrypt_inspector(
 }
 
 pub(super) fn render_password_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
-    let pw_display = match &app.generated_password {
-        None => app
-            .lang
-            .pick(
-                "<Press Enter or 'g' to generate high-entropy password>",
-                "<按 Enter 或 'g' 生成无模偏差高熵随机口令>",
-            )
-            .to_string(),
-        Some(pw) if app.pw_reveal => pw.as_str().to_string(),
-        Some(pw) => "•".repeat(pw.chars().count()),
+    let pw_style = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
+    let pw_line = match &app.generated_password {
+        None => Line::from(Span::styled(
+            format!(
+                "  {}",
+                app.lang.pick(
+                    "<Press Enter or 'g' to generate high-entropy password>",
+                    "<按 Enter 或 'g' 生成无模偏差高熵随机口令>",
+                )
+            ),
+            pw_style,
+        )),
+        Some(pw) if app.pw_reveal => {
+            // 直接借用 Zeroizing<String> 切片，避免每帧在堆上克隆未清零的明文口令副本
+            Line::from(vec![Span::styled("  ", pw_style), Span::styled(pw.as_str(), pw_style)])
+        }
+        Some(pw) => {
+            Line::from(Span::styled(format!("  {}", "•".repeat(pw.chars().count())), pw_style))
+        }
     };
 
     let lines = vec![
@@ -876,10 +885,7 @@ pub(super) fn render_password_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
             ),
             Style::default().fg(Color::Cyan),
         )),
-        Line::from(Span::styled(
-            format!("  {}", pw_display),
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-        )),
+        pw_line,
         Line::from(""),
         Line::from(app.lang.pick(
             "  Shortcuts: [Enter / g] Generate  |  [v] Toggle Mask  |  [p] Plain Copy View  |  [c] Clear Memory",

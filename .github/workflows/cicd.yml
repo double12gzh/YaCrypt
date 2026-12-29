@@ -364,6 +364,17 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Verify tag matches workspace crate versions
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          ROOT_VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
+          CORE_VERSION=$(grep '^version =' crates/yacrypt-core/Cargo.toml | head -n1 | cut -d'"' -f2)
+          if [ "$ROOT_VERSION" != "$CORE_VERSION" ] || [ "$ROOT_VERSION" != "$TAG_VERSION" ]; then
+            echo "Version mismatch: tag=${TAG_VERSION}, Cargo.toml=${ROOT_VERSION}, crates/yacrypt-core/Cargo.toml=${CORE_VERSION}" >&2
+            exit 1
+          fi
+
       - name: Download all build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:

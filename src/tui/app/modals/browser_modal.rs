@@ -148,22 +148,20 @@ impl TuiApp {
         if key.code == KeyCode::Up || ch == Some('k') {
             selected_idx = selected_idx.saturating_sub(1);
             self.modal_error = None;
-            self.modal =
-                ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
         } else if key.code == KeyCode::Down || ch == Some('j') {
             if selected_idx + 1 < entries.len() {
                 selected_idx += 1;
             }
             self.modal_error = None;
-            self.modal =
-                ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
         } else if ch == Some('.') {
             show_hidden = !show_hidden;
             self.open_file_browser_in_dir_preserving_aux(target, current_dir, show_hidden);
+            return;
         } else if is_backspace_key(key) || key.code == KeyCode::Left || ch == Some('h') {
             if let Some(parent) = current_dir.parent() {
                 let parent_buf = parent.to_path_buf();
                 self.open_file_browser_in_dir_preserving_aux(target, parent_buf, show_hidden);
+                return;
             }
         } else if ch == Some(' ')
             && !self.browser_for_recipient_key
@@ -184,49 +182,47 @@ impl TuiApp {
                 formatted.push('/');
             }
             self.apply_file_browser_dir_prefix(target, formatted);
+            return;
         } else if matches!(key.code, KeyCode::Enter | KeyCode::Right) || ch == Some('l') {
-            let Some(chosen) = entries.get(selected_idx).cloned() else {
-                return;
-            };
-            if chosen.is_dir {
-                self.open_file_browser_in_dir_preserving_aux(target, chosen.path, show_hidden);
-            } else if key.code == KeyCode::Enter {
-                let is_output_target = !self.browser_for_recipient_key
-                    && matches!(
-                        target,
-                        FileBrowserTarget::EncryptOutput
-                            | FileBrowserTarget::DecryptOutput
-                            | FileBrowserTarget::KeyExportOutput
-                    );
-                let is_symlink = chosen.is_symlink
-                    || std::fs::symlink_metadata(&chosen.path)
-                        .is_ok_and(|m| m.file_type().is_symlink());
-                if is_output_target && is_symlink {
-                    let msg = match self.lang {
-                        UiLang::En => format!(
-                            "❌ Refusing to select symlink as output path: {}",
-                            chosen.path.display()
-                        ),
-                        UiLang::Zh => format!(
-                            "❌ 拒绝选择符号链接作为输出目标（O_NOFOLLOW 保护）：{}",
-                            chosen.path.display()
-                        ),
-                    };
-                    self.modal_error = Some(msg.clone());
-                    self.set_status(StatusKind::Error, msg);
-                    self.modal = ModalState::FileBrowser {
-                        target,
-                        current_dir,
-                        entries,
-                        selected_idx,
-                        show_hidden,
-                    };
+            if let Some(chosen) = entries.get(selected_idx) {
+                if chosen.is_dir {
+                    let next_dir = chosen.path.clone();
+                    self.open_file_browser_in_dir_preserving_aux(target, next_dir, show_hidden);
                     return;
+                } else if key.code == KeyCode::Enter {
+                    let is_output_target = !self.browser_for_recipient_key
+                        && matches!(
+                            target,
+                            FileBrowserTarget::EncryptOutput
+                                | FileBrowserTarget::DecryptOutput
+                                | FileBrowserTarget::KeyExportOutput
+                        );
+                    let is_symlink = chosen.is_symlink
+                        || std::fs::symlink_metadata(&chosen.path)
+                            .is_ok_and(|m| m.file_type().is_symlink());
+                    if is_output_target && is_symlink {
+                        let msg = match self.lang {
+                            UiLang::En => format!(
+                                "❌ Refusing to select symlink as output path: {}",
+                                chosen.path.display()
+                            ),
+                            UiLang::Zh => format!(
+                                "❌ 拒绝选择符号链接作为输出目标（O_NOFOLLOW 保护）：{}",
+                                chosen.path.display()
+                            ),
+                        };
+                        self.modal_error = Some(msg.clone());
+                        self.set_status(StatusKind::Error, msg);
+                    } else {
+                        let formatted = Self::format_selected_path(&chosen.path);
+                        let for_rec_key = self.browser_for_recipient_key;
+                        self.apply_file_browser_selected_file(target, for_rec_key, formatted);
+                        return;
+                    }
                 }
-                let formatted = Self::format_selected_path(&chosen.path);
-                let for_rec_key = self.browser_for_recipient_key;
-                self.apply_file_browser_selected_file(target, for_rec_key, formatted);
             }
         }
+        self.modal =
+            ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
     }
 }

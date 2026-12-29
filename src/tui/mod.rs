@@ -49,8 +49,10 @@ impl TerminalLifecycleOps for CrosstermLifecycleOps {
     }
 }
 
-/// RAII 终端会话恢复守卫：无论正常退出、半途 `?` 提前返回还是 panic 展开，
-/// 均严格按已进入的状态逆序恢复 Alternate Screen、光标可见性、Raw Mode 与 Panic Hook。
+/// RAII 终端会话恢复守卫：
+/// - 正常退出、半途 `?` 提前返回及 debug/test panic 展开时，经 `Drop` 严格按已进入的状态逆序恢复
+///   Bracketed Paste、Alternate Screen、光标可见性、Raw Mode 与 Panic Hook；
+/// - Release 构建（`panic = "abort"`）下不执行 `Drop` 展开，但预先安装的 `panic::set_hook` 仍会在 abort 前恢复终端状态。
 struct TerminalSessionGuard<O: TerminalLifecycleOps> {
     ops: O,
     raw_enabled: bool,

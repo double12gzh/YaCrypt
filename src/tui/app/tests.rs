@@ -1439,3 +1439,38 @@ fn batch2_tui_key_type_preflight_modal_focus_duplicate_label_and_signer_clear() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn file_browser_navigation_moves_entries_without_cloning_and_keeps_modal_on_noop_key() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_browser_move_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    std::fs::write(dir.join("b.txt"), b"b").unwrap();
+
+    let mut app = TuiApp::new(dir.join("ks"));
+    app.open_file_browser_in_dir(FileBrowserTarget::EncryptInput, dir.clone(), false);
+
+    let initial_ptr = match &app.modal {
+        ModalState::FileBrowser { entries, .. } => entries.as_ptr(),
+        other => panic!("expected FileBrowser modal, got {:?}", other),
+    };
+
+    // Moving down and pressing an unrecognized key must preserve the exact same Vec backing pointer (O(1) move, zero clone)
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+
+    match &app.modal {
+        ModalState::FileBrowser { entries, selected_idx, .. } => {
+            assert_eq!(*selected_idx, 1);
+            assert_eq!(
+                entries.as_ptr(),
+                initial_ptr,
+                "FileBrowser navigation must move entries in O(1) without deep-cloning Vec"
+            );
+        }
+        other => panic!("FileBrowser modal unexpectedly disappeared: {:?}", other),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

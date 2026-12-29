@@ -299,17 +299,28 @@ fn is_hardlink_unsupported_error(err: &io::Error, target: &Path) -> bool {
     }
 }
 
-/// 以非阻塞方式打开待读取的普通文件（允许指向普通文件的符号链接，立即拒绝目录、FIFO 命名管道、设备节点与套接字）
-pub fn open_regular_file_nonblocking(
+fn open_regular_file_impl(
     path: &Path,
     not_found_prefix: &str,
+    nofollow: bool,
 ) -> Result<(fs::File, u64), CryptError> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    let f = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+    let mut flags = libc::O_NONBLOCK;
+    if nofollow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let f = match fs::OpenOptions::new().read(true).custom_flags(flags).open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(CryptError::Crypto(format!("{}: {}", not_found_prefix, path.display())));
+        }
+        Err(e) if nofollow && e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Refusing to read symlink: {}", path.display()),
+            )
+            .into());
         }
         Err(e) => return Err(CryptError::Io(e)),
     };
@@ -324,13 +335,29 @@ pub fn open_regular_file_nonblocking(
     Ok((f, meta.len()))
 }
 
-/// 以非阻塞方式读取普通文件字节，并强制限制最大字节数（拒绝目录、FIFO、设备节点及超大畸形文件触发内存耗尽）
-pub fn read_regular_bytes_bounded(
+/// 以非阻塞方式打开待读取的普通文件（允许指向普通文件的符号链接，立即拒绝目录、FIFO 命名管道、设备节点与套接字）
+pub fn open_regular_file_nonblocking(
+    path: &Path,
+    not_found_prefix: &str,
+) -> Result<(fs::File, u64), CryptError> {
+    open_regular_file_impl(path, not_found_prefix, false)
+}
+
+/// 以非阻塞且 `O_NOFOLLOW` 方式打开待读取的普通文件（严格拒绝符号链接、目录、FIFO 命名管道、设备节点与套接字）
+pub fn open_regular_file_nonblocking_nofollow(
+    path: &Path,
+    not_found_prefix: &str,
+) -> Result<(fs::File, u64), CryptError> {
+    open_regular_file_impl(path, not_found_prefix, true)
+}
+
+fn read_regular_bytes_bounded_impl(
     path: &Path,
     max_bytes: u64,
     not_found_prefix: &str,
+    nofollow: bool,
 ) -> Result<Vec<u8>, CryptError> {
-    let (f, len) = open_regular_file_nonblocking(path, not_found_prefix)?;
+    let (f, len) = open_regular_file_impl(path, not_found_prefix, nofollow)?;
     if len > max_bytes {
         return Err(CryptError::Format(format!(
             "File '{}' ({} bytes) exceeds maximum allowed size ({} bytes)",
@@ -339,7 +366,7 @@ pub fn read_regular_bytes_bounded(
             max_bytes
         )));
     }
-    let mut buf = Vec::with_capacity(len as usize);
+    let mut buf = Vec::with_capacity((len as usize).saturating_add(1));
     f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
         return Err(CryptError::Format(format!(
@@ -351,6 +378,15 @@ pub fn read_regular_bytes_bounded(
     Ok(buf)
 }
 
+/// 以非阻塞方式读取普通文件字节，并强制限制最大字节数（拒绝目录、FIFO、设备节点及超大畸形文件触发内存耗尽）
+pub fn read_regular_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+    not_found_prefix: &str,
+) -> Result<Vec<u8>, CryptError> {
+    read_regular_bytes_bounded_impl(path, max_bytes, not_found_prefix, false)
+}
+
 /// 以非阻塞方式读取普通 UTF-8 文本文件，并强制限制最大字节数
 pub fn read_regular_string_bounded(
     path: &Path,
@@ -358,6 +394,21 @@ pub fn read_regular_string_bounded(
     not_found_prefix: &str,
 ) -> Result<String, CryptError> {
     let bytes = read_regular_bytes_bounded(path, max_bytes, not_found_prefix)?;
+    String::from_utf8(bytes).map_err(|_| {
+        CryptError::Format(format!(
+            "File '{}' is not valid UTF-8 text",
+            sanitize_for_terminal(&path.display().to_string())
+        ))
+    })
+}
+
+/// 以非阻塞且 `O_NOFOLLOW` 方式读取普通 UTF-8 文本文件（严格拒绝符号链接与超限文件，用于 keystore 内部索引文件）
+pub fn read_regular_string_bounded_nofollow(
+    path: &Path,
+    max_bytes: u64,
+    not_found_prefix: &str,
+) -> Result<String, CryptError> {
+    let bytes = read_regular_bytes_bounded_impl(path, max_bytes, not_found_prefix, true)?;
     String::from_utf8(bytes).map_err(|_| {
         CryptError::Format(format!(
             "File '{}' is not valid UTF-8 text",

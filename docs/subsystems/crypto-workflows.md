@@ -12,7 +12,7 @@
 
 - SGPGv2（纯口令对称文件唯一格式）与 SGPGv1（私钥备份专用）：Argon2id 派生密钥，再用 XChaCha20-Poly1305；解析与派生检查参数边界。
   - 纯口令对称文件加密唯一输出与解密 `SGPGv2`：AAD 为 `type=file|v=2`，并在 AEAD 加密前套用长度混淆填充（`inner_version(1B=0x02) + plaintext_len(8B BE) + raw_plaintext + OsRng 随机填充`，结合最小底线 1024B、随机抖动与 Padmé 对齐），隐藏原文件精确字节数；
-  - `decrypt_file_symmetric` 仅接受 `SGPGv2`（流式解析头部并先完成 Argon2id 派生释放工作块，再读入单份密文缓冲经 `decrypt_in_place_with_aad` 原地认证解密后解填充），明确拒绝已退役的无填充 `SGPGv1 type=file`、多出未知 AAD 字段的容器与私钥备份；私钥备份维持 `SGPGv1`（强制封闭 AAD `fp=<64hex>|type=ed25519|x25519` 并在解锁后核验指纹一致性）。对称 `SGPGv2` 无内嵌签名，若调用方开启签名要求（`--require-signature`）或指定 `--signer` 则在提示口令前立即拒绝。
+  - `decrypt_file_symmetric` 仅接受 `SGPGv2`（流式解析头部并先完成 Argon2id 派生释放工作块，再通过 `read_exact_ciphertext_and_check_eof` 按精确密文长度一次性分配单份 `Zeroizing<Vec<u8>>` 并以 1 字节栈缓冲探测尾随字节，彻底避免 `read_to_end` 的 2× 重分配，经 `decrypt_in_place_with_aad` 原地认证解密后解填充），明确拒绝已退役的无填充 `SGPGv1 type=file`、多出未知 AAD 字段的容器与私钥备份；私钥备份维持 `SGPGv1`（强制封闭 AAD `fp=<64hex>|type=ed25519|x25519` 并在解锁后核验指纹一致性）。对称 `SGPGv2` 无内嵌签名，若调用方开启签名要求（`--require-signature`）或指定 `--signer` 则在提示口令前立即拒绝。
 - SCFv2（公钥混合加密文件唯一格式，已下线 `SCFv1`）：每文件临时 X25519 密钥 → 共享秘密 → HKDF → AEAD；
   - `.pubenc` 唯一采用 `SCFv2`：外层仅含 `MAGIC("SCFv2") + flags(1B=0x00) + ephemeral_pub(32B) + nonce(24B) + AAD("v=2|ephemeral_pub=...") + ct_len + ciphertext`（不暴露 `sig_vk`、签名者指纹或是否签名）；HKDF 绑定接收方公钥 `recipient_pub`；
   - Ed25519 签名默认开启且转移至 AEAD 密文内层（Sign-then-Encrypt），签名为绑定 `b"yacrypt-scfv2-sig:" || ephemeral_pub || recipient_pub || SHA256(plaintext)` 的固定长度转录本（防跨协议重放与跨接收者移植），内层载荷同步执行随机抖动 + Padmé 长度混淆填充，彻底阻止无接收者私钥的已知完整原文件离线签名比对并隐藏精确字节数；

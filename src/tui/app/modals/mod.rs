@@ -22,18 +22,20 @@ impl TuiApp {
         F: FnMut(&Self),
     {
         // GeneratedPasswordDisplay 拥有专属的防误触关闭保护，不能被单次 Esc 直接擦除！
-        if let ModalState::GeneratedPasswordDisplay {
-            fingerprint,
-            confirmed_saved,
-            plain_copy_mode,
-        } = self.modal.clone()
-        {
-            self.handle_generated_password_modal(
-                key,
+        if matches!(self.modal, ModalState::GeneratedPasswordDisplay { .. }) {
+            if let ModalState::GeneratedPasswordDisplay {
                 fingerprint,
                 confirmed_saved,
                 plain_copy_mode,
-            );
+            } = std::mem::replace(&mut self.modal, ModalState::None)
+            {
+                self.handle_generated_password_modal(
+                    key,
+                    fingerprint,
+                    confirmed_saved,
+                    plain_copy_mode,
+                );
+            }
             return;
         }
 
@@ -71,7 +73,8 @@ impl TuiApp {
             return;
         }
 
-        match self.modal.clone() {
+        // 以 O(1) move 取出当前弹窗状态（避免每次按键深拷贝 FileBrowser 的条目列表与路径字符串）
+        match std::mem::replace(&mut self.modal, ModalState::None) {
             ModalState::None
             | ModalState::GeneratedPasswordDisplay { .. }
             | ModalState::OperationSummary { .. }
@@ -100,8 +103,8 @@ impl TuiApp {
                     pre_heavy_op,
                 );
             }
-            ModalState::SetKeyLabel { fingerprint, .. } => {
-                self.handle_set_key_label_modal(key, fingerprint);
+            ModalState::SetKeyLabel { fingerprint, display_name } => {
+                self.handle_set_key_label_modal(key, fingerprint, display_name);
             }
             ModalState::ExportKeyBundle {
                 fingerprint,
@@ -145,6 +148,11 @@ impl TuiApp {
     ) {
         let ch = plain_char(key);
         if key.code == KeyCode::F(2) || ch == Some('L') {
+            self.modal = ModalState::GeneratedPasswordDisplay {
+                fingerprint,
+                confirmed_saved,
+                plain_copy_mode,
+            };
             self.toggle_lang();
             return;
         }
@@ -207,6 +215,7 @@ impl TuiApp {
                     );
                     self.set_status(StatusKind::Info, msg);
                 }
+                return;
             } else {
                 let warn = self.lang.pick(
                     "Please press [Space] to confirm you have saved this backup password before closing.",
@@ -216,6 +225,8 @@ impl TuiApp {
                 self.set_status(StatusKind::Warning, warn);
             }
         }
+        self.modal =
+            ModalState::GeneratedPasswordDisplay { fingerprint, confirmed_saved, plain_copy_mode };
     }
 
     fn handle_operation_summary_modal(&mut self, key: KeyEvent) {
@@ -300,10 +311,12 @@ impl TuiApp {
             self.clear_secret_buffers();
             self.modal_error = None;
             self.execute_password_action(title, action, &pass_copy, pre_heavy_op);
+            return;
         } else if let Some(c) = plain_char(key) {
             push_secret_char(&mut self.password_buf, c);
             self.modal_error = None;
         }
+        self.modal = ModalState::PasswordPrompt { title, action };
     }
 
     fn handle_symmetric_password_modal<F>(
@@ -316,10 +329,8 @@ impl TuiApp {
     {
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = (focus_field + 2) % 3;
-            self.modal = ModalState::SymmetricPassword { focus_field };
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
             focus_field = (focus_field + 1) % 3;
-            self.modal = ModalState::SymmetricPassword { focus_field };
         } else if is_clear_line_key(key) {
             if focus_field == 0 {
                 reset_secret_buffer(&mut self.password_buf);
@@ -336,9 +347,10 @@ impl TuiApp {
             self.modal_error = None;
         } else if key.code == KeyCode::Enter {
             if focus_field == 0 {
-                self.modal = ModalState::SymmetricPassword { focus_field: 1 };
+                focus_field = 1;
             } else {
                 self.submit_symmetric_encrypt(pre_heavy_op);
+                return;
             }
         } else if let Some(c) = plain_char(key) {
             if focus_field == 0 {
@@ -349,6 +361,7 @@ impl TuiApp {
                 self.modal_error = None;
             }
         }
+        self.modal = ModalState::SymmetricPassword { focus_field };
     }
 
     fn step_new_keypair_focus(auto_generate: bool, focus_field: usize, forward: bool) -> usize {
@@ -445,37 +458,26 @@ impl TuiApp {
     {
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = Self::step_new_keypair_focus(auto_generate, focus_field, false);
-            self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
             focus_field = Self::step_new_keypair_focus(auto_generate, focus_field, true);
-            self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
         } else if plain_char(key) == Some(' ') && focus_field == 0 {
             self.toggle_new_keypair_auto_generate(&mut auto_generate);
-            self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
         } else if key.code == KeyCode::Enter {
             match focus_field {
-                0 => {
-                    self.toggle_new_keypair_auto_generate(&mut auto_generate);
-                    self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
+                0 => self.toggle_new_keypair_auto_generate(&mut auto_generate),
+                1 if !auto_generate => focus_field = 2,
+                2 if !auto_generate => focus_field = 3,
+                3 => focus_field = 4,
+                4 => {
+                    self.submit_new_keypair(for_encrypt, auto_generate, pre_heavy_op);
+                    return;
                 }
-                1 if !auto_generate => {
-                    self.modal =
-                        ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 2 };
-                }
-                2 if !auto_generate => {
-                    self.modal =
-                        ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 3 };
-                }
-                3 => {
-                    self.modal =
-                        ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 4 };
-                }
-                4 => self.submit_new_keypair(for_encrypt, auto_generate, pre_heavy_op),
                 _ => {}
             }
         } else {
             self.edit_new_keypair_field(key, auto_generate, focus_field);
         }
+        self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
     }
 
     pub(super) fn validate_confirmed_buffers(&mut self) -> Result<Zeroizing<String>, String> {

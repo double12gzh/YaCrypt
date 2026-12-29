@@ -553,7 +553,7 @@ pub(super) fn render_generated_password_modal(
             "私钥备份口令（下方独立整行，便于复制）：",
         )),
         Line::from(Span::styled(
-            pw_str.to_string(),
+            pw_str,
             Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),

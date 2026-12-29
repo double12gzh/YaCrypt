@@ -5,8 +5,9 @@ use crate::constants::{
 };
 use crate::crypto::{
     build_pubenc_v2_sig_transcript, decrypt_in_place_with_aad, derive_pubenc_v2_symmetric_key,
-    read_pubenc_v2_header_after_magic, read_sgpg_header_after_magic, unpack_encrypted_blob_ref,
-    unpack_pubenc_v2_inner_payload, validate_argon2_params, PubencSignature, PubencV2Header,
+    read_exact_ciphertext_and_check_eof, read_exact_or_format, read_pubenc_v2_header_after_magic,
+    read_sgpg_header_after_magic, unpack_encrypted_blob_ref, unpack_pubenc_v2_inner_payload,
+    validate_argon2_params, PubencSignature, PubencV2Header,
 };
 use crate::error::CryptError;
 use crate::file_ops::encrypt_file_with_key_in_dir;
@@ -85,18 +86,6 @@ pub struct NewKeyEncryptOutcome {
 pub struct DecryptOutcome {
     pub decrypted_file: PathBuf,
     pub verified_signer_fingerprint: Option<String>,
-}
-
-fn read_exact_or_format<R: Read>(
-    reader: &mut R,
-    buf: &mut [u8],
-    eof_msg: &'static str,
-) -> Result<(), CryptError> {
-    match reader.read_exact(buf) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(CryptError::Format(eof_msg.into())),
-        Err(e) => Err(CryptError::Io(e)),
-    }
 }
 
 /// 流式解析并校验 `SCFv2` 头部与封闭 AAD（返回完整头部信息且将文件指针停在密文体首字节）
@@ -927,14 +916,8 @@ pub fn decrypt_workflow_with_password_in_dir(
     );
     drop(shared_secret_bytes);
 
-    let mut inner_payload = Zeroizing::new(Vec::with_capacity(pubenc_hdr.ciphertext_len));
-    in_file.take(pubenc_hdr.ciphertext_len as u64 + 1).read_to_end(&mut inner_payload)?;
-    if inner_payload.len() < pubenc_hdr.ciphertext_len {
-        return Err(CryptError::Format("missing ciphertext bytes".into()));
-    }
-    if inner_payload.len() > pubenc_hdr.ciphertext_len {
-        return Err(CryptError::Format("unexpected trailing bytes in encrypted blob".into()));
-    }
+    let mut inner_payload =
+        read_exact_ciphertext_and_check_eof(&mut in_file, pubenc_hdr.ciphertext_len)?;
 
     decrypt_in_place_with_aad(
         &sym_key_array,

@@ -404,3 +404,46 @@ fn keystore_fail_closed_desync_guard_strict_aad_and_sanitized_bundle_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn scan_keystore_and_labels_reject_symlinks_and_recovery_note_hides_abs_path() {
+    let dir =
+        std::env::temp_dir().join(format!("yacrypt_ks_symlink_and_note_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ks = dir.join("ks");
+    let pw = "ks-symlink-test-pass-1234";
+    let alice = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+    // 1. recovery_instructions MUST NOT leak parent directory / host absolute paths
+    let instr_content = fs::read_to_string(&alice.instr_path).unwrap();
+    assert!(
+        !instr_content.contains(ks.to_str().unwrap()),
+        "recovery_instructions must not leak local keystore parent path: {}",
+        instr_content
+    );
+    assert!(instr_content.contains(&format!("x25519_private_{}.asc.enc", alice.fingerprint)));
+
+    // 2. scan_keystore MUST ignore symlinked key files inside keystore
+    let moved_x = dir.join("moved_x25519.asc.enc");
+    fs::rename(&alice.x25519_enc_path, &moved_x).unwrap();
+    std::os::unix::fs::symlink(&moved_x, &alice.x25519_enc_path).unwrap();
+
+    let entries = scan_keystore(&ks).unwrap();
+    let alice_entry = entries.iter().find(|e| e.fingerprint == alice.fingerprint).unwrap();
+    assert!(
+        alice_entry.x25519_enc_path.is_none(),
+        "scan_keystore must not follow/index symlinked key files inside keystore"
+    );
+
+    // 3. load_key_labels MUST refuse symlinked labels.tsv via O_NOFOLLOW
+    let fake_labels_target = dir.join("injected_labels.tsv");
+    fs::write(&fake_labels_target, format!("{}\tevil-alias\n", alice.fingerprint)).unwrap();
+    std::os::unix::fs::symlink(&fake_labels_target, ks.join("labels.tsv")).unwrap();
+    assert!(
+        load_key_labels(&ks).is_empty(),
+        "load_key_labels must refuse symlinked labels.tsv (O_NOFOLLOW)"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

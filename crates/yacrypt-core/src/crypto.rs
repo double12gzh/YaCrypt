@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-fn read_exact_or_format<R: Read>(
+pub(crate) fn read_exact_or_format<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
     eof_msg: &'static str,
@@ -25,6 +25,22 @@ fn read_exact_or_format<R: Read>(
     match reader.read_exact(buf) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(CryptError::Format(eof_msg.into())),
+        Err(e) => Err(CryptError::Io(e)),
+    }
+}
+
+/// 按已知密文长度精确分配单份 `Zeroizing<Vec<u8>>` 并读取全部密文载荷，随后以 1 字节栈缓冲探测尾随字节，
+/// 彻底避免 `Take::read_to_end` 在 EOF 探测阶段触发 `Vec` 2× 容量重分配。
+pub(crate) fn read_exact_ciphertext_and_check_eof<R: Read>(
+    reader: &mut R,
+    expected_len: usize,
+) -> Result<Zeroizing<Vec<u8>>, CryptError> {
+    let mut buf = Zeroizing::new(vec![0u8; expected_len]);
+    read_exact_or_format(reader, &mut buf, "missing ciphertext bytes")?;
+    let mut trailing = [0u8; 1];
+    match reader.read(&mut trailing) {
+        Ok(0) => Ok(buf),
+        Ok(_) => Err(CryptError::Format("unexpected trailing bytes in encrypted blob".into())),
         Err(e) => Err(CryptError::Io(e)),
     }
 }
@@ -1426,5 +1442,30 @@ mod tests {
         decrypt_in_place_with_aad(&key, &nonce, aad, &mut buf).unwrap();
         assert_eq!(buf.as_slice(), pt);
         assert_eq!(buf.as_ptr(), initial_ptr, "decrypt_in_place must not reallocate");
+    }
+
+    #[test]
+    fn read_exact_ciphertext_and_check_eof_avoids_over_allocation_and_detects_bounds() {
+        let data = vec![0x5Au8; 4096];
+        let mut cursor = std::io::Cursor::new(data.as_slice());
+        let buf = read_exact_ciphertext_and_check_eof(&mut cursor, data.len()).unwrap();
+        assert_eq!(buf.as_slice(), data.as_slice());
+        assert_eq!(
+            buf.capacity(),
+            data.len(),
+            "exact ciphertext reader must not trigger 2x Vec reallocation on EOF probe"
+        );
+
+        let mut short_cur = std::io::Cursor::new(&data[..data.len() - 1]);
+        let short_err =
+            read_exact_ciphertext_and_check_eof(&mut short_cur, data.len()).unwrap_err();
+        assert!(short_err.to_string().contains("missing ciphertext bytes"));
+
+        let mut trailing_data = data.clone();
+        trailing_data.push(0xFF);
+        let mut trail_cur = std::io::Cursor::new(trailing_data.as_slice());
+        let trail_err =
+            read_exact_ciphertext_and_check_eof(&mut trail_cur, data.len()).unwrap_err();
+        assert!(trail_err.to_string().contains("trailing bytes"));
     }
 }

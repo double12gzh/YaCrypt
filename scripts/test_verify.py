@@ -286,6 +286,8 @@ fi
         self.assertIn("yacrypt-macos-aarch64.tar.gz", release_sec)
         self.assertIn("yacrypt-macos-x86_64.tar.gz", release_sec)
         self.assertIn("environment: release", release_sec)
+        self.assertIn("GITHUB_REF_NAME", release_sec)
+        self.assertIn("crates/yacrypt-core/Cargo.toml", release_sec)
         self.assertIn("merge-multiple: true", release_sec)
         self.assertNotIn("find . -type f", release_sec)
         self.assertIn("sha256sum -c", release_sec)

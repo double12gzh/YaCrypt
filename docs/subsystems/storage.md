@@ -7,6 +7,7 @@
 `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
 （`--force` 导入时若本地存在任一私钥备份，强制以非阻塞有界方式读取并校验既有 `x25519_public_<FP>.asc`，若缺失、不可读、Base64 损坏或公钥字节不一致均 Fail-Closed 拒绝覆盖）；
 `change_keypair_password` 在 4 次 Argon2id 派生前先经 `symlink_metadata` 拒绝符号链接与非普通私钥备份文件，随后使用新随机 salt/nonce 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
+`scan_keystore` 仅索引普通文件条目（经 `DirEntry::file_type().is_file()` 绝不跟随 keystore 目录内符号链接），`load_key_labels` 经 `O_NONBLOCK | O_NOFOLLOW` 拒绝符号链接 `labels.tsv`；`recovery_instructions_<FP>.txt` 仅记录相对文件名而非宿主绝对路径，避免泄露本机用户名与目录结构。
 `resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` >
 `$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录（仅无 `HOME` 时兜底 `keystore`，绝不隐式优先读取当前工作目录 `./keystore` 防信任锚投毒）；`ensure_keystore_dir` 拒绝符号链接目录并以 `0700` 创建/收紧 `.yacrypt` 与 `keystore`。
 裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配，不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止控制字符、Unicode BiDi 欺骗符、零宽不可见字符、`.`、`..`、前导 `-` 与 `.asc`/`.enc` 后缀；`set_key_label` 清除最后一个别名时直接删除 `labels.tsv`（含悬空符号链接），仅忽略 `NotFound` 并向上传播其余 I/O 错误。

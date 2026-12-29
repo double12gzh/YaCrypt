@@ -4,7 +4,7 @@ use super::{ensure_keystore_dir, scan_keystore};
 use crate::constants::MAX_KEY_BACKUP_BYTES;
 use crate::error::CryptError;
 use crate::utils::{
-    is_terminal_unsafe_char, read_regular_string_bounded, write_file_atomic_strict,
+    is_terminal_unsafe_char, read_regular_string_bounded_nofollow, write_file_atomic_strict,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,9 +48,11 @@ pub fn validate_key_label(label: &str) -> Result<String, CryptError> {
 /// 读取 keystore 下的本地 `0600` 别名映射 (`FP -> label`)
 pub fn load_key_labels(keystore_dir: &Path) -> BTreeMap<String, String> {
     let labels_path = keystore_dir.join(LABELS_FILE_NAME);
-    let Ok(content) =
-        read_regular_string_bounded(&labels_path, MAX_KEY_BACKUP_BYTES, "Labels file not found")
-    else {
+    let Ok(content) = read_regular_string_bounded_nofollow(
+        &labels_path,
+        MAX_KEY_BACKUP_BYTES,
+        "Labels file not found",
+    ) else {
         return BTreeMap::new();
     };
     let mut map = BTreeMap::new();

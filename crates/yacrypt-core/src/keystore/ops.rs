@@ -119,10 +119,14 @@ pub fn generate_and_store_keys_in_dir(
     // 5. 全部密码学运算成功后，一次性落盘写入 keystore（若任一文件写入失败则回滚清理）
     ensure_keystore_dir(keystore_dir)?;
 
-    let pub_path = keystore_dir.join(format!("public_{}.asc", fingerprint));
-    let x25519_pub_path = keystore_dir.join(format!("x25519_public_{}.asc", fingerprint));
-    let enc_path = keystore_dir.join(format!("private_{}.asc.enc", fingerprint));
-    let x25519_enc_path = keystore_dir.join(format!("x25519_private_{}.asc.enc", fingerprint));
+    let pub_fname = format!("public_{}.asc", fingerprint);
+    let x25519_pub_fname = format!("x25519_public_{}.asc", fingerprint);
+    let ed_enc_fname = format!("private_{}.asc.enc", fingerprint);
+    let x25519_enc_fname = format!("x25519_private_{}.asc.enc", fingerprint);
+    let pub_path = keystore_dir.join(&pub_fname);
+    let x25519_pub_path = keystore_dir.join(&x25519_pub_fname);
+    let enc_path = keystore_dir.join(&ed_enc_fname);
+    let x25519_enc_path = keystore_dir.join(&x25519_enc_fname);
     let instr_path = keystore_dir.join(format!("recovery_instructions_{}.txt", fingerprint));
 
     let instr = format!(
@@ -132,19 +136,19 @@ pub fn generate_and_store_keys_in_dir(
         === Decrypt an encrypted file ===\n\n\
         To decrypt a .pubenc file encrypted with this keypair:\n\n\
           yacrypt decrypt <file.pubenc> \\\n\
-              --private-key {x25519_enc}\n\n\
+              --private-key <keystore>/{x25519_enc}\n\n\
         You will be prompted for the backup password from key generation (auto-generated or user-set).\n\n\
         === Advanced: Decrypt private key only ===\n\n\
         To export the raw private key (DER format, written next to the backup in the 0700 keystore by default):\n\n\
-          yacrypt decrypt-private-key {ed_enc}\n\n\
+          yacrypt decrypt-private-key <keystore>/{ed_enc}\n\n\
         ⚠️  SECURITY WARNING:\n\
         - Do NOT store the backup password with the encrypted file\n\
         - Keep the backup password in a secure password manager\n\
         - Store the encrypted backup in a safe location\n\
         - The backup password is required to decrypt the private key\n",
         fp = fingerprint,
-        x25519_enc = x25519_enc_path.display(),
-        ed_enc = enc_path.display(),
+        x25519_enc = x25519_enc_fname,
+        ed_enc = ed_enc_fname,
     );
 
     let write_all_files = || -> std::io::Result<()> {
@@ -342,10 +346,11 @@ pub fn scan_keystore(keystore_dir: &Path) -> Result<Vec<KeyringEntry>, CryptErro
 
     for entry_res in fs::read_dir(keystore_dir)? {
         let entry = entry_res?;
-        let path = entry.path();
-        if !path.is_file() {
+        // 仅接受普通文件条目，绝不跟随 keystore 目录内的符号链接
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
             continue;
         }
+        let path = entry.path();
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -539,45 +544,56 @@ pub fn change_keypair_password(
     validate_password_length(new_password)?;
 
     let entry = find_keyring_entry(keystore_dir, selector)?;
-    let ed_enc_path = entry.ed25519_enc_path.as_ref().ok_or_else(|| {
-        CryptError::Key(format!(
-            "Missing Ed25519 encrypted private key backup for {}",
-            entry.display_name()
-        ))
-    })?;
-    let x_enc_path = entry.x25519_enc_path.as_ref().ok_or_else(|| {
-        CryptError::Key(format!(
-            "Missing X25519 encrypted private key backup for {}",
-            entry.display_name()
-        ))
-    })?;
+    let ed_candidate = entry
+        .ed25519_enc_path
+        .clone()
+        .unwrap_or_else(|| keystore_dir.join(format!("private_{}.asc.enc", entry.fingerprint)));
+    let x_candidate = entry.x25519_enc_path.clone().unwrap_or_else(|| {
+        keystore_dir.join(format!("x25519_private_{}.asc.enc", entry.fingerprint))
+    });
 
     // 在执行 4 次 Argon2id 派生或写入任一文件前，前置拒绝符号链接与非普通私钥备份文件
-    for (role, path) in [("Ed25519", ed_enc_path), ("X25519", x_enc_path)] {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing to rotate password on symlink {} key backup: {}",
+    for (role, path, present_in_scan) in [
+        ("Ed25519", &ed_candidate, entry.ed25519_enc_path.is_some()),
+        ("X25519", &x_candidate, entry.x25519_enc_path.is_some()),
+    ] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Refusing to rotate password on symlink {} key backup: {}",
+                            role,
+                            path.display()
+                        ),
+                    )
+                    .into());
+                }
+                if !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Refusing to rotate password on non-regular {} key backup: {}",
+                            role,
+                            path.display()
+                        ),
+                    )
+                    .into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !present_in_scan => {
+                return Err(CryptError::Key(format!(
+                    "Missing {} encrypted private key backup for {}",
                     role,
-                    path.display()
-                ),
-            )
-            .into());
-        }
-        if !meta.file_type().is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Refusing to rotate password on non-regular {} key backup: {}",
-                    role,
-                    path.display()
-                ),
-            )
-            .into());
+                    entry.display_name()
+                )));
+            }
+            Err(e) => return Err(e.into()),
         }
     }
+    let ed_enc_path = &ed_candidate;
+    let x_enc_path = &x_candidate;
 
     let ed_old_raw = read_regular_bytes_bounded(
         ed_enc_path,

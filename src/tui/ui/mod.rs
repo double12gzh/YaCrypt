@@ -227,7 +227,7 @@ pub(super) fn pad_display_width(text: &str, target_cols: usize) -> String {
     }
 }
 
-pub(super) fn push_modal_error(lines: &mut Vec<Line<'static>>, modal_error: &Option<String>) {
+pub(super) fn push_modal_error<'a>(lines: &mut Vec<Line<'a>>, modal_error: &Option<String>) {
     if let Some(ref err) = modal_error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(

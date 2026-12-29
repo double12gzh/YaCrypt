@@ -30,10 +30,8 @@ impl TuiApp {
     {
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = (focus_field + 3) % 4;
-            self.modal = ModalState::ChangeKeyPassword { fingerprint, display_name, focus_field };
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
             focus_field = (focus_field + 1) % 4;
-            self.modal = ModalState::ChangeKeyPassword { fingerprint, display_name, focus_field };
         } else if is_clear_line_key(key) {
             match focus_field {
                 0 => reset_secret_buffer(&mut self.old_password_buf),
@@ -52,13 +50,10 @@ impl TuiApp {
             self.modal_error = None;
         } else if key.code == KeyCode::Enter {
             if focus_field < 2 {
-                self.modal = ModalState::ChangeKeyPassword {
-                    fingerprint,
-                    display_name,
-                    focus_field: focus_field + 1,
-                };
+                focus_field += 1;
             } else {
                 self.submit_change_key_password(fingerprint, display_name, pre_heavy_op);
+                return;
             }
         } else if let Some(c) = plain_char(key) {
             match focus_field {
@@ -69,9 +64,15 @@ impl TuiApp {
             }
             self.modal_error = None;
         }
+        self.modal = ModalState::ChangeKeyPassword { fingerprint, display_name, focus_field };
     }
 
-    pub(super) fn handle_set_key_label_modal(&mut self, key: KeyEvent, fingerprint: String) {
+    pub(super) fn handle_set_key_label_modal(
+        &mut self,
+        key: KeyEvent,
+        fingerprint: String,
+        display_name: String,
+    ) {
         if is_clear_line_key(key) {
             self.label_input_buf.clear();
             self.modal_error = None;
@@ -110,6 +111,7 @@ impl TuiApp {
                             ),
                         ),
                     }
+                    return;
                 }
                 Err(e) => {
                     self.modal_error = Some(format!("❌ {}", e));
@@ -120,6 +122,7 @@ impl TuiApp {
             self.label_input_buf.push(c);
             self.modal_error = None;
         }
+        self.modal = ModalState::SetKeyLabel { fingerprint, display_name };
     }
 
     fn is_open_browser_ctrl_o(key: KeyEvent) -> bool {
