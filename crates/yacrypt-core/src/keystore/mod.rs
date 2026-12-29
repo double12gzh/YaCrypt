@@ -7,7 +7,10 @@ mod ops;
 #[cfg(test)]
 mod tests;
 
-pub use bundle::{default_bundle_output_path, export_public_key_bundle, import_public_key_bundle};
+pub use bundle::{
+    default_bundle_output_path, export_public_key_bundle, import_public_key_bundle,
+    PreparedKeyBundleExport,
+};
 pub use labels::{load_key_labels, set_key_label, validate_key_label};
 pub use ops::{
     change_keypair_password, decrypt_backup_with_password, find_keyring_entry,

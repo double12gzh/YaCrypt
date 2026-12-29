@@ -274,8 +274,8 @@ impl TuiApp {
             }
             Err(e) => {
                 let next_focus = match &e {
-                    CryptError::Io(_) => 0,
-                    _ => 1,
+                    CryptError::PrivateKeyUnlockFailed(_) => 1,
+                    _ => 0,
                 };
                 self.modal_error = Some(format!("❌ {}", e));
                 self.modal = ModalState::ExportKeyBundle {
@@ -398,16 +398,10 @@ impl TuiApp {
                 self.set_status(StatusKind::Success, msg);
             }
             Err(e) => {
-                let err_str = e.to_string();
-                let next_focus = if err_str.contains("Key label") || err_str.contains("Label '") {
-                    1
-                } else if matches!(
-                    &e,
-                    CryptError::Io(ioe) if ioe.kind() == std::io::ErrorKind::AlreadyExists
-                ) {
-                    2
-                } else {
-                    0
+                let next_focus = match &e {
+                    CryptError::InvalidLabel(_) => 1,
+                    CryptError::Io(ioe) if ioe.kind() == std::io::ErrorKind::AlreadyExists => 2,
+                    _ => 0,
                 };
                 self.modal_error = Some(format!("❌ {}", e));
                 self.modal = ModalState::ImportKeyBundle {

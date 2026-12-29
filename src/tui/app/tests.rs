@@ -1474,3 +1474,39 @@ fn file_browser_navigation_moves_entries_without_cloning_and_keeps_modal_on_noop
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tui_symmetric_decrypt_closes_modal_on_disappeared_file_instead_of_retrying_password() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_notfound_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let plain = dir.join("secret.txt");
+    let enc = dir.join("secret.enc");
+    std::fs::write(&plain, b"ephemeral symmetric secret").unwrap();
+    encrypt_file_symmetric(&plain, "sym-pass-123456", Some(&enc), false).unwrap();
+
+    let mut app = TuiApp::new(dir.join("ks"));
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_input_path = enc.to_string_lossy().to_string();
+    app.dec_output_path = dir.join("restored.txt").to_string_lossy().to_string();
+    app.update_decrypt_inspection();
+    app.trigger_decrypt_action();
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::DecryptSymmetricFile, .. }
+    ));
+
+    // Remove the .enc file after the password prompt opened: submitting a password must NOT loop as "wrong password"
+    std::fs::remove_file(&enc).unwrap();
+    app.password_buf = Zeroizing::new("sym-pass-123456".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.modal,
+        ModalState::None,
+        "NotFound during symmetric decrypt must close PasswordPrompt rather than trapping in password retry"
+    );
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

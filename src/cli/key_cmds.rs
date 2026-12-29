@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use yacrypt_core::{
     constants::MAX_KEY_BACKUP_BYTES,
     keystore::{
-        change_keypair_password, decrypt_backup_with_password, default_bundle_output_path,
-        export_public_key_bundle, find_keyring_entry, generate_and_store_keys_with_label,
-        import_public_key_bundle, resolve_signing_key_arg, scan_keystore, set_key_label,
+        change_keypair_password, decrypt_backup_with_password, find_keyring_entry,
+        generate_and_store_keys_with_label, import_public_key_bundle, resolve_signing_key_arg,
+        scan_keystore, set_key_label, PreparedKeyBundleExport,
     },
     password::generate_strong_password,
     utils::{
         default_der_output_path, preflight_check_input_file_bounded, preflight_check_output_path,
-        preflight_check_output_path_against, sanitize_for_terminal,
+        sanitize_for_terminal,
     },
     workflow::{inspect_file, preflight_expect_key_backup_type, InspectedFile},
 };
@@ -204,39 +204,9 @@ pub fn cmd_key_export(
         }
     };
 
-    let safe_disp = sanitize_for_terminal(&entry.display_name());
-    let Some(ref ed_enc_path) = entry.ed25519_enc_path else {
-        return Err(format!(
-            "Cannot sign public key bundle for {}: Ed25519 private key backup is not in local keystore",
-            safe_disp
-        )
-        .into());
-    };
-    let (Some(ref ed_pub_path), Some(ref x_pub_path)) =
-        (&entry.ed25519_pub_path, &entry.x25519_pub_path)
-    else {
-        return Err(format!(
-            "Cannot export public key bundle for {}: missing Ed25519 or X25519 public key file in {}",
-            safe_disp,
-            safe_path(keystore_dir)
-        )
-        .into());
-    };
-    preflight_expect_key_backup_type(ed_enc_path, "ed25519", "Ed25519 signing key")?;
-
-    let planned_out = match output {
-        Some(p) => p.to_path_buf(),
-        None => default_bundle_output_path(&entry.fingerprint),
-    };
-    let mut protected: Vec<&Path> =
-        vec![ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()];
-    if let Some(ref x_enc_path) = entry.x25519_enc_path {
-        protected.push(x_enc_path.as_path());
-    }
-    if let Some(ref instr_path) = entry.instr_path {
-        protected.push(instr_path.as_path());
-    }
-    preflight_check_output_path_against(&protected, &planned_out, force)?;
+    let prepared =
+        PreparedKeyBundleExport::prepare(keystore_dir, &entry.fingerprint, output, force)?;
+    let safe_disp = sanitize_for_terminal(prepared.display_name());
 
     let pass = Zeroizing::new(
         Password::new()
@@ -247,8 +217,7 @@ pub fn cmd_key_export(
             .interact()?,
     );
 
-    let (fp, out_path) =
-        export_public_key_bundle(keystore_dir, &entry.fingerprint, &pass, output, force)?;
+    let (fp, out_path) = prepared.execute(&pass)?;
     println!("✅ Signed Ed25519 + X25519 public key bundle exported: {}", safe_path(&out_path));
     println!("   Fingerprint: {}", fp);
     println!(

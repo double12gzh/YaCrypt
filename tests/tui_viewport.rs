@@ -363,8 +363,12 @@ fn confirming_a_clipped_filename_preserves_the_full_path_for_all_targets() {
                 "keep decrypt input",
                 expected.as_ref(),
             ],
-            FileBrowserTarget::KeyExportOutput | FileBrowserTarget::KeyImportBundle => {
-                unreachable!("key bundle browser targets return into key bundle modals")
+            FileBrowserTarget::EncryptExternalPubKey
+            | FileBrowserTarget::KeyExportOutput
+            | FileBrowserTarget::KeyImportBundle => {
+                unreachable!(
+                    "external pubkey / key bundle targets do not write the 4 tab path fields"
+                )
             }
         };
         assert_eq!(

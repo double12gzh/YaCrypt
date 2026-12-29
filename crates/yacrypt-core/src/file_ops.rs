@@ -7,12 +7,13 @@ use crate::constants::{
 };
 use crate::crypto::{
     build_pubenc_v2_sig_transcript, compute_padded_target_len, decrypt_in_place_with_aad,
-    derive_key, derive_pubenc_v2_symmetric_key, encode_encrypted_blob_header,
+    derive_key_locked, derive_pubenc_v2_symmetric_key_locked, encode_encrypted_blob_header,
     encode_pubenc_v2_header, encrypt_in_place_with_aad, read_exact_ciphertext_and_check_eof,
-    read_sgpg_header_after_magic, unpad_sgpg_v2_plaintext,
+    read_sgpg_header_after_magic, unpad_sgpg_v2_plaintext, validate_argon2_params, SgpgHeader,
 };
 use crate::error::CryptError;
 use crate::keystore::{is_contributory_x25519_pubkey, resolve_keystore_dir, scan_keystore};
+use crate::secret::LockedArray;
 use crate::utils::{
     compute_fingerprint, default_decrypt_output_path, default_pubenc_output_path,
     default_symmetric_output_path, open_regular_file_nonblocking, parse_aad_map,
@@ -122,7 +123,6 @@ pub fn preflight_validate_recipient_pubkey(
         "Public key file not found",
     ) {
         Ok(s) => s,
-        Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
         Err(CryptError::Format(msg)) => return Err(CryptError::Key(msg)),
         Err(e) => return Err(e),
     };
@@ -294,7 +294,7 @@ pub fn encrypt_file_with_key_in_dir(
             "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
         ));
     }
-    let shared_secret_bytes = Zeroizing::new(*shared_secret.as_bytes());
+    let shared_secret_bytes = LockedArray::<32>::from_slice(shared_secret.as_bytes())?;
 
     // 原地写入 SCFv2 内层头部（含签名与公钥，彻底阻止外层无密钥的已知明文离线验证与指纹泄漏）
     payload_buf[0] = PUBENC_V2_INNER_VERSION;
@@ -319,12 +319,12 @@ pub fn encrypt_file_with_key_in_dir(
     }
     payload_buf[idx..idx + 8].copy_from_slice(&(pt_len as u64).to_be_bytes());
 
-    // 使用 HKDF 从共享密钥派生与临时公钥、接收者公钥共同绑定的对称加密密钥
-    let sym_key_array = derive_pubenc_v2_symmetric_key(
+    // 使用 HKDF 从共享密钥派生与临时公钥、接收者公钥共同绑定的页隔离锁页对称加密密钥
+    let sym_key_array = derive_pubenc_v2_symmetric_key_locked(
         &shared_secret_bytes,
         &ephemeral_public_bytes,
         &pub_bytes_array,
-    );
+    )?;
     drop(shared_secret_bytes);
 
     // 生成随机 nonce
@@ -347,6 +347,87 @@ pub fn encrypt_file_with_key_in_dir(
     Ok(out_path)
 }
 
+/// 两阶段纯口令对称加密事务句柄（SGPGv2）：
+/// - 阶段 1 (`prepare`) 在提示口令前打开单句柄普通文件、校验 512 MiB 上限、锁定输出路径并预检冲突/自覆盖；
+/// - 阶段 2 (`execute`) 消费句柄，在校验口令长度并派生锁页密钥后原地加密并落盘。
+pub struct PreparedSymmetricEncrypt {
+    input_path: PathBuf,
+    input_file: File,
+    file_len: u64,
+    out_path: PathBuf,
+    force: bool,
+}
+
+impl PreparedSymmetricEncrypt {
+    pub fn prepare(input: &Path, output: Option<&Path>, force: bool) -> Result<Self, CryptError> {
+        let (input_file, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
+        if file_len > MAX_IN_MEMORY_FILE_BYTES {
+            return Err(CryptError::Format(format!(
+                "Input file '{}' ({} bytes) exceeds in-memory encryption limit ({} bytes)",
+                sanitize_for_terminal(&input.display().to_string()),
+                file_len,
+                MAX_IN_MEMORY_FILE_BYTES
+            )));
+        }
+
+        let out_path = match output {
+            Some(p) => p.to_path_buf(),
+            None => default_symmetric_output_path(input),
+        };
+        preflight_check_output_path(Some(input), &out_path, force)?;
+
+        Ok(Self { input_path: input.to_path_buf(), input_file, file_len, out_path, force })
+    }
+
+    pub fn output_path(&self) -> &Path {
+        &self.out_path
+    }
+
+    pub fn execute(self, password: &str) -> Result<PathBuf, CryptError> {
+        validate_password_length(password)?;
+
+        let mem_kib = DEFAULT_ARGON_M_COST_KIB;
+        let t_cost = DEFAULT_ARGON_T_COST;
+        let p_cost = DEFAULT_ARGON_P_COST;
+
+        let mut salt = [0u8; SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let mut nonce = [0u8; XNONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+
+        // 先完成 Argon2id 派生并释放 64 MiB 工作内存，再分配单份明文/密文缓冲避免二者叠加峰值 RSS
+        let sym_key = derive_key_locked(password, &salt, mem_kib, t_cost, p_cost)?;
+
+        let (mut payload_buf, pt_len) =
+            read_and_pad_into_single_buffer(self.input_file, self.file_len, &self.input_path, 9)?;
+        payload_buf[0] = SGPG_V2_INNER_VERSION;
+        payload_buf[1..9].copy_from_slice(&(pt_len as u64).to_be_bytes());
+
+        // AAD 仅绑定 `type=file|v=2` 实现与私钥备份 (`type=ed25519` / `type=x25519`) 的严格域分离，不泄漏文件名 (M-3)
+        let aad_bytes = b"type=file|v=2";
+        encrypt_in_place_with_aad(&sym_key, &nonce, aad_bytes, &mut payload_buf)?;
+        drop(sym_key);
+
+        let header = encode_encrypted_blob_header(
+            MAGIC_V2,
+            mem_kib,
+            t_cost,
+            p_cost,
+            &salt,
+            &nonce,
+            aad_bytes,
+            payload_buf.len(),
+        )?;
+        write_file_slices_strict_with_options(
+            &self.out_path,
+            &[&header, &payload_buf],
+            self.force,
+        )?;
+
+        Ok(self.out_path)
+    }
+}
+
 /// 使用口令直接对称加密文件（Argon2id + XChaCha20-Poly1305，SGPGv2 容器，带随机长度混淆填充，AAD 绑定 `type=file|v=2`）
 pub fn encrypt_file_symmetric(
     input: &Path,
@@ -354,57 +435,116 @@ pub fn encrypt_file_symmetric(
     output: Option<&Path>,
     force: bool,
 ) -> Result<PathBuf, CryptError> {
-    let (f, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
-    if file_len > MAX_IN_MEMORY_FILE_BYTES {
-        return Err(CryptError::Format(format!(
-            "Input file '{}' ({} bytes) exceeds in-memory encryption limit ({} bytes)",
-            sanitize_for_terminal(&input.display().to_string()),
-            file_len,
-            MAX_IN_MEMORY_FILE_BYTES
-        )));
+    let prepared = PreparedSymmetricEncrypt::prepare(input, output, force)?;
+    prepared.execute(password)
+}
+
+/// 两阶段纯口令对称解密事务句柄（SGPGv2）：
+/// - 阶段 1 (`prepare`) 在提示口令前单句柄打开密文、流式校验头部/Argon2 成本边界/封闭 AAD 及输出路径；
+/// - 阶段 2 (`execute`) 消费已打开句柄（消除二次 open TOCTOU），完成锁页派生、原地解密与解填充后落盘。
+pub struct PreparedSymmetricDecrypt {
+    input_file: File,
+    header: SgpgHeader,
+    out_path: PathBuf,
+    force: bool,
+}
+
+impl PreparedSymmetricDecrypt {
+    pub fn prepare(input: &Path, output: Option<&Path>, force: bool) -> Result<Self, CryptError> {
+        let (mut f, file_len) = open_regular_file_nonblocking(input, "Encrypted file not found")?;
+        if file_len > MAX_IN_MEMORY_CONTAINER_BYTES {
+            return Err(CryptError::Format(format!(
+                "Encrypted file '{}' ({} bytes) exceeds in-memory decryption limit ({} bytes)",
+                sanitize_for_terminal(&input.display().to_string()),
+                file_len,
+                MAX_IN_MEMORY_CONTAINER_BYTES
+            )));
+        }
+
+        let out_path = match output {
+            Some(p) => p.to_path_buf(),
+            None => default_decrypt_output_path(input, "enc"),
+        };
+        preflight_check_output_path(Some(input), &out_path, force)?;
+
+        let mut magic_buf = [0u8; 6];
+        match f.read_exact(&mut magic_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                return Err(CryptError::Format("blob too small".into()));
+            }
+            Err(e) => return Err(CryptError::Io(e)),
+        }
+        let version = if &magic_buf == MAGIC {
+            1u8
+        } else if &magic_buf == MAGIC_V2 {
+            2u8
+        } else {
+            return Err(CryptError::Format("bad magic".into()));
+        };
+
+        let hdr = read_sgpg_header_after_magic(&mut f, file_len, version)?;
+        let aad_map = parse_aad_map(&hdr.aad)
+            .map_err(|e| CryptError::Format(format!("Invalid SGPGv{} AAD: {}", hdr.version, e)))?;
+
+        match aad_map.get("type").map(String::as_str) {
+            Some("file") => {}
+            Some(other) => {
+                return Err(CryptError::Key(format!(
+                    "Refusing to decrypt key backup (type='{}') as a regular file — use 'decrypt-private-key' instead",
+                    sanitize_for_terminal(other)
+                )));
+            }
+            None => {
+                return Err(CryptError::Format(format!(
+                    "Missing 'type=file' in SGPGv{} AAD",
+                    hdr.version
+                )));
+            }
+        }
+
+        if hdr.version != 2 {
+            return Err(CryptError::Format(
+                "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv2"
+                    .into(),
+            ));
+        }
+        if aad_map.get("v").map(String::as_str) != Some("2") || aad_map.len() != 2 {
+            return Err(CryptError::Format(
+                "Invalid SGPGv2 AAD: expected exact closed keyset 'type=file|v=2'".into(),
+            ));
+        }
+        validate_argon2_params(hdr.mem_kib, hdr.t_cost, hdr.p_cost).map_err(CryptError::Key)?;
+
+        Ok(Self { input_file: f, header: hdr, out_path, force })
     }
-    validate_password_length(password)?;
 
-    let out_path = match output {
-        Some(p) => p.to_path_buf(),
-        None => default_symmetric_output_path(input),
-    };
-    preflight_check_output_path(Some(input), &out_path, force)?;
+    pub fn output_path(&self) -> &Path {
+        &self.out_path
+    }
 
-    let mem_kib = DEFAULT_ARGON_M_COST_KIB;
-    let t_cost = DEFAULT_ARGON_T_COST;
-    let p_cost = DEFAULT_ARGON_P_COST;
+    pub fn execute(mut self, password: &str) -> Result<PathBuf, CryptError> {
+        // 先完成 Argon2id 派生并释放工作块，再按精确长度读入单份密文体原地解密，避免工作块叠加与 EOF 探测扩容
+        let sym_key = derive_key_locked(
+            password,
+            &self.header.salt,
+            self.header.mem_kib,
+            self.header.t_cost,
+            self.header.p_cost,
+        )?;
 
-    let mut salt = [0u8; SALT_LEN];
-    OsRng.fill_bytes(&mut salt);
-    let mut nonce = [0u8; XNONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+        let mut ct_buf =
+            read_exact_ciphertext_and_check_eof(&mut self.input_file, self.header.ciphertext_len)?;
 
-    // 先完成 Argon2id 派生并释放 64 MiB 工作内存，再分配单份明文/密文缓冲避免二者叠加峰值 RSS
-    let sym_key = derive_key(password, &salt, mem_kib, t_cost, p_cost)?;
+        decrypt_in_place_with_aad(&sym_key, &self.header.nonce, &self.header.aad, &mut ct_buf)?;
+        drop(sym_key);
 
-    let (mut payload_buf, pt_len) = read_and_pad_into_single_buffer(f, file_len, input, 9)?;
-    payload_buf[0] = SGPG_V2_INNER_VERSION;
-    payload_buf[1..9].copy_from_slice(&(pt_len as u64).to_be_bytes());
+        let pt_slice = unpad_sgpg_v2_plaintext(&ct_buf)?;
+        write_file_strict_with_options(&self.out_path, pt_slice, self.force)?;
+        drop(ct_buf);
 
-    // AAD 仅绑定 `type=file|v=2` 实现与私钥备份 (`type=ed25519` / `type=x25519`) 的严格域分离，不泄漏文件名 (M-3)
-    let aad_bytes = b"type=file|v=2";
-    encrypt_in_place_with_aad(&sym_key, &nonce, aad_bytes, &mut payload_buf)?;
-    drop(sym_key);
-
-    let header = encode_encrypted_blob_header(
-        MAGIC_V2,
-        mem_kib,
-        t_cost,
-        p_cost,
-        &salt,
-        &nonce,
-        aad_bytes,
-        payload_buf.len(),
-    )?;
-    write_file_slices_strict_with_options(&out_path, &[&header, &payload_buf], force)?;
-
-    Ok(out_path)
+        Ok(self.out_path)
+    }
 }
 
 /// 解密使用 `encrypt_file_symmetric` 加密的 `SGPGv2` 对称文件（强制校验封闭 AAD `type=file|v=2`；拒绝私钥备份与已下线的无填充 `SGPGv1 type=file`）
@@ -414,83 +554,7 @@ pub fn decrypt_file_symmetric(
     output: Option<&Path>,
     force: bool,
 ) -> Result<PathBuf, CryptError> {
-    let (mut f, file_len) = open_regular_file_nonblocking(input, "Encrypted file not found")?;
-    if file_len > MAX_IN_MEMORY_CONTAINER_BYTES {
-        return Err(CryptError::Format(format!(
-            "Encrypted file '{}' ({} bytes) exceeds in-memory decryption limit ({} bytes)",
-            sanitize_for_terminal(&input.display().to_string()),
-            file_len,
-            MAX_IN_MEMORY_CONTAINER_BYTES
-        )));
-    }
-
-    let out_path = match output {
-        Some(p) => p.to_path_buf(),
-        None => default_decrypt_output_path(input, "enc"),
-    };
-    preflight_check_output_path(Some(input), &out_path, force)?;
-
-    let mut magic_buf = [0u8; 6];
-    match f.read_exact(&mut magic_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-            return Err(CryptError::Format("blob too small".into()));
-        }
-        Err(e) => return Err(CryptError::Io(e)),
-    }
-    let version = if &magic_buf == MAGIC {
-        1u8
-    } else if &magic_buf == MAGIC_V2 {
-        2u8
-    } else {
-        return Err(CryptError::Format("bad magic".into()));
-    };
-
-    let hdr = read_sgpg_header_after_magic(&mut f, file_len, version)?;
-    let aad_map = parse_aad_map(&hdr.aad)
-        .map_err(|e| CryptError::Format(format!("Invalid SGPGv{} AAD: {}", hdr.version, e)))?;
-
-    match aad_map.get("type").map(String::as_str) {
-        Some("file") => {}
-        Some(other) => {
-            return Err(CryptError::Key(format!(
-                "Refusing to decrypt key backup (type='{}') as a regular file — use 'decrypt-private-key' instead",
-                sanitize_for_terminal(other)
-            )));
-        }
-        None => {
-            return Err(CryptError::Format(format!(
-                "Missing 'type=file' in SGPGv{} AAD",
-                hdr.version
-            )));
-        }
-    }
-
-    if hdr.version != 2 {
-        return Err(CryptError::Format(
-            "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv2"
-                .into(),
-        ));
-    }
-    if aad_map.get("v").map(String::as_str) != Some("2") || aad_map.len() != 2 {
-        return Err(CryptError::Format(
-            "Invalid SGPGv2 AAD: expected exact closed keyset 'type=file|v=2'".into(),
-        ));
-    }
-
-    // 先完成 Argon2id 派生并释放工作块，再按精确长度读入单份密文体原地解密，避免工作块叠加与 EOF 探测扩容
-    let sym_key = derive_key(password, &hdr.salt, hdr.mem_kib, hdr.t_cost, hdr.p_cost)?;
-
-    let mut ct_buf = read_exact_ciphertext_and_check_eof(&mut f, hdr.ciphertext_len)?;
-
-    decrypt_in_place_with_aad(&sym_key, &hdr.nonce, &hdr.aad, &mut ct_buf)?;
-    drop(sym_key);
-
-    let pt_slice = unpad_sgpg_v2_plaintext(&ct_buf)?;
-    write_file_strict_with_options(&out_path, pt_slice, force)?;
-    drop(ct_buf);
-
-    Ok(out_path)
+    PreparedSymmetricDecrypt::prepare(input, output, force)?.execute(password)
 }
 
 #[cfg(test)]

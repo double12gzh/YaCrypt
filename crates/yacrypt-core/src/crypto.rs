@@ -6,6 +6,7 @@ use crate::constants::{
     SALT_LEN, SGPG_V2_INNER_VERSION, XNONCE_LEN,
 };
 use crate::error::CryptError;
+use crate::secret::LockedArray;
 use argon2::{Argon2, Params};
 use chacha20poly1305::{
     aead::{Aead, AeadInPlace, KeyInit},
@@ -251,15 +252,14 @@ pub fn validate_argon2_params(mem_kib: u32, t_cost: u32, p_cost: u32) -> Result<
         .map_err(|e| format!("Invalid Argon2 params: {}", e))
 }
 
-/// 使用 Argon2id 从密码派生密钥（显式托管并自动清零 64~256 MiB `Block` 工作内存）
-/// 对参数进行范围验证，防止恶意构造的参数导致 OOM 或 panic
-pub fn derive_key(
+/// 使用 Argon2id 从密码派生页隔离锁页对称密钥（同时托管并清零 Argon2 64~256 MiB `Block` 工作内存）
+pub fn derive_key_locked(
     password: &str,
     salt: &[u8],
     mem_kib: u32,
     t_cost: u32,
     p_cost: u32,
-) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptError> {
+) -> Result<LockedArray<KEY_LEN>, CryptError> {
     if salt.len() != SALT_LEN {
         return Err(CryptError::Key(format!(
             "Argon2 salt length {} invalid (expected {})",
@@ -271,11 +271,24 @@ pub fn derive_key(
     let block_count = params.block_count();
     let argon2 = Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
     let mut blocks = Zeroizing::new(vec![argon2::Block::default(); block_count]);
-    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    let mut key = LockedArray::<KEY_LEN>::new_zeroed()?;
     argon2
         .hash_password_into_with_memory(password.as_bytes(), salt, &mut *key, &mut *blocks)
         .map_err(|e| CryptError::Key(format!("Argon2 key derivation failed: {}", e)))?;
     Ok(key)
+}
+
+/// 使用 Argon2id 从密码派生密钥（显式托管并自动清零 64~256 MiB `Block` 工作内存）
+/// 对参数进行范围验证，防止恶意构造的参数导致 OOM 或 panic
+pub fn derive_key(
+    password: &str,
+    salt: &[u8],
+    mem_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, CryptError> {
+    let locked = derive_key_locked(password, salt, mem_kib, t_cost, p_cost)?;
+    Ok(Zeroizing::new(*locked))
 }
 
 pub(crate) fn encode_encrypted_blob_header(
@@ -549,7 +562,9 @@ pub fn decrypt_with_aad(
         .decrypt(xnonce, chacha20poly1305::aead::Payload { msg: ciphertext, aad })
         .map(Zeroizing::new)
         .map_err(|_| {
-            CryptError::Crypto("Decryption failed — wrong password or file tampered".into())
+            CryptError::AuthenticationFailed(
+                "Decryption failed — wrong password or file tampered".into(),
+            )
         })
 }
 
@@ -591,7 +606,7 @@ pub fn decrypt_in_place_with_aad(
         )));
     }
     if buffer.len() < 16 {
-        return Err(CryptError::Crypto(
+        return Err(CryptError::AuthenticationFailed(
             "Decryption failed — wrong password or file tampered".into(),
         ));
     }
@@ -608,11 +623,25 @@ pub fn decrypt_in_place_with_aad(
             chacha20poly1305::Tag::from_slice(&tag_bytes),
         )
         .map_err(|_| {
-            CryptError::Crypto("Decryption failed — wrong password or file tampered".into())
+            CryptError::AuthenticationFailed(
+                "Decryption failed — wrong password or file tampered".into(),
+            )
         })?;
     buffer[msg_len..].zeroize();
     buffer.truncate(msg_len);
     Ok(())
+}
+
+/// 使用 HKDF 从 X25519 共享密钥派生页隔离锁页对称密钥
+pub fn derive_symmetric_key_from_shared_secret_locked(
+    shared_secret: &[u8; 32],
+    salt: &[u8],
+    info: &[u8],
+) -> Result<LockedArray<KEY_LEN>, CryptError> {
+    let hk = Hkdf::<Sha256>::new(Some(salt), shared_secret);
+    let mut okm = LockedArray::<KEY_LEN>::new_zeroed()?;
+    hk.expand(info, &mut *okm).expect("HKDF expansion should succeed");
+    Ok(okm)
 }
 
 /// 使用 HKDF 从 X25519 共享密钥派生对称加密密钥
@@ -724,6 +753,18 @@ pub struct UnpackedPubencV2Ref<'a> {
     pub nonce: [u8; 24],
     pub aad: &'a [u8],
     pub ciphertext: &'a [u8],
+}
+
+/// 为 SCFv2 派生与临时公钥和接收者公钥绑定的页隔离锁页对称 AEAD 密钥
+pub fn derive_pubenc_v2_symmetric_key_locked(
+    shared_secret: &[u8; 32],
+    ephemeral_pub: &[u8; 32],
+    recipient_pub: &[u8; 32],
+) -> Result<LockedArray<KEY_LEN>, CryptError> {
+    let mut info = Zeroizing::new(Vec::with_capacity(b"yacrypt-file-encryption-v2:".len() + 32));
+    info.extend_from_slice(b"yacrypt-file-encryption-v2:");
+    info.extend_from_slice(recipient_pub);
+    derive_symmetric_key_from_shared_secret_locked(shared_secret, ephemeral_pub, &info)
 }
 
 /// 为 SCFv2 派生与临时公钥和接收者公钥绑定的对称 AEAD 密钥

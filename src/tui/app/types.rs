@@ -51,6 +51,7 @@ pub enum PasswordAction {
 pub enum FileBrowserTarget {
     EncryptInput,
     EncryptOutput,
+    EncryptExternalPubKey,
     DecryptInput,
     DecryptOutput,
     KeyExportOutput,

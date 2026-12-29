@@ -80,6 +80,78 @@ pub fn write_file_slices_strict_with_options(
     })
 }
 
+fn write_file_slices_atomic_replace<W>(path: &Path, write_fn: W) -> io::Result<()>
+where
+    W: FnOnce(&mut fs::File) -> io::Result<()>,
+{
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    struct TempCleanupGuard<'a> {
+        tmp_path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for TempCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.tmp_path);
+            }
+        }
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let tmp_path = parent.join(format!(".yacrypt_tmp_{}", hex::encode(rnd)));
+
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&tmp_path)?;
+    let mut guard = TempCleanupGuard { tmp_path: &tmp_path, armed: true };
+
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    write_fn(&mut f)?;
+    drop(f);
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Refusing to write to symlink: {}", path.display()),
+            ));
+        }
+        if !ft.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Refusing to write to non-regular file: {}", path.display()),
+            ));
+        }
+        if meta.nlink() > 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to overwrite file with multiple hard links (nlink={}): {}",
+                    meta.nlink(),
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    fs::rename(&tmp_path, path)?;
+    guard.armed = false;
+    if let Ok(dir_fd) = fs::File::open(parent) {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(())
+}
+
 fn write_file_slices_with_writer<W>(path: &Path, force: bool, write_fn: W) -> io::Result<()>
 where
     W: FnOnce(&mut fs::File) -> io::Result<()>,
@@ -162,10 +234,16 @@ where
             ),
         ));
     }
-    // 对已打开的文件描述符显式执行 fchmod(0o600)，确保覆盖既有 0644 文件时权限也被收紧为 0600
+    if overwriting_existing && (fd_meta.permissions().mode() & 0o077) != 0 {
+        // 既有目标权限包含组/其他用户位（如 0644）：旧进程可能已持有该 inode 的只读 FD，
+        // 单纯 fchmod(0600) 无法撤销已打开 FD；必须创建全新 0600 inode 并原子 rename 替换，阻断旧 FD 窥探新明文。
+        drop(f);
+        return write_file_slices_atomic_replace(path, write_fn);
+    }
+    // 对已打开的文件描述符显式执行 fchmod(0o600)，确保权限严格为 0600
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
     if overwriting_existing {
-        // 权限收紧之后再截断，避免旧内容与新内容在错误权限下的混写窗口
+        // 权限确认后截断，避免已属 0600 的大文件覆写时产生双倍磁盘峰值占用
         f.set_len(0)?;
     }
     write_fn(&mut f)?;
@@ -313,7 +391,7 @@ fn open_regular_file_impl(
     let f = match fs::OpenOptions::new().read(true).custom_flags(flags).open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(CryptError::Crypto(format!("{}: {}", not_found_prefix, path.display())));
+            return Err(CryptError::NotFound(format!("{}: {}", not_found_prefix, path.display())));
         }
         Err(e) if nofollow && e.raw_os_error() == Some(libc::ELOOP) => {
             return Err(io::Error::new(
@@ -1160,6 +1238,47 @@ mod tests {
             &io::Error::from_raw_os_error(libc::EPERM),
             &existing
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_overwrite_of_loose_0644_file_replaces_inode_and_shields_preexisting_open_fd() {
+        use std::io::Seek;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_loose_fd_shield_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("shared_output.txt");
+        fs::write(&target, b"OLD_PUBLIC_CONTENT").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let old_ino = fs::metadata(&target).unwrap().ino();
+
+        // Simulate another local process holding a pre-existing O_RDONLY fd before overwrite
+        let mut stale_reader = fs::File::open(&target).unwrap();
+
+        write_file_strict_with_options(&target, b"NEW_TOP_SECRET_PLAINTEXT", true).unwrap();
+
+        let new_meta = fs::metadata(&target).unwrap();
+        assert_eq!(new_meta.permissions().mode() & 0o777, 0o600);
+        assert_ne!(
+            new_meta.ino(),
+            old_ino,
+            "force overwrite of loose-permission file must replace with a fresh 0600 inode"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"NEW_TOP_SECRET_PLAINTEXT");
+
+        // Pre-existing open fd MUST NOT see the newly written secret plaintext
+        stale_reader.seek(io::SeekFrom::Start(0)).unwrap();
+        let mut observed = Vec::new();
+        stale_reader.read_to_end(&mut observed).unwrap();
+        assert_eq!(
+            observed, b"OLD_PUBLIC_CONTENT",
+            "pre-existing fd on 0644 target must never observe newly overwritten secret"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

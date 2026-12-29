@@ -94,7 +94,6 @@ pub struct TuiApp {
     pub status_msg: String,
 
     pub(super) drain_events_requested: bool,
-    pub browser_for_recipient_key: bool,
     pub(super) pending_browser_return_modal: Option<ModalState>,
     pub viewport_size: (u16, u16),
 }
@@ -166,7 +165,6 @@ impl TuiApp {
                 )
                 .into(),
             drain_events_requested: false,
-            browser_for_recipient_key: false,
             pending_browser_return_modal: None,
             viewport_size: (80, 24),
         };

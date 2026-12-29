@@ -38,6 +38,7 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
         ├── src/file_ops.rs — X25519 混合公钥加解密 (SCFv2) + 纯口令对称文件加解密 (SGPGv2) + Ed25519 签名验签
         ├── src/keystore/   — 密钥对生成、私钥备份与改密、别名索引、自签名公钥包与密钥环扫描（mod/labels/ops/bundle/tests）
         ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, SGPGv1/SGPGv2 与 SCFv2 统一流式/零拷贝解包与打包)
+        ├── src/secret.rs   — 页隔离按对象内存锁页原语 (LockedBytes / LockedArray<N>: mmap + mlock + Linux MADV_DONTDUMP + Drop zeroize)
         ├── src/password.rs — 拒绝采样高熵随机口令生成
         └── src/utils.rs    — 安全 I/O 辅助函数 (write_file_strict)、公钥指纹计算、AAD 转义与解析
 ```

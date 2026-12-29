@@ -366,7 +366,7 @@ impl TuiApp {
                     companion_instr: CompanionInstrStatus::None,
                 };
             }
-            Err(CryptError::Crypto(msg)) => {
+            Err(CryptError::AuthenticationFailed(msg)) => {
                 self.clear_secret_buffers();
                 let modal_err = match self.lang {
                     UiLang::En => format!(
@@ -470,7 +470,7 @@ impl TuiApp {
         });
         let sk = match unlock_res {
             Ok(k) => k,
-            Err(CryptError::Crypto(msg)) => {
+            Err(CryptError::PrivateKeyUnlockFailed(msg)) => {
                 self.clear_secret_buffers();
                 let modal_err = match self.lang {
                     UiLang::En => {
@@ -726,7 +726,7 @@ impl TuiApp {
                     companion_instr: CompanionInstrStatus::None,
                 };
             }
-            Err(CryptError::Key(msg)) if msg.contains("Failed to unlock private key") => {
+            Err(CryptError::PrivateKeyUnlockFailed(msg)) => {
                 self.clear_secret_buffers();
                 self.dec_last_verified_fp = None;
                 let modal_err = match self.lang {

@@ -3,9 +3,11 @@
 ## 职责和入口
 
 [crypto.rs](../../crates/yacrypt-core/src/crypto.rs) 提供 KDF、AEAD 和容器打包/解析；
+[secret.rs](../../crates/yacrypt-core/src/secret.rs) 提供按对象页隔离内存锁定原语（`LockedBytes` / `LockedArray<N>`，`mmap` + `mlock` + Linux `MADV_DONTDUMP`，析构时先 `zeroize` 再 `munlock`/`munmap`）；
 [constants.rs](../../crates/yacrypt-core/src/constants.rs) 是格式及参数边界的来源。
-[file_ops.rs](../../crates/yacrypt-core/src/file_ops.rs) 处理文件加密及对称解密；
-[workflow.rs](../../crates/yacrypt-core/src/workflow.rs) 组合密钥、信任锚、验签和输出。
+[file_ops.rs](../../crates/yacrypt-core/src/file_ops.rs) 处理文件加密、对称解密及两阶段预检句柄（`PreparedSymmetricEncrypt` / `PreparedSymmetricDecrypt`）；
+[workflow.rs](../../crates/yacrypt-core/src/workflow.rs) 组合密钥、信任锚、验签、结构化配置（`EncryptOptions` / `DecryptOptions`）与两阶段预检句柄（`PreparedPubencDecrypt`）。
+[error.rs](../../crates/yacrypt-core/src/error.rs) 提供结构化 `CryptError` 变体（含 `NotFound`、`AuthenticationFailed`、`PrivateKeyUnlockFailed`、`SignatureFailed`、`InvalidLabel`），消除调用方对英文错误文案的子串匹配。
 终端交互由 CLI/TUI 负责，core API 接收数据和路径。
 
 ## 运行路径与约束

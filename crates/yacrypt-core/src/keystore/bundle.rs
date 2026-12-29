@@ -2,14 +2,16 @@
 
 use super::{
     ensure_keystore_dir, find_keyring_entry, is_contributory_x25519_pubkey,
-    load_signing_key_with_password, scan_keystore, set_key_label, validate_key_label,
+    load_signing_key_with_password, scan_keystore, set_key_label, validate_key_backup_aad,
+    validate_key_label,
 };
-use crate::constants::MAX_KEY_TEXT_BYTES;
+use crate::constants::{MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES};
+use crate::crypto::{unpack_encrypted_blob_ref, validate_argon2_params};
 use crate::error::CryptError;
 use crate::utils::{
-    compute_fingerprint, preflight_check_output_path, preflight_check_output_path_against,
-    read_regular_bytes_bounded, read_regular_string_bounded, sanitize_for_terminal,
-    write_file_atomic_strict, write_file_atomic_strict_with_options,
+    compute_fingerprint, parse_aad_map, preflight_check_output_path,
+    preflight_check_output_path_against, read_regular_bytes_bounded, read_regular_string_bounded,
+    sanitize_for_terminal, write_file_atomic_strict, write_file_atomic_strict_with_options,
     write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
@@ -41,6 +43,168 @@ pub fn default_bundle_output_path(fingerprint: &str) -> PathBuf {
     PathBuf::from(format!("yacrypt_pubkey_{}.asc", short))
 }
 
+/// 两阶段自签名合并公钥包导出事务句柄：
+/// - 阶段 1 (`prepare`) 在提示口令前一次性完成密钥环解析、双公钥校验、L-1 低阶点检查、Ed25519 私钥备份头校验及全量防自覆盖预检；
+/// - 阶段 2 (`execute`) 仅接收口令解锁 Ed25519 私钥并签发导出文件。
+pub struct PreparedKeyBundleExport {
+    fingerprint: String,
+    display_name: String,
+    ed_enc_path: PathBuf,
+    ed_pub: [u8; 32],
+    x_pub: [u8; 32],
+    out_path: PathBuf,
+    force: bool,
+}
+
+impl PreparedKeyBundleExport {
+    /// 执行免口令前置校验并返回待签发导出句柄。
+    pub fn prepare(
+        keystore_dir: &Path,
+        selector: &str,
+        out: Option<&Path>,
+        force: bool,
+    ) -> Result<Self, CryptError> {
+        let entry = find_keyring_entry(keystore_dir, selector)?;
+        let ed_pub_path = entry.ed25519_pub_path.as_ref().ok_or_else(|| {
+            CryptError::Key(format!("Missing Ed25519 public key for {}", entry.display_name()))
+        })?;
+        let x_pub_path = entry.x25519_pub_path.as_ref().ok_or_else(|| {
+            CryptError::Key(format!("Missing X25519 public key for {}", entry.display_name()))
+        })?;
+        let ed_enc_path = entry.ed25519_enc_path.as_ref().ok_or_else(|| {
+            CryptError::Key(format!(
+                "Cannot sign public key bundle for {}: Ed25519 private key backup is not in local keystore",
+                entry.display_name()
+            ))
+        })?;
+
+        let out_path = match out {
+            Some(p) => p.to_path_buf(),
+            None => default_bundle_output_path(&entry.fingerprint),
+        };
+        let mut protected: Vec<&Path> =
+            vec![ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()];
+        if let Some(ref x_enc_path) = entry.x25519_enc_path {
+            protected.push(x_enc_path.as_path());
+        }
+        if let Some(ref instr_path) = entry.instr_path {
+            protected.push(instr_path.as_path());
+        }
+        preflight_check_output_path_against(&protected, &out_path, force)?;
+
+        // 前置校验 Ed25519 签名私钥备份格式、Argon2 参数与封闭 AAD
+        let ed_enc_bytes = read_regular_bytes_bounded(
+            ed_enc_path,
+            MAX_KEY_BACKUP_BYTES,
+            "Ed25519 signing key file not found",
+        )?;
+        let blob = unpack_encrypted_blob_ref(&ed_enc_bytes)
+            .map_err(|s| CryptError::Format(format!("Invalid signing key blob format: {}", s)))?;
+        validate_argon2_params(blob.mem_kib, blob.t_cost, blob.p_cost)
+            .map_err(CryptError::Format)?;
+        let aad_map = parse_aad_map(blob.aad)
+            .map_err(|s| CryptError::Format(format!("Invalid signing key AAD: {}", s)))?;
+        let aad_fp =
+            validate_key_backup_aad(&aad_map, "ed25519", ed_enc_path, "private_", |other| {
+                CryptError::Key(format!(
+                    "Expected Ed25519 signing key (private_<FP>.asc.enc), got key type '{}'",
+                    sanitize_for_terminal(other)
+                ))
+            })?;
+        if !aad_fp.eq_ignore_ascii_case(&entry.fingerprint) {
+            return Err(CryptError::Key("Ed25519 private key backup fingerprint mismatch".into()));
+        }
+
+        let ed_b64 = read_regular_string_bounded(
+            ed_pub_path,
+            MAX_KEY_TEXT_BYTES,
+            "Ed25519 public key missing",
+        )?;
+        let ed_bytes_vec = general_purpose::STANDARD
+            .decode(ed_b64.trim())
+            .map_err(|e| CryptError::Key(format!("Invalid Ed25519 public key Base64: {}", e)))?;
+        let ed_pub: [u8; 32] = ed_bytes_vec
+            .try_into()
+            .map_err(|_| CryptError::Key("Invalid Ed25519 public key length".into()))?;
+
+        let x_b64 = read_regular_string_bounded(
+            x_pub_path,
+            MAX_KEY_TEXT_BYTES,
+            "X25519 public key missing",
+        )?;
+        let x_bytes_vec = general_purpose::STANDARD
+            .decode(x_b64.trim())
+            .map_err(|e| CryptError::Key(format!("Invalid X25519 public key Base64: {}", e)))?;
+        let x_pub: [u8; 32] = x_bytes_vec
+            .try_into()
+            .map_err(|_| CryptError::Key("Invalid X25519 public key length".into()))?;
+
+        if !is_contributory_x25519_pubkey(&x_pub) {
+            return Err(CryptError::Key(
+                "Refusing to export non-contributory / low-order X25519 public key".into(),
+            ));
+        }
+
+        let computed_fp = compute_fingerprint(&ed_pub);
+        if !computed_fp.eq_ignore_ascii_case(&entry.fingerprint) {
+            return Err(CryptError::Key("Ed25519 public key fingerprint mismatch".into()));
+        }
+
+        Ok(Self {
+            fingerprint: computed_fp,
+            display_name: entry.display_name(),
+            ed_enc_path: ed_enc_path.clone(),
+            ed_pub,
+            x_pub,
+            out_path,
+            force,
+        })
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    pub fn output_path(&self) -> &Path {
+        &self.out_path
+    }
+
+    /// 消费预检句柄，使用口令解锁 Ed25519 私钥并写入自签名合并公钥包。
+    pub fn execute(self, password: &str) -> Result<(String, PathBuf), CryptError> {
+        let signing_key = load_signing_key_with_password(&self.ed_enc_path, password)?;
+        if signing_key.verifying_key().to_bytes() != self.ed_pub {
+            return Err(CryptError::Key(
+                "Ed25519 private key does not match public key file in keystore".into(),
+            ));
+        }
+
+        let payload = build_bundle_signing_payload(&self.ed_pub, &self.x_pub);
+        let sig = signing_key.sign(&payload);
+
+        let bundle_text = format!(
+            "{hdr}\n\
+            fingerprint={fp}\n\
+            ed25519_pub={ed}\n\
+            x25519_pub={x}\n\
+            binding_sig={sig}\n\
+            {ftr}\n",
+            hdr = BUNDLE_HEADER,
+            fp = self.fingerprint,
+            ed = general_purpose::STANDARD.encode(self.ed_pub),
+            x = general_purpose::STANDARD.encode(self.x_pub),
+            sig = general_purpose::STANDARD.encode(sig.to_bytes()),
+            ftr = BUNDLE_FOOTER,
+        );
+
+        write_file_strict_with_options(&self.out_path, bundle_text.as_bytes(), self.force)?;
+        Ok((self.fingerprint, self.out_path))
+    }
+}
+
 /// 合并导出 Ed25519 + X25519 公钥包，并使用自有 Ed25519 私钥签署自绑定证明（严守 M-3：绝不包含本地别名或身份信息）
 pub fn export_public_key_bundle(
     keystore_dir: &Path,
@@ -49,89 +213,7 @@ pub fn export_public_key_bundle(
     out: Option<&Path>,
     force: bool,
 ) -> Result<(String, PathBuf), CryptError> {
-    let entry = find_keyring_entry(keystore_dir, selector)?;
-    let ed_pub_path = entry.ed25519_pub_path.as_ref().ok_or_else(|| {
-        CryptError::Key(format!("Missing Ed25519 public key for {}", entry.display_name()))
-    })?;
-    let x_pub_path = entry.x25519_pub_path.as_ref().ok_or_else(|| {
-        CryptError::Key(format!("Missing X25519 public key for {}", entry.display_name()))
-    })?;
-    let ed_enc_path = entry.ed25519_enc_path.as_ref().ok_or_else(|| {
-        CryptError::Key(format!(
-            "Cannot sign public key bundle for {}: Ed25519 private key backup is not in local keystore",
-            entry.display_name()
-        ))
-    })?;
-
-    let out_path = match out {
-        Some(p) => p.to_path_buf(),
-        None => default_bundle_output_path(&entry.fingerprint),
-    };
-    let mut protected: Vec<&Path> =
-        vec![ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()];
-    if let Some(ref x_enc_path) = entry.x25519_enc_path {
-        protected.push(x_enc_path.as_path());
-    }
-    if let Some(ref instr_path) = entry.instr_path {
-        protected.push(instr_path.as_path());
-    }
-    preflight_check_output_path_against(&protected, &out_path, force)?;
-
-    let ed_b64 =
-        read_regular_string_bounded(ed_pub_path, MAX_KEY_TEXT_BYTES, "Ed25519 public key missing")?;
-    let ed_bytes_vec = general_purpose::STANDARD
-        .decode(ed_b64.trim())
-        .map_err(|e| CryptError::Key(format!("Invalid Ed25519 public key Base64: {}", e)))?;
-    let ed_pub: [u8; 32] = ed_bytes_vec
-        .try_into()
-        .map_err(|_| CryptError::Key("Invalid Ed25519 public key length".into()))?;
-
-    let x_b64 =
-        read_regular_string_bounded(x_pub_path, MAX_KEY_TEXT_BYTES, "X25519 public key missing")?;
-    let x_bytes_vec = general_purpose::STANDARD
-        .decode(x_b64.trim())
-        .map_err(|e| CryptError::Key(format!("Invalid X25519 public key Base64: {}", e)))?;
-    let x_pub: [u8; 32] = x_bytes_vec
-        .try_into()
-        .map_err(|_| CryptError::Key("Invalid X25519 public key length".into()))?;
-
-    if !is_contributory_x25519_pubkey(&x_pub) {
-        return Err(CryptError::Key(
-            "Refusing to export non-contributory / low-order X25519 public key".into(),
-        ));
-    }
-
-    let signing_key = load_signing_key_with_password(ed_enc_path, password)?;
-    if signing_key.verifying_key().to_bytes() != ed_pub {
-        return Err(CryptError::Key(
-            "Ed25519 private key does not match public key file in keystore".into(),
-        ));
-    }
-    let computed_fp = compute_fingerprint(&ed_pub);
-    if !computed_fp.eq_ignore_ascii_case(&entry.fingerprint) {
-        return Err(CryptError::Key("Ed25519 public key fingerprint mismatch".into()));
-    }
-
-    let payload = build_bundle_signing_payload(&ed_pub, &x_pub);
-    let sig = signing_key.sign(&payload);
-
-    let bundle_text = format!(
-        "{hdr}\n\
-        fingerprint={fp}\n\
-        ed25519_pub={ed}\n\
-        x25519_pub={x}\n\
-        binding_sig={sig}\n\
-        {ftr}\n",
-        hdr = BUNDLE_HEADER,
-        fp = computed_fp,
-        ed = general_purpose::STANDARD.encode(ed_pub),
-        x = general_purpose::STANDARD.encode(x_pub),
-        sig = general_purpose::STANDARD.encode(sig.to_bytes()),
-        ftr = BUNDLE_FOOTER,
-    );
-
-    write_file_strict_with_options(&out_path, bundle_text.as_bytes(), force)?;
-    Ok((computed_fp, out_path))
+    PreparedKeyBundleExport::prepare(keystore_dir, selector, out, force)?.execute(password)
 }
 
 /// 验证并导入合并公钥包（强制验证 Ed25519 对 X25519 公钥的自签名绑定与 L-1 低阶点检查）
@@ -141,15 +223,11 @@ pub fn import_public_key_bundle(
     label: Option<&str>,
     force: bool,
 ) -> Result<String, CryptError> {
-    let raw = match read_regular_string_bounded(
+    let raw = read_regular_string_bounded(
         bundle_path,
         MAX_KEY_TEXT_BYTES,
         "Public key bundle file not found",
-    ) {
-        Ok(s) => s,
-        Err(CryptError::Crypto(msg)) => return Err(CryptError::Key(msg)),
-        Err(e) => return Err(e),
-    };
+    )?;
 
     let clean_label = match label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw_lbl) => Some(validate_key_label(raw_lbl)?),
@@ -250,7 +328,7 @@ pub fn import_public_key_bundle(
     let payload = build_bundle_signing_payload(&ed_pub, &x_pub);
     let sig = Signature::from_bytes(&sig_bytes);
     vk.verify_strict(&payload, &sig).map_err(|_| {
-        CryptError::Crypto(
+        CryptError::SignatureFailed(
             "Public key bundle self-signature verification FAILED — X25519 key is not authentically bound to Ed25519 identity"
                 .into(),
         )
@@ -264,7 +342,7 @@ pub fn import_public_key_bundle(
                     .as_ref()
                     .is_some_and(|existing_lbl| existing_lbl.eq_ignore_ascii_case(lbl))
         }) {
-            return Err(CryptError::Key(format!(
+            return Err(CryptError::InvalidLabel(format!(
                 "Label '{}' is already assigned to key {}",
                 lbl, other.fingerprint
             )));

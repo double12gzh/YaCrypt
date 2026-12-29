@@ -44,25 +44,18 @@ impl TuiApp {
         self.set_status(StatusKind::Info, msg);
     }
 
-    fn apply_file_browser_selected_file(
-        &mut self,
-        target: FileBrowserTarget,
-        for_rec_key: bool,
-        formatted: String,
-    ) {
-        self.browser_for_recipient_key = false;
+    fn apply_file_browser_selected_file(&mut self, target: FileBrowserTarget, formatted: String) {
         self.modal_error = None;
         self.modal = ModalState::None;
-        if for_rec_key {
-            self.enc_external_pub_path = formatted.clone();
-            let msg = match self.lang {
-                UiLang::En => format!("Selected external recipient public key: {}", formatted),
-                UiLang::Zh => format!("已选择外部接收方公钥: {}", formatted),
-            };
-            self.set_status(StatusKind::Info, msg);
-            return;
-        }
         match target {
+            FileBrowserTarget::EncryptExternalPubKey => {
+                self.enc_external_pub_path = formatted.clone();
+                let msg = match self.lang {
+                    UiLang::En => format!("Selected external recipient public key: {}", formatted),
+                    UiLang::Zh => format!("已选择外部接收方公钥: {}", formatted),
+                };
+                self.set_status(StatusKind::Info, msg);
+            }
             FileBrowserTarget::EncryptInput => {
                 self.enc_input_path = formatted.clone();
                 let msg = match self.lang {
@@ -155,16 +148,15 @@ impl TuiApp {
             self.modal_error = None;
         } else if ch == Some('.') {
             show_hidden = !show_hidden;
-            self.open_file_browser_in_dir_preserving_aux(target, current_dir, show_hidden);
+            self.open_file_browser_in_dir(target, current_dir, show_hidden);
             return;
         } else if is_backspace_key(key) || key.code == KeyCode::Left || ch == Some('h') {
             if let Some(parent) = current_dir.parent() {
                 let parent_buf = parent.to_path_buf();
-                self.open_file_browser_in_dir_preserving_aux(target, parent_buf, show_hidden);
+                self.open_file_browser_in_dir(target, parent_buf, show_hidden);
                 return;
             }
         } else if ch == Some(' ')
-            && !self.browser_for_recipient_key
             && matches!(
                 target,
                 FileBrowserTarget::EncryptOutput
@@ -187,16 +179,15 @@ impl TuiApp {
             if let Some(chosen) = entries.get(selected_idx) {
                 if chosen.is_dir {
                     let next_dir = chosen.path.clone();
-                    self.open_file_browser_in_dir_preserving_aux(target, next_dir, show_hidden);
+                    self.open_file_browser_in_dir(target, next_dir, show_hidden);
                     return;
                 } else if key.code == KeyCode::Enter {
-                    let is_output_target = !self.browser_for_recipient_key
-                        && matches!(
-                            target,
-                            FileBrowserTarget::EncryptOutput
-                                | FileBrowserTarget::DecryptOutput
-                                | FileBrowserTarget::KeyExportOutput
-                        );
+                    let is_output_target = matches!(
+                        target,
+                        FileBrowserTarget::EncryptOutput
+                            | FileBrowserTarget::DecryptOutput
+                            | FileBrowserTarget::KeyExportOutput
+                    );
                     let is_symlink = chosen.is_symlink
                         || std::fs::symlink_metadata(&chosen.path)
                             .is_ok_and(|m| m.file_type().is_symlink());
@@ -215,8 +206,7 @@ impl TuiApp {
                         self.set_status(StatusKind::Error, msg);
                     } else {
                         let formatted = Self::format_selected_path(&chosen.path);
-                        let for_rec_key = self.browser_for_recipient_key;
-                        self.apply_file_browser_selected_file(target, for_rec_key, formatted);
+                        self.apply_file_browser_selected_file(target, formatted);
                         return;
                     }
                 }

@@ -12,18 +12,14 @@ use ratatui::{
 };
 use std::path::Path;
 
-fn file_browser_title(
-    browser_for_recipient_key: bool,
-    target: &FileBrowserTarget,
-    lang: UiLang,
-) -> &'static str {
-    if browser_for_recipient_key {
-        return lang.pick(
-            "Select Recipient X25519 Public Key (.asc)",
-            "选择外部接收方 X25519 公钥 (.asc)",
-        );
-    }
+fn file_browser_title(target: &FileBrowserTarget, lang: UiLang) -> &'static str {
     match (target, lang) {
+        (FileBrowserTarget::EncryptExternalPubKey, UiLang::En) => {
+            "Select Recipient X25519 Public Key (.asc)"
+        }
+        (FileBrowserTarget::EncryptExternalPubKey, UiLang::Zh) => {
+            "选择外部接收方 X25519 公钥 (.asc)"
+        }
         (FileBrowserTarget::EncryptInput, UiLang::En) => "Select File to Encrypt",
         (FileBrowserTarget::EncryptInput, UiLang::Zh) => "选择待加密原文件",
         (FileBrowserTarget::EncryptOutput, UiLang::En) => "Select Encryption Output Path",
@@ -130,7 +126,7 @@ pub(super) fn render_file_browser_modal(
     let fb_area = centered_rect(76, 72, frame.area());
     frame.render_widget(Clear, fb_area);
 
-    let title_label = file_browser_title(app.browser_for_recipient_key, target, app.lang);
+    let title_label = file_browser_title(target, app.lang);
     let items_word = app.lang.pick("items", "项");
     let block = Block::default()
         .borders(Borders::ALL)
@@ -144,13 +140,12 @@ pub(super) fn render_file_browser_modal(
 
     let hidden_label =
         if show_hidden { app.lang.pick("ON", "开启") } else { app.lang.pick("OFF", "关闭") };
-    let allow_dir_space = !app.browser_for_recipient_key
-        && matches!(
-            target,
-            FileBrowserTarget::EncryptOutput
-                | FileBrowserTarget::DecryptOutput
-                | FileBrowserTarget::KeyExportOutput
-        );
+    let allow_dir_space = matches!(
+        target,
+        FileBrowserTarget::EncryptOutput
+            | FileBrowserTarget::DecryptOutput
+            | FileBrowserTarget::KeyExportOutput
+    );
     let mut header_lines = vec![
         Line::from(Span::styled(
             format!(

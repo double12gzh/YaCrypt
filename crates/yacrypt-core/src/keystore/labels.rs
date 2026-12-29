@@ -19,25 +19,29 @@ pub fn validate_key_label(label: &str) -> Result<String, CryptError> {
     let trimmed = label.trim();
     let char_count = trimmed.chars().count();
     if trimmed.is_empty() || char_count > 64 {
-        return Err(CryptError::Key("Key label must be between 1 and 64 characters".into()));
+        return Err(CryptError::InvalidLabel(
+            "Key label must be between 1 and 64 characters".into(),
+        ));
     }
     if matches!(trimmed, "." | "..") || trimmed.starts_with('-') {
-        return Err(CryptError::Key("Key label cannot be '.', '..', or start with '-'".into()));
+        return Err(CryptError::InvalidLabel(
+            "Key label cannot be '.', '..', or start with '-'".into(),
+        ));
     }
     if trimmed.chars().any(|c| is_terminal_unsafe_char(c) || matches!(c, '/' | '\\' | '|' | '=')) {
-        return Err(CryptError::Key(
+        return Err(CryptError::InvalidLabel(
             "Key label must not contain control, BiDi, zero-width, '/', '\\', '|', or '=' characters"
                 .into(),
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.ends_with(".asc") || lower.ends_with(".enc") {
-        return Err(CryptError::Key(
+        return Err(CryptError::InvalidLabel(
             "Key label cannot end with '.asc' or '.enc' (reserved for key file paths)".into(),
         ));
     }
     if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(CryptError::Key(
+        return Err(CryptError::InvalidLabel(
             "Key label cannot be a >=16-character hex string (reserved for fingerprint prefixes)"
                 .into(),
         ));
@@ -95,7 +99,7 @@ pub fn set_key_label(
             if let Some((other_fp, _)) = map.iter().find(|(existing_fp, existing_lbl)| {
                 *existing_fp != &fp && existing_lbl.eq_ignore_ascii_case(&clean)
             }) {
-                return Err(CryptError::Key(format!(
+                return Err(CryptError::InvalidLabel(format!(
                     "Label '{}' is already assigned to key {}",
                     clean, other_fp
                 )));

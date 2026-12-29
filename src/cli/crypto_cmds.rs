@@ -10,21 +10,20 @@ use std::path::Path;
 use yacrypt_core::{
     constants::{MAX_IN_MEMORY_CONTAINER_BYTES, MAX_IN_MEMORY_FILE_BYTES},
     file_ops::{
-        decrypt_file_symmetric, encrypt_file_symmetric, encrypt_file_with_key_in_dir,
-        preflight_validate_recipient_pubkey,
+        encrypt_file_with_key_in_dir, preflight_validate_recipient_pubkey,
+        PreparedSymmetricDecrypt, PreparedSymmetricEncrypt,
     },
     keystore::{
         load_signing_key_with_password, resolve_decrypt_key_arg, resolve_recipient_key_arg,
     },
     utils::{
-        companion_instructions_path, default_decrypt_output_path, default_pubenc_output_path,
-        default_symmetric_output_path, preflight_check_input_file_bounded,
-        preflight_check_output_path, preflight_check_output_path_against, sanitize_for_terminal,
+        companion_instructions_path, default_pubenc_output_path,
+        preflight_check_input_file_bounded, preflight_check_output_path,
+        preflight_check_output_path_against, sanitize_for_terminal,
     },
     workflow::{
-        decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
-        encrypt_workflow_with_new_keys_opts, inspect_file, preflight_expect_key_backup_type,
-        resolve_signer_fingerprint_and_path_in_dir, InspectedFile,
+        encrypt_workflow_with_existing_key_in_dir, encrypt_workflow_with_new_keys_opts,
+        inspect_file, DecryptOptions, InspectedFile, PreparedPubencDecrypt,
     },
 };
 use zeroize::Zeroizing;
@@ -108,18 +107,14 @@ pub fn cmd_encrypt_workflow(
     preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
 
     if symmetric {
-        let planned_out = match output {
-            Some(p) => p.to_path_buf(),
-            None => default_symmetric_output_path(input),
-        };
-        preflight_check_output_path(Some(input), &planned_out, force)?;
+        let prepared = PreparedSymmetricEncrypt::prepare(input, output, force)?;
 
         println!("🔐 Encrypting file in symmetric password mode (SGPGv2)...");
         let pass = match prompt_password_confirm("Enter encryption password") {
             Some(p) => p,
             None => return Err("Failed to read encryption password".into()),
         };
-        let out_path = encrypt_file_symmetric(input, &pass, Some(planned_out.as_path()), force)?;
+        let out_path = prepared.execute(&pass)?;
         println!("✅ File symmetrically encrypted: {}", safe_path(&out_path));
         println!("📋 To decrypt, run: yacrypt decrypt {}", safe_path(&out_path));
         return Ok(());
@@ -317,17 +312,13 @@ pub fn cmd_decrypt_workflow(
                 .into());
             }
 
-            let planned_out = match output {
-                Some(p) => p.to_path_buf(),
-                None => default_decrypt_output_path(input, "enc"),
-            };
-            preflight_check_output_path(Some(input), &planned_out, force)?;
+            let prepared = PreparedSymmetricDecrypt::prepare(input, output, force)?;
 
             println!("🔓 Decrypting symmetric password-protected file...");
             let pass = Zeroizing::new(
                 Password::new().with_prompt("Enter decryption password").interact()?,
             );
-            let out_path = decrypt_file_symmetric(input, &pass, output, force)?;
+            let out_path = prepared.execute(&pass)?;
             println!("✅ Complete decryption workflow finished!");
             println!("   - Decrypted file: {}", safe_path(&out_path));
             return Ok(());
@@ -342,11 +333,6 @@ pub fn cmd_decrypt_workflow(
         }
         InspectedFile::Pubenc(_) => {}
     }
-
-    let explicit_signer_path = match signer {
-        Some(s) => resolve_signer_fingerprint_and_path_in_dir(s, keystore_dir)?.1,
-        None => None,
-    };
 
     let priv_key = match private_key_arg.filter(|s| !s.trim().is_empty()) {
         Some(arg) => resolve_decrypt_key_arg(keystore_dir, arg)?,
@@ -367,35 +353,21 @@ pub fn cmd_decrypt_workflow(
         }
     };
 
-    preflight_expect_key_backup_type(&priv_key, "x25519", "Private key")?;
+    // SECURITY INVARIANT (YC-010): .pubenc decryption MUST verify Ed25519 signature by default unless --allow-unsigned is passed.
+    let opts = DecryptOptions::default()
+        .with_output(output.map(Path::to_path_buf))
+        .with_signer(signer.map(str::to_string))
+        .with_require_signature(!allow_unsigned)
+        .with_force(force);
 
-    let planned_out = match output {
-        Some(p) => p.to_path_buf(),
-        None => default_decrypt_output_path(input, "pubenc"),
-    };
-    let mut protected: Vec<&Path> = vec![input, priv_key.as_path()];
-    if let Some(ref sp) = explicit_signer_path {
-        protected.push(sp.as_path());
-    }
-    preflight_check_output_path_against(&protected, &planned_out, force)?;
+    let prepared = PreparedPubencDecrypt::prepare(keystore_dir, input, &priv_key, opts)?;
 
     println!("🔓 Step 1/2: Decrypting private key...");
     let pass =
         Zeroizing::new(Password::new().with_prompt("Enter private key password").interact()?);
 
     println!("🔓 Step 2/2: Decrypting and verifying file...");
-    // SECURITY INVARIANT (YC-010): .pubenc decryption MUST verify Ed25519 signature by default unless --allow-unsigned is passed.
-    let effective_require_sig = !allow_unsigned;
-    let outcome = decrypt_workflow_with_password_in_dir(
-        keystore_dir,
-        input,
-        &priv_key,
-        &pass,
-        output,
-        signer,
-        effective_require_sig,
-        force,
-    )?;
+    let outcome = prepared.execute(&pass)?;
 
     match outcome.verified_signer_fingerprint {
         Some(verified_fp) => {

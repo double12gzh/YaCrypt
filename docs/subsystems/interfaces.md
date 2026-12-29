@@ -4,8 +4,7 @@
 顶层错误与 CLI/TUI 输出统一经 `sanitize_for_terminal` 转义控制字符、Unicode BiDi 欺骗符及零宽不可见字符。无参数运行在交互式 TTY 进入 [tui/mod.rs](../../src/tui/mod.rs)，
 在非 TTY 环境自动输出帮助信息并以状态码 `0` 退出；显式 `yacrypt tui` 在非 TTY 返回可读错误。
 其他子命令进入 [cli/](../../src/cli/mod.rs)（按 `args`/`helpers`/`key_cmds`/`crypto_cmds`/`completions` 拆分子模块，含 `key-export`、`key-import`、`change-key-password`、
-`key-label`、`completions`，其中 4 种 Shell 补全均支持 `help <TAB>` 子命令补全，Bash 正确处理含空格路径与 `--keystore-dir=` 分词，PowerShell 遵循 `$cursorPosition` 与 `--keystore-dir=` 目录补全），在选钥与提示口令前先通过 `O_NONBLOCK` 有界普通文件检查、输出路径冲突/父目录/`(dev, ino)`、
-公钥算法类型及 `inspect_file`（含 `SGPGv1`/`SGPGv2` 子类型、`--sign-key` / `--private-key` / `key-export` / `change-key-password` 密钥角色预检与签名要求拒绝）完成预检，且口令确认交互在首次输入后即校验长度（`12..=1024`，与 `gen-password` 边界一致）；交互式 TTY 下省略选钥时通过
+`key-label`、`completions`，其中 4 种 Shell 补全均支持 `help <TAB>` 子命令补全，Bash 正确处理含空格路径与 `--keystore-dir=` 分词，PowerShell 遵循 `$cursorPosition` 与 `--keystore-dir=` 目录补全），通过 `yacrypt-core` 的两阶段预检事务句柄（`PreparedPubencDecrypt`、`PreparedSymmetricEncrypt`、`PreparedSymmetricDecrypt`、`PreparedKeyBundleExport`）与 `inspect_file` 在选钥与提示口令前一次性完成有界普通文件单句柄打开、输出路径冲突/父目录/`(dev, ino)`、公钥算法类型、密钥角色及签名要求预检，且口令确认交互在首次输入后即校验长度（`12..=1024`，与 `gen-password` 边界一致）；交互式 TTY 下省略选钥时通过
 `dialoguer::Select` 列表选钥，`encrypt --sign-key` 显式依赖 `--key`，冲突参数通过 Clap `conflicts_with` 前置拒绝。CLI `gen-keypair` 已移除易留存 Shell 历史的 `name`/`email` 位置参数，且新建私钥备份口令交互默认首选自动生成 48 字节高熵随机口令；CLI `encrypt` 默认输出匿名 `<16hex>.pubenc`/`.enc` 并默认跳过 `.decrypt.txt`（需显式 `--instructions` 才写入）；CLI `decrypt-private-key` 未指定 `--out` 时默认在输入密钥同目录（通常为 `0700` keystore）生成 `<stem>.der`（避免裸私钥落入当前工作目录）并显式打印明文私钥风险告警；CLI `decrypt` 对 `.pubenc` 默认要求有效 Ed25519 签名（与 TUI 对齐，无签名 `.pubenc` 需显式 `--allow-unsigned` 放行），对 `.enc` 对称容器仅在显式传入 `--require-signature` 或 `--signer` 时拒绝。
 
 TUI 的 [app/](../../src/tui/app/mod.rs)（按 `types`/`keyring`/`browser`/`encrypt`/`decrypt`/`modals` 拆分子模块）管理 4 个标签页、弹窗、口令缓冲（`Drop` 兜底清零）与操作状态；

@@ -53,7 +53,6 @@ impl TuiApp {
             if matches!(self.modal, ModalState::FileBrowser { .. }) {
                 if let Some(return_modal) = self.pending_browser_return_modal.take() {
                     self.modal_error = None;
-                    self.browser_for_recipient_key = false;
                     self.modal = return_modal;
                     return;
                 }
@@ -63,7 +62,6 @@ impl TuiApp {
             self.pending_browser_return_modal = None;
             self.label_input_buf.clear();
             self.modal_error = None;
-            self.browser_for_recipient_key = false;
             self.modal = ModalState::None;
             let msg = self.lang.pick(
                 "Cancelled modal dialog (buffers zeroized).",

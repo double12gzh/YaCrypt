@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 impl TuiApp {
     pub fn open_file_browser(&mut self, target: FileBrowserTarget) {
-        self.browser_for_recipient_key = false;
         let current_val = match target {
             FileBrowserTarget::EncryptInput => self.enc_input_path.trim(),
             FileBrowserTarget::EncryptOutput => self.enc_output_path.trim(),
+            FileBrowserTarget::EncryptExternalPubKey => self.enc_external_pub_path.trim(),
             FileBrowserTarget::DecryptInput => self.dec_input_path.trim(),
             FileBrowserTarget::DecryptOutput => self.dec_output_path.trim(),
             FileBrowserTarget::KeyExportOutput => match &self.modal {
@@ -24,9 +24,7 @@ impl TuiApp {
     }
 
     pub(super) fn open_recipient_pubkey_browser(&mut self) {
-        let initial_dir = Self::initial_browser_dir_from_value(self.enc_external_pub_path.trim());
-        self.open_file_browser_in_dir(FileBrowserTarget::EncryptInput, initial_dir, false);
-        self.browser_for_recipient_key = true;
+        self.open_file_browser(FileBrowserTarget::EncryptExternalPubKey);
     }
 
     fn initial_browser_dir_from_value(current_val: &str) -> PathBuf {
@@ -49,16 +47,6 @@ impl TuiApp {
     }
 
     pub fn open_file_browser_in_dir(
-        &mut self,
-        target: FileBrowserTarget,
-        dir: PathBuf,
-        show_hidden: bool,
-    ) {
-        self.browser_for_recipient_key = false;
-        self.open_file_browser_in_dir_preserving_aux(target, dir, show_hidden);
-    }
-
-    pub(super) fn open_file_browser_in_dir_preserving_aux(
         &mut self,
         target: FileBrowserTarget,
         dir: PathBuf,
@@ -268,6 +256,7 @@ impl TuiApp {
         let current = match target {
             FileBrowserTarget::EncryptInput => self.enc_input_path.clone(),
             FileBrowserTarget::EncryptOutput => self.enc_output_path.clone(),
+            FileBrowserTarget::EncryptExternalPubKey => self.enc_external_pub_path.clone(),
             FileBrowserTarget::DecryptInput => self.dec_input_path.clone(),
             FileBrowserTarget::DecryptOutput => self.dec_output_path.clone(),
             FileBrowserTarget::KeyExportOutput | FileBrowserTarget::KeyImportBundle => {
@@ -285,6 +274,9 @@ impl TuiApp {
                 match target {
                     FileBrowserTarget::EncryptInput => self.enc_input_path = completed,
                     FileBrowserTarget::EncryptOutput => self.enc_output_path = completed,
+                    FileBrowserTarget::EncryptExternalPubKey => {
+                        self.enc_external_pub_path = completed
+                    }
                     FileBrowserTarget::DecryptInput => {
                         self.dec_input_path = completed;
                         self.update_decrypt_inspection();
