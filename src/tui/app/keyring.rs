@@ -35,7 +35,9 @@ impl TuiApp {
         let prev_dec_fp =
             self.own_decrypt_keys().get(self.dec_key_idx).map(|k| k.fingerprint.clone());
         let prev_signer_fp = if self.dec_signer_choice > 0 {
-            self.keyring.get(self.dec_signer_choice - 1).map(|k| k.fingerprint.clone())
+            self.verifiable_signer_keys()
+                .get(self.dec_signer_choice - 1)
+                .map(|k| k.fingerprint.clone())
         } else {
             None
         };
@@ -77,7 +79,10 @@ impl TuiApp {
 
                 self.dec_signer_choice = prev_signer_fp
                     .and_then(|fp| {
-                        self.keyring.iter().position(|k| k.fingerprint == fp).map(|i| i + 1)
+                        self.verifiable_signer_keys()
+                            .iter()
+                            .position(|k| k.fingerprint == fp)
+                            .map(|i| i + 1)
                     })
                     .unwrap_or(0);
             }

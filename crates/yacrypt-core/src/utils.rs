@@ -341,6 +341,18 @@ pub fn preflight_check_output_path(
     output: &Path,
     force: bool,
 ) -> Result<(), CryptError> {
+    match input {
+        Some(p) => preflight_check_output_path_against(&[p], output, force),
+        None => preflight_check_output_path_against(&[], output, force),
+    }
+}
+
+/// 前置输出冲突与多源文件自覆盖预检：比对全部受保护的只读输入/密钥路径与 `output` 的 Unix `(dev, ino)`
+pub fn preflight_check_output_path_against(
+    protected_inputs: &[&Path],
+    output: &Path,
+    force: bool,
+) -> Result<(), CryptError> {
     use std::os::unix::fs::MetadataExt;
 
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -379,7 +391,7 @@ pub fn preflight_check_output_path(
             )
             .into());
         }
-        if let Some(in_path) = input {
+        for in_path in protected_inputs {
             if let Ok(in_meta) = fs::metadata(in_path) {
                 if in_meta.dev() == out_meta.dev() && in_meta.ino() == out_meta.ino() {
                     return Err(io::Error::new(
@@ -491,16 +503,41 @@ pub fn compute_fingerprint(pubkey_bytes: &[u8]) -> String {
     hex::encode(digest.as_slice()).to_uppercase()
 }
 
-fn is_bidi_control(ch: char) -> bool {
+/// 判断是否为 Unicode BiDi 双向欺骗控制字符
+pub fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
 }
 
-/// 转义外部不可信文本中的控制字符（含 ANSI / OSC 终端转义序列、换行与 C1 控制符）
-/// 及 Unicode BiDi 双向欺骗控制符（U+061C、U+200E..U+200F、U+202A..U+202E、U+2066..U+2069），
-/// 防止污染终端、伪造日志或倒序伪装文件名
+/// 判断是否为零宽或不可见格式控制字符（可造成视觉重名别名欺骗或隐蔽注入）
+pub fn is_zero_width_or_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// 判断字符是否属于终端不可信控制、BiDi 欺骗或零宽不可见字符
+pub fn is_terminal_unsafe_char(ch: char) -> bool {
+    ch.is_control() || is_bidi_control(ch) || is_zero_width_or_invisible(ch)
+}
+
+/// 转义外部不可信文本中的控制字符（含 ANSI / OSC 终端转义序列、换行与 C1 控制符）、
+/// Unicode BiDi 双向欺骗控制符及零宽不可见字符，防止污染终端、伪造日志或视觉欺骗
 pub fn sanitize_for_terminal(s: &str) -> String {
     use std::fmt::Write as _;
 
@@ -508,7 +545,7 @@ pub fn sanitize_for_terminal(s: &str) -> String {
     for ch in s.chars() {
         if ch.is_control() {
             let _ = write!(out, "\\x{:02x}", ch as u32);
-        } else if is_bidi_control(ch) {
+        } else if is_bidi_control(ch) || is_zero_width_or_invisible(ch) {
             let _ = write!(out, "\\u{{{:04x}}}", ch as u32);
         } else {
             out.push(ch);
@@ -517,10 +554,10 @@ pub fn sanitize_for_terminal(s: &str) -> String {
     out
 }
 
-/// 解析形如 `k1=v1|k2=v2` 的 AAD 键值映射（严格拒绝任何控制字符、BiDi 欺骗符与重复键）
+/// 解析形如 `k1=v1|k2=v2` 的 AAD 键值映射（严格拒绝任何控制字符、BiDi/零宽欺骗符与重复键）
 pub fn parse_aad_map(aad: &[u8]) -> Result<BTreeMap<String, String>, String> {
     let s = std::str::from_utf8(aad).map_err(|_| "AAD is not valid UTF-8".to_string())?;
-    if s.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+    if s.chars().any(is_terminal_unsafe_char) {
         return Err("AAD contains forbidden control characters".into());
     }
     let mut map = BTreeMap::new();
@@ -853,6 +890,12 @@ mod tests {
         assert!(!bidi.contains('\u{061c}'), "ALM must be escaped: {}", bidi);
         assert!(bidi.contains("\\u{202e}"), "expected escaped RLO notation: {}", bidi);
         assert!(parse_aad_map("type=file\u{202e}|v=2".as_bytes()).is_err());
+
+        // Zero-width and invisible spoofing characters must be escaped in terminal output and rejected in AAD
+        let zw = sanitize_for_terminal("alice\u{200b}\u{200c}\u{200d}\u{feff}\u{e0041}");
+        assert!(!zw.chars().any(is_zero_width_or_invisible), "zero-width leaked: {}", zw);
+        assert!(zw.contains("\\u{200b}") && zw.contains("\\u{feff}"), "got: {}", zw);
+        assert!(parse_aad_map("type=file\u{200b}|v=2".as_bytes()).is_err());
 
         // preflight_check_output_path rejects missing parent directory and file-as-parent
         assert!(preflight_check_output_path(

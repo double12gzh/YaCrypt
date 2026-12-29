@@ -21,7 +21,8 @@ use std::path::PathBuf;
 use types::{new_secret_buffer, plain_char, push_secret_char, reset_secret_buffer};
 use yacrypt_core::{
     keystore::KeyringEntry,
-    workflow::{resolve_signer_fingerprint_in_dir, InspectedFile},
+    utils::is_terminal_unsafe_char,
+    workflow::{resolve_signer_fingerprint_in_dir, verify_signer_pubkey_file, InspectedFile},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -61,7 +62,7 @@ pub struct TuiApp {
     pub dec_output_path: String,
     /// 自有解密私钥索引（对应 `own_decrypt_keys()[dec_key_idx]`，仅过滤含 `x25519_enc_path` 的条目）
     pub dec_key_idx: usize,
-    /// 0: `<Self: Decryption Key Owner>`, `1..=keyring.len()`: 本地密钥环条目作为显式预期发送方
+    /// 0: `<Self: Decryption Key Owner>`, `1..=verifiable_signer_keys().len()`: 含 `public_<FP>.asc` 的本地密钥环条目作为显式预期发送方
     pub dec_signer_choice: usize,
     pub dec_signer_arg: String,
     pub dec_require_sig: bool,
@@ -353,10 +354,10 @@ impl TuiApp {
         }
     }
 
-    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符，避免粘贴换行提前误提交半截口令或触发随机快捷键。
+    /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符、BiDi 欺骗符与零宽字符，避免粘贴换行提前误提交半截口令或触发视觉欺骗。
     /// 全路径直接流式迭代字符并写入预分配 `Zeroizing<String>` 或目标字段，严禁在堆上分配未清零的临时明文副本。
     pub fn handle_paste_event(&mut self, pasted: &str) {
-        let mut filtered = pasted.chars().filter(|c| !c.is_control()).peekable();
+        let mut filtered = pasted.chars().filter(|c| !is_terminal_unsafe_char(*c)).peekable();
         if filtered.peek().is_none() {
             return;
         }
@@ -413,6 +414,11 @@ impl TuiApp {
         self.keyring.iter().filter(|k| k.x25519_enc_path.is_some()).collect()
     }
 
+    /// 返回本地密钥环中所有包含 `ed25519_pub_path`（`public_<FP>.asc`）的可验签签名方条目
+    pub fn verifiable_signer_keys(&self) -> Vec<&KeyringEntry> {
+        self.keyring.iter().filter(|k| k.ed25519_pub_path.is_some()).collect()
+    }
+
     /// 返回 `[2] Encrypt` 中外部 `.asc` 接收方公钥模式对应的 `enc_key_choice` 值
     pub fn external_recipient_choice_idx(&self) -> usize {
         self.recipient_keyring_entries().len() + 2
@@ -423,14 +429,18 @@ impl TuiApp {
         self.recipient_keyring_entries().len() + 3
     }
 
-    /// 计算 `[3] Decrypt` 当前选定的预期签名者指纹（用于右侧 Inspector 预检对比，严禁自动信任密文头）
+    /// 计算 `[3] Decrypt` 当前选定的预期签名者指纹（用于右侧 Inspector 预检对比，严禁自动信任密文头；
+    /// 选中密钥环条目时强制读取并核验 `public_<FP>.asc` 存在性、弱公钥与指纹一致性）
     pub fn effective_expected_signer_fp(&self) -> Option<String> {
         let custom = self.dec_signer_arg.trim();
         if !custom.is_empty() {
             return resolve_signer_fingerprint_in_dir(custom, &self.keystore_dir).ok();
         }
         if self.dec_signer_choice > 0 {
-            return self.keyring.get(self.dec_signer_choice - 1).map(|k| k.fingerprint.clone());
+            let entry = self.verifiable_signer_keys().get(self.dec_signer_choice - 1).copied()?;
+            let ed_pub = entry.ed25519_pub_path.as_ref()?;
+            return verify_signer_pubkey_file(ed_pub, Some(&entry.fingerprint), &self.keystore_dir)
+                .ok();
         }
         self.own_decrypt_keys().get(self.dec_key_idx).map(|k| k.fingerprint.clone())
     }

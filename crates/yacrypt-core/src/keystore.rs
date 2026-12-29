@@ -8,10 +8,11 @@ use crate::crypto::{
 };
 use crate::error::CryptError;
 use crate::utils::{
-    compute_fingerprint, default_der_output_path, parse_aad_map, preflight_check_output_path,
-    read_regular_bytes_bounded, read_regular_string_bounded, sanitize_for_terminal,
-    validate_password_length, write_file_atomic_strict, write_file_atomic_strict_with_options,
-    write_file_strict, write_file_strict_with_options,
+    compute_fingerprint, default_der_output_path, is_terminal_unsafe_char, parse_aad_map,
+    preflight_check_output_path, preflight_check_output_path_against, read_regular_bytes_bounded,
+    read_regular_string_bounded, sanitize_for_terminal, validate_password_length,
+    write_file_atomic_strict, write_file_atomic_strict_with_options, write_file_strict,
+    write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
 use chacha20poly1305::aead::OsRng;
@@ -174,9 +175,10 @@ pub fn validate_key_label(label: &str) -> Result<String, CryptError> {
     if matches!(trimmed, "." | "..") || trimmed.starts_with('-') {
         return Err(CryptError::Key("Key label cannot be '.', '..', or start with '-'".into()));
     }
-    if trimmed.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | '|' | '=')) {
+    if trimmed.chars().any(|c| is_terminal_unsafe_char(c) || matches!(c, '/' | '\\' | '|' | '=')) {
         return Err(CryptError::Key(
-            "Key label must not contain control characters, '/', '\\', '|', or '='".into(),
+            "Key label must not contain control, BiDi, zero-width, '/', '\\', '|', or '=' characters"
+                .into(),
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -256,10 +258,11 @@ pub fn set_key_label(
 
     let labels_path = keystore_dir.join(LABELS_FILE_NAME);
     if map.is_empty() {
-        if labels_path.exists() {
-            let _ = fs::remove_file(&labels_path);
+        match fs::remove_file(&labels_path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
         }
-        return Ok(());
     }
 
     ensure_keystore_dir(keystore_dir)?;
@@ -867,7 +870,7 @@ pub fn export_public_key_bundle(
         Some(p) => p.to_path_buf(),
         None => default_bundle_output_path(&entry.fingerprint),
     };
-    preflight_check_output_path(None, &out_path, force)?;
+    preflight_check_output_path_against(&[ed_pub_path, x_pub_path, ed_enc_path], &out_path, force)?;
 
     let ed_b64 =
         read_regular_string_bounded(ed_pub_path, MAX_KEY_TEXT_BYTES, "Ed25519 public key missing")?;
@@ -1491,8 +1494,20 @@ mod tests {
 
     #[test]
     fn keystore_anti_hijacking_labels_and_dir_permissions() {
-        // 1. Dangerous / flag-like / file-extension labels must be rejected
-        for bad_lbl in [".", "..", "-f", "--force", "evil.asc", "evil.enc"] {
+        // 1. Dangerous / flag-like / file-extension / BiDi / zero-width labels must be rejected
+        for bad_lbl in [
+            ".",
+            "..",
+            "-f",
+            "--force",
+            "evil.asc",
+            "evil.enc",
+            "alice\u{202e}bob",
+            "alice\u{200b}",
+            "alice\u{200c}",
+            "alice\u{200d}",
+            "alice\u{feff}",
+        ] {
             assert!(
                 validate_key_label(bad_lbl).is_err(),
                 "validate_key_label must reject {:?}",
@@ -1622,6 +1637,44 @@ mod tests {
         .unwrap();
         let osc_err = import_public_key_bundle(&ks, &osc_bundle, None, false).unwrap_err();
         assert!(!osc_err.to_string().chars().any(|c| c.is_control()));
+
+        // 4. export_public_key_bundle MUST refuse self-overwriting any of its 3 source key files even with force=true
+        for source_key in [&alice.pub_path, &alice.x25519_pub_path, &alice.enc_path] {
+            let before = fs::read(source_key).unwrap();
+            let err = export_public_key_bundle(&ks, &alice.fingerprint, pw, Some(source_key), true)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("same file inode"),
+                "expected same-inode refusal for {:?}, got: {}",
+                source_key,
+                err
+            );
+            assert_eq!(fs::read(source_key).unwrap(), before);
+        }
+
+        // 5. set_key_label(None) MUST propagate remove_file I/O errors instead of swallowing them,
+        //    and MUST remove dangling labels.tsv symlinks cleanly
+        set_key_label(&ks, &alice.fingerprint, Some("only-label")).unwrap();
+        assert!(ks.join("labels.tsv").is_file());
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            fs::set_permissions(&ks, fs::Permissions::from_mode(0o500)).unwrap();
+            let rm_err = set_key_label(&ks, &alice.fingerprint, None);
+            fs::set_permissions(&ks, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                rm_err.is_err(),
+                "set_key_label(None) must propagate error when labels.tsv cannot be removed"
+            );
+            assert!(ks.join("labels.tsv").is_file());
+        }
+        set_key_label(&ks, &alice.fingerprint, None).unwrap();
+        assert!(!ks.join("labels.tsv").exists());
+
+        // Dangling symlink at labels.tsv is removed rather than ignored via .exists()
+        std::os::unix::fs::symlink(dir.join("nonexistent_target"), ks.join("labels.tsv")).unwrap();
+        assert!(fs::symlink_metadata(ks.join("labels.tsv")).is_ok());
+        set_key_label(&ks, &alice.fingerprint, None).unwrap();
+        assert!(fs::symlink_metadata(ks.join("labels.tsv")).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

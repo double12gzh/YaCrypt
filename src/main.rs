@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Error: {}", err);
+            eprintln!("Error: {}", yacrypt_core::utils::sanitize_for_terminal(&err.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -36,7 +36,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         matches!(cli.command, Some(Commands::Tui)) || (cli.command.is_none() && is_tty);
     if !entering_tui {
         if let Err(err) = mlock_res {
-            eprintln!("⚠️  mlockall failed ({}). Secrets may be swapped to disk.", err);
+            eprintln!(
+                "⚠️  mlockall failed ({}). Secrets may be swapped to disk.",
+                yacrypt_core::utils::sanitize_for_terminal(&err.to_string())
+            );
         }
     }
     let keystore_dir = resolve_keystore_dir(cli.keystore_dir.as_deref());

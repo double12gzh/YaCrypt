@@ -1109,3 +1109,158 @@ fn help_guide_scroll_tracks_actual_viewport_size_and_clamps_on_resize_and_lang_s
         panic!("expected HelpGuide modal to remain open");
     }
 }
+
+#[test]
+#[allow(clippy::cognitive_complexity)]
+fn batch1_symlink_browser_guard_expected_signer_pubkey_check_paste_sanitization_and_self_overwrite()
+{
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_batch1_sec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ks_dir = dir.join("keystore");
+    let pw = "batch1-tui-pass-1234";
+    let keys =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&ks_dir, Some(pw), Some("own"))
+            .unwrap();
+
+    // Create an orphan keystore entry that lacks public_<FP>.asc (only x25519_public_<FP>.asc)
+    let orphan_fp = "AA".repeat(32);
+    std::fs::write(ks_dir.join(format!("x25519_public_{}.asc", orphan_fp)), "AAAA").unwrap();
+
+    let mut app = TuiApp::new(ks_dir.clone());
+    assert_eq!(app.keyring.len(), 2);
+    assert_eq!(
+        app.verifiable_signer_keys().len(),
+        1,
+        "verifiable_signer_keys must exclude orphan entry without public_<FP>.asc"
+    );
+    assert_eq!(app.verifiable_signer_keys()[0].fingerprint, keys.fingerprint);
+
+    // 1. format_selected_path MUST NOT dereference a leaf symlink pointing into CWD
+    let cwd_file = std::env::current_dir().unwrap().join("Cargo.toml");
+    assert!(cwd_file.is_file());
+    let link_to_cwd = dir.join("evil_link.pubenc");
+    std::os::unix::fs::symlink(&cwd_file, &link_to_cwd).unwrap();
+    let formatted = TuiApp::format_selected_path(&link_to_cwd);
+    assert!(
+        formatted.ends_with("evil_link.pubenc"),
+        "format_selected_path must preserve symlink leaf instead of dereferencing to target: {}",
+        formatted
+    );
+    assert_ne!(formatted, "Cargo.toml");
+
+    // Output FileBrowser targets MUST refuse selecting a symlink file on Enter and stay open
+    let precious = dir.join("precious.txt");
+    std::fs::write(&precious, b"DO_NOT_OVERWRITE").unwrap();
+    let local_link = dir.join("link_to_precious.pubenc");
+    std::os::unix::fs::symlink(&precious, &local_link).unwrap();
+    for target in [
+        FileBrowserTarget::EncryptOutput,
+        FileBrowserTarget::DecryptOutput,
+        FileBrowserTarget::KeyExportOutput,
+    ] {
+        app.open_file_browser_in_dir(target, dir.clone(), false);
+        let link_idx = match &app.modal {
+            ModalState::FileBrowser { entries, .. } => entries
+                .iter()
+                .position(|e| e.name == "link_to_precious.pubenc")
+                .expect("symlink entry should appear in file browser"),
+            other => panic!("expected FileBrowser, got {:?}", other),
+        };
+        if let ModalState::FileBrowser { selected_idx, entries, .. } = &mut app.modal {
+            assert!(entries[link_idx].is_symlink);
+            *selected_idx = link_idx;
+        }
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(app.modal, ModalState::FileBrowser { .. }),
+            "selecting symlink on {:?} must keep FileBrowser open with error",
+            target
+        );
+        assert!(app.modal_error.as_deref().is_some_and(|e| e.contains("symlink")));
+        assert!(app.enc_output_path.is_empty());
+        assert!(app.dec_output_path.is_empty());
+    }
+    app.modal = ModalState::None;
+    app.modal_error = None;
+
+    // 2. Bracketed paste MUST strip BiDi override & zero-width spoofing characters
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_focus = 0;
+    app.handle_paste_event("doc_\u{202e}txt\u{200b}\u{feff}.pdf");
+    assert_eq!(app.enc_input_path, "doc_txt.pdf");
+
+    // 3. Encrypt preflight MUST block self-overwriting own ed25519 signing key or recipient x25519 pubkey under --force
+    let plain = dir.join("plain.txt");
+    std::fs::write(&plain, b"self overwrite test").unwrap();
+    app.enc_input_path = plain.to_string_lossy().to_string();
+    app.enc_force = true;
+    app.enc_sign_file = true;
+    assert!(app.select_key_for_encryption(&keys.fingerprint));
+
+    app.enc_output_path = keys.enc_path.to_string_lossy().to_string();
+    app.trigger_encrypt_action();
+    assert_eq!(app.modal, ModalState::None, "must refuse overwriting signing key before prompt");
+    assert_eq!(app.status_kind, StatusKind::Error);
+    assert!(app.status_msg.contains("same file inode"));
+
+    app.enc_output_path = keys.x25519_pub_path.to_string_lossy().to_string();
+    app.trigger_encrypt_action();
+    assert_eq!(
+        app.modal,
+        ModalState::None,
+        "must refuse overwriting recipient pubkey before prompt"
+    );
+    assert_eq!(app.status_kind, StatusKind::Error);
+    assert!(app.status_msg.contains("same file inode"));
+
+    // 4. Decrypt Expected Signer selector MUST verify public_<FP>.asc existence & integrity (cannot bypass via bare hex)
+    let pubenc = yacrypt_core::file_ops::encrypt_file_with_key(
+        &plain,
+        &keys.x25519_pub_path,
+        None,
+        Some(&keys.signing_key),
+        false,
+    )
+    .unwrap();
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_input_path = pubenc.to_string_lossy().to_string();
+    app.dec_output_path = dir.join("restored.txt").to_string_lossy().to_string();
+    app.dec_signer_choice = 1; // points to keys in verifiable_signer_keys()
+    assert_eq!(app.effective_expected_signer_fp().as_deref(), Some(keys.fingerprint.as_str()));
+
+    // Tamper public_<FP>.asc after keyring scan -> both effective_expected_signer_fp and trigger_decrypt_action MUST fail!
+    let saved_pub = std::fs::read(&keys.pub_path).unwrap();
+    std::fs::write(&keys.pub_path, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap();
+    assert!(
+        app.effective_expected_signer_fp().is_none(),
+        "tampered public_<FP>.asc must not return expected fingerprint"
+    );
+    app.trigger_decrypt_action();
+    assert_eq!(
+        app.modal,
+        ModalState::None,
+        "trigger_decrypt_action must reject tampered public_<FP>.asc before PasswordPrompt"
+    );
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    // Delete public_<FP>.asc after keyring scan -> trigger_decrypt_action MUST also fail closed!
+    std::fs::remove_file(&keys.pub_path).unwrap();
+    app.trigger_decrypt_action();
+    assert_eq!(
+        app.modal,
+        ModalState::None,
+        "trigger_decrypt_action must reject deleted public_<FP>.asc before PasswordPrompt"
+    );
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    // Restore public_<FP>.asc -> now self-overwrite check against public_<FP>.asc blocks before PasswordPrompt
+    std::fs::write(&keys.pub_path, &saved_pub).unwrap();
+    app.dec_force = true;
+    app.dec_output_path = keys.pub_path.to_string_lossy().to_string();
+    app.trigger_decrypt_action();
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.status_msg.contains("same file inode"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

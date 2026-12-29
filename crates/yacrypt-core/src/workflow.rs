@@ -17,8 +17,9 @@ use crate::keystore::{
 use crate::utils::{
     companion_instructions_path, compute_fingerprint, default_decrypt_output_path,
     default_pubenc_output_path, open_regular_file_nonblocking, parse_aad_map,
-    preflight_check_input_file_bounded, preflight_check_output_path, read_regular_bytes_bounded,
-    read_regular_string_bounded, sanitize_for_terminal, write_file_strict_with_options,
+    preflight_check_input_file_bounded, preflight_check_output_path,
+    preflight_check_output_path_against, read_regular_bytes_bounded, read_regular_string_bounded,
+    sanitize_for_terminal, write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
@@ -346,7 +347,11 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
     );
     let instr_path = companion_instructions_path(&out_path);
     let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
-        match write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force) {
+        match preflight_check_output_path_against(&[input, key_path, &out_path], &instr_path, force)
+            .and_then(|()| {
+                write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
+                    .map_err(CryptError::Io)
+            }) {
             Ok(()) => (true, false, None),
             Err(e) => (false, false, Some(e.to_string())),
         }
@@ -447,7 +452,19 @@ pub fn encrypt_workflow_with_new_keys_opts(
     );
     let instr_path = companion_instructions_path(&out_path);
     let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
-        match write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force) {
+        let protected = [
+            input,
+            out_path.as_path(),
+            keys.pub_path.as_path(),
+            keys.x25519_pub_path.as_path(),
+            keys.enc_path.as_path(),
+            keys.x25519_enc_path.as_path(),
+            keys.instr_path.as_path(),
+        ];
+        match preflight_check_output_path_against(&protected, &instr_path, force).and_then(|()| {
+            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
+                .map_err(CryptError::Io)
+        }) {
             Ok(()) => (true, false, None),
             Err(e) => (false, false, Some(e.to_string())),
         }
@@ -594,18 +611,29 @@ fn load_and_verify_signer_ed25519_pubkey(
     Ok(computed_fp)
 }
 
-/// 解析用户传入的 `--signer` 参数（支持完整 64 位十六进制指纹、已验证公钥完整性的本地别名或显式 Ed25519 公钥路径；防 CWD 同名裸文件劫持）
-pub fn resolve_signer_fingerprint_in_dir(
-    signer_arg: &str,
+/// 读取并核验指定 Ed25519 验签公钥文件（拒绝 X25519 公钥/未导入公钥包/弱公钥，并校验可选预期指纹）
+pub fn verify_signer_pubkey_file(
+    pub_path: &Path,
+    expected_fp: Option<&str>,
     keystore_dir: &Path,
 ) -> Result<String, CryptError> {
+    load_and_verify_signer_ed25519_pubkey(pub_path, expected_fp, keystore_dir)
+}
+
+/// 解析用户传入的 `--signer` 参数，同时返回所读取的 Ed25519 公钥文件路径（若有），供调用方纳入输出自覆盖预检
+pub fn resolve_signer_fingerprint_and_path_in_dir(
+    signer_arg: &str,
+    keystore_dir: &Path,
+) -> Result<(String, Option<PathBuf>), CryptError> {
     let trimmed = signer_arg.trim();
     if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(trimmed.to_uppercase());
+        return Ok((trimmed.to_uppercase(), None));
     }
 
     if is_explicit_key_path_syntax(trimmed) {
-        return load_and_verify_signer_ed25519_pubkey(Path::new(trimmed), None, keystore_dir);
+        let p = PathBuf::from(trimmed);
+        let fp = load_and_verify_signer_ed25519_pubkey(&p, None, keystore_dir)?;
+        return Ok((fp, Some(p)));
     }
 
     // 精确匹配本地 keystore 条目的别名，并强制读取和校验其 public_<FP>.asc 公钥内容与指纹（拒绝孤儿条目、弱公钥或篡改文件）
@@ -622,11 +650,12 @@ pub fn resolve_signer_fingerprint_in_dir(
                     entry.fingerprint
                 ))
             })?;
-            return load_and_verify_signer_ed25519_pubkey(
+            let fp = load_and_verify_signer_ed25519_pubkey(
                 &ed_pub_path,
                 Some(&entry.fingerprint),
                 keystore_dir,
-            );
+            )?;
+            return Ok((fp, Some(ed_pub_path)));
         }
     }
 
@@ -634,6 +663,14 @@ pub fn resolve_signer_fingerprint_in_dir(
         "Invalid --signer value '{}': must be a full 64-character hex fingerprint, a local key label, or a path to an Ed25519 public key file (public_<FP>.asc)",
         signer_arg
     )))
+}
+
+/// 解析用户传入的 `--signer` 参数（支持完整 64 位十六进制指纹、已验证公钥完整性的本地别名或显式 Ed25519 公钥路径；防 CWD 同名裸文件劫持）
+pub fn resolve_signer_fingerprint_in_dir(
+    signer_arg: &str,
+    keystore_dir: &Path,
+) -> Result<String, CryptError> {
+    resolve_signer_fingerprint_and_path_in_dir(signer_arg, keystore_dir).map(|(fp, _)| fp)
 }
 
 /// 解析用户传入的 `--signer` 参数（使用默认解析的本地 keystore 目录）
@@ -761,17 +798,23 @@ pub fn decrypt_workflow_with_password_in_dir(
         )));
     }
 
+    let (explicit_signer_fp, explicit_signer_path) = match signer {
+        Some(s) => {
+            let (fp, p) = resolve_signer_fingerprint_and_path_in_dir(s, keystore_dir)?;
+            (Some(fp), p)
+        }
+        None => (None, None),
+    };
+
     let out_path = match output {
         Some(p) => p.to_path_buf(),
         None => default_decrypt_output_path(input, "pubenc"),
     };
-    preflight_check_output_path(Some(input), &out_path, force)?;
-    preflight_check_output_path(Some(private_key_path), &out_path, force)?;
-
-    let explicit_signer_fp = match signer {
-        Some(s) => Some(resolve_signer_fingerprint_in_dir(s, keystore_dir)?),
-        None => None,
-    };
+    let mut protected: Vec<&Path> = vec![input, private_key_path];
+    if let Some(ref sp) = explicit_signer_path {
+        protected.push(sp.as_path());
+    }
+    preflight_check_output_path_against(&protected, &out_path, force)?;
 
     let blob = unpack_encrypted_blob_ref(&key_data)
         .map_err(|s| CryptError::Format(format!("Invalid private key blob format: {}", s)))?;
@@ -1523,6 +1566,71 @@ mod tests {
         )
         .is_err());
         assert!(crate::file_ops::encrypt_file_symmetric(&sparse_huge, pw, None, false).is_err());
+
+        // 4. decrypt_workflow MUST refuse overwriting explicit --signer public_<FP>.asc (by path or label) even with force=true
+        crate::keystore::set_key_label(&ks, &keys.fingerprint, Some("self-signer")).unwrap();
+        let pub_before = std::fs::read(&keys.pub_path).unwrap();
+        for signer_ref in [keys.pub_path.to_str().unwrap(), "self-signer"] {
+            let err = decrypt_workflow_with_password_in_dir(
+                &ks,
+                &pubenc,
+                &keys.x25519_enc_path,
+                pw,
+                Some(&keys.pub_path),
+                Some(signer_ref),
+                true,
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("same file inode"),
+                "expected same-inode refusal for signer={:?}, got: {}",
+                signer_ref,
+                err
+            );
+            assert_eq!(std::fs::read(&keys.pub_path).unwrap(), pub_before);
+        }
+
+        // 5. Companion .decrypt.txt with --instructions --force MUST NOT overwrite the input file when input == <out>.decrypt.txt
+        let out_cipher = dir.join("collision.pubenc");
+        let tricky_input = dir.join("collision.pubenc.decrypt.txt");
+        std::fs::write(&tricky_input, b"PRECIOUS_INPUT_MATCHES_COMPANION_NAME").unwrap();
+        let existing_out = encrypt_workflow_with_existing_key_in_dir(
+            Some(&ks),
+            &tricky_input,
+            &keys.x25519_pub_path,
+            Some(&out_cipher),
+            Some(&keys.signing_key),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!existing_out.instructions_written);
+        assert!(existing_out
+            .instructions_error
+            .as_deref()
+            .is_some_and(|m| m.contains("same file inode")));
+        assert_eq!(std::fs::read(&tricky_input).unwrap(), b"PRECIOUS_INPUT_MATCHES_COMPANION_NAME");
+
+        let out_cipher_new = dir.join("collision_new.pubenc");
+        let tricky_input_new = dir.join("collision_new.pubenc.decrypt.txt");
+        std::fs::write(&tricky_input_new, b"PRECIOUS_NEW_KEY_INPUT").unwrap();
+        let new_out = encrypt_workflow_with_new_keys_opts(
+            &ks,
+            &tricky_input_new,
+            Some(pw),
+            Some(&out_cipher_new),
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!new_out.instructions_written);
+        assert!(new_out
+            .instructions_error
+            .as_deref()
+            .is_some_and(|m| m.contains("same file inode")));
+        assert_eq!(std::fs::read(&tricky_input_new).unwrap(), b"PRECIOUS_NEW_KEY_INPUT");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

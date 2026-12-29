@@ -92,18 +92,18 @@ impl TuiApp {
         };
     }
 
-    fn classify_entry_kind(path: &Path, ft: std::fs::FileType) -> Option<(bool, u64)> {
+    fn classify_entry_kind(path: &Path, ft: std::fs::FileType) -> Option<(bool, bool, u64)> {
         if ft.is_dir() {
-            Some((true, 0))
+            Some((true, false, 0))
         } else if ft.is_file() {
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            Some((false, size))
+            Some((false, false, size))
         } else if ft.is_symlink() {
             let meta = std::fs::metadata(path).ok()?;
             if meta.is_dir() {
-                Some((true, 0))
+                Some((true, true, 0))
             } else if meta.is_file() {
-                Some((false, meta.len()))
+                Some((false, true, meta.len()))
             } else {
                 None
             }
@@ -120,6 +120,7 @@ impl TuiApp {
                 path: parent.to_path_buf(),
                 is_dir: true,
                 is_parent: true,
+                is_symlink: false,
                 size: 0,
             });
         }
@@ -137,13 +138,14 @@ impl TuiApp {
                 let Ok(ft) = item.file_type() else {
                     continue;
                 };
-                if let Some((is_dir, size)) = Self::classify_entry_kind(&path, ft) {
+                if let Some((is_dir, is_symlink, size)) = Self::classify_entry_kind(&path, ft) {
                     if is_dir {
                         dirs.push(FileBrowserEntry {
                             name,
                             path,
                             is_dir: true,
                             is_parent: false,
+                            is_symlink,
                             size: 0,
                         });
                     } else {
@@ -152,6 +154,7 @@ impl TuiApp {
                             path,
                             is_dir: false,
                             is_parent: false,
+                            is_symlink,
                             size,
                         });
                     }
@@ -166,17 +169,29 @@ impl TuiApp {
         entries
     }
 
+    /// 格式化选定路径为相对当前工作目录（若在其下）或规范化绝对路径。
+    /// 安全红线：仅规范化 `path.parent()` 再 `join(file_name)`，绝不对叶节点调用 `canonicalize()`，
+    /// 防止工作目录内符号链接被静默解引用为目标普通文件并绕过 `O_NOFOLLOW` 拒写保护。
     pub(super) fn format_selected_path(path: &Path) -> String {
+        let normalized = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(fname)) if !parent.as_os_str().is_empty() => {
+                parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf()).join(fname)
+            }
+            (Some(_), Some(fname)) => std::env::current_dir()
+                .and_then(|c| c.canonicalize())
+                .map(|c| c.join(fname))
+                .unwrap_or_else(|_| path.to_path_buf()),
+            _ => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        };
         if let Ok(cwd) = std::env::current_dir() {
             let canon_cwd = cwd.canonicalize().unwrap_or(cwd);
-            let canon_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-            if let Ok(rel) = canon_path.strip_prefix(&canon_cwd) {
+            if let Ok(rel) = normalized.strip_prefix(&canon_cwd) {
                 if !rel.as_os_str().is_empty() {
                     return rel.to_string_lossy().to_string();
                 }
             }
         }
-        path.to_string_lossy().to_string()
+        normalized.to_string_lossy().to_string()
     }
 
     pub fn complete_path_prefix(current: &str) -> Option<(String, usize)> {
@@ -215,7 +230,7 @@ impl TuiApp {
             if name.starts_with(&file_prefix) {
                 let path = item.path();
                 if let Ok(ft) = item.file_type() {
-                    if let Some((is_dir, _)) = Self::classify_entry_kind(&path, ft) {
+                    if let Some((is_dir, _, _)) = Self::classify_entry_kind(&path, ft) {
                         matches.push((name, is_dir));
                     }
                 }

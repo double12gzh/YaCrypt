@@ -67,6 +67,7 @@ fn numbered_entries(dir: &Path, count: usize) -> Vec<FileBrowserEntry> {
                 name,
                 is_dir: false,
                 is_parent: false,
+                is_symlink: false,
                 size: 42,
             }
         })

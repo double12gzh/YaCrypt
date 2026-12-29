@@ -1529,3 +1529,133 @@ fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_stderr_sanitization_and_self_overwrite_preflight_guards() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_cli_batch1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ks = dir.join("ks");
+    fs::create_dir_all(&ks).unwrap();
+
+    // 1. Top-level stderr MUST escape ANSI ESC & Unicode BiDi / zero-width chars from untrusted paths
+    let evil_name = "missing_\x1b]52;c;pwn\x07_\u{202e}rlo_\u{200b}zw.pubenc";
+    let evil_out = isolated_cmd(&dir).args(["inspect", evil_name]).output().unwrap();
+    assert!(!evil_out.status.success());
+    let evil_stderr = String::from_utf8_lossy(&evil_out.stderr);
+    assert!(!evil_stderr.contains('\x1b'), "raw ESC leaked to stderr: {:?}", evil_stderr);
+    assert!(!evil_stderr.contains('\u{202e}'), "raw BiDi RLO leaked to stderr: {:?}", evil_stderr);
+    assert!(!evil_stderr.contains('\u{200b}'), "raw ZWSP leaked to stderr: {:?}", evil_stderr);
+    assert!(
+        evil_stderr.contains("\\u{202e}"),
+        "expected escaped BiDi in stderr: {:?}",
+        evil_stderr
+    );
+
+    // 2. Self-overwrite preflight MUST block overwriting --sign-key, recipient pubkey, key-export source keys,
+    //    and --signer pubkey BEFORE password prompt even with --force
+    let pw = "batch1-e2e-pass-1234";
+    let alpha =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&ks, Some(pw), Some("alpha"))
+            .unwrap();
+    let beta =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&ks, Some(pw), Some("beta"))
+            .unwrap();
+    let msg = dir.join("msg.txt");
+    fs::write(&msg, b"cli self-overwrite guard").unwrap();
+    let msg_pubenc = yacrypt_core::file_ops::encrypt_file_with_key(
+        &msg,
+        &beta.x25519_pub_path,
+        None,
+        Some(&alpha.signing_key),
+        false,
+    )
+    .unwrap();
+
+    let ed_enc_before = fs::read(&alpha.enc_path).unwrap();
+    let ed_pub_before = fs::read(&alpha.pub_path).unwrap();
+    let x_pub_before = fs::read(&alpha.x25519_pub_path).unwrap();
+
+    for args in [
+        vec![
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt-file-with-key",
+            "-i",
+            "msg.txt",
+            "-p",
+            "alpha",
+            "--sign-key",
+            "alpha",
+            "--force",
+            "-o",
+            alpha.enc_path.to_str().unwrap(),
+        ],
+        vec![
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            "msg.txt",
+            "--key",
+            "alpha",
+            "--sign-key",
+            "alpha",
+            "--force",
+            "-o",
+            alpha.enc_path.to_str().unwrap(),
+        ],
+        vec![
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            "msg.txt",
+            "--key",
+            "alpha",
+            "--force",
+            "-o",
+            alpha.x25519_pub_path.to_str().unwrap(),
+        ],
+        vec![
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "key-export",
+            "alpha",
+            "--force",
+            "-o",
+            alpha.enc_path.to_str().unwrap(),
+        ],
+        vec![
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            msg_pubenc.to_str().unwrap(),
+            "--private-key",
+            "beta",
+            "--signer",
+            "alpha",
+            "--force",
+            "-o",
+            alpha.pub_path.to_str().unwrap(),
+        ],
+    ] {
+        let res = isolated_cmd(&dir).args(&args).output().unwrap();
+        assert!(
+            !res.status.success(),
+            "expected preflight self-overwrite refusal for {:?}, stdout={}",
+            args,
+            String::from_utf8_lossy(&res.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("same file inode"),
+            "expected same-inode refusal for {:?}, got stderr={}",
+            args,
+            stderr
+        );
+    }
+    assert_eq!(fs::read(&alpha.enc_path).unwrap(), ed_enc_before);
+    assert_eq!(fs::read(&alpha.pub_path).unwrap(), ed_pub_before);
+    assert_eq!(fs::read(&alpha.x25519_pub_path).unwrap(), x_pub_before);
+
+    let _ = fs::remove_dir_all(&dir);
+}

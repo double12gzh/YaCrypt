@@ -9,8 +9,9 @@ use yacrypt_core::{
     constants::MAX_IN_MEMORY_FILE_BYTES,
     file_ops::preflight_validate_recipient_pubkey,
     utils::{
-        default_pubenc_output_path, default_symmetric_output_path,
+        companion_instructions_path, default_pubenc_output_path, default_symmetric_output_path,
         preflight_check_input_file_bounded, preflight_check_output_path,
+        preflight_check_output_path_against,
     },
     workflow::encrypt_workflow_with_existing_key_in_dir,
 };
@@ -265,6 +266,14 @@ impl TuiApp {
                 self.set_status(StatusKind::Error, format!("❌ {}", e));
                 return;
             }
+            if let Err(e) = preflight_check_output_path_against(
+                &[input_path.as_path(), x_pub.as_path()],
+                &planned_out,
+                self.enc_force,
+            ) {
+                self.set_status(StatusKind::Error, format!("❌ {}", e));
+                return;
+            }
 
             if self.enc_sign_file {
                 let Some(sign_entry) = self.own_signing_keys().get(self.enc_sign_key_idx).copied()
@@ -276,6 +285,22 @@ impl TuiApp {
                     self.set_status(StatusKind::Error, msg);
                     return;
                 };
+                if let Some(ref ed_enc) = sign_entry.ed25519_enc_path {
+                    if let Err(e) =
+                        preflight_check_output_path(Some(ed_enc), &planned_out, self.enc_force)
+                    {
+                        self.set_status(StatusKind::Error, format!("❌ {}", e));
+                        return;
+                    }
+                    if !self.enc_no_instructions && self.enc_force {
+                        let instr_path = companion_instructions_path(&planned_out);
+                        if let Err(e) = preflight_check_output_path(Some(ed_enc), &instr_path, true)
+                        {
+                            self.set_status(StatusKind::Error, format!("❌ {}", e));
+                            return;
+                        }
+                    }
+                }
                 let sign_disp = sign_entry.display_name();
                 self.clear_secret_buffers();
                 self.pending_encrypt_output = Some(planned_out);

@@ -16,8 +16,8 @@ use crate::keystore::{is_contributory_x25519_pubkey, resolve_keystore_dir, scan_
 use crate::utils::{
     compute_fingerprint, default_decrypt_output_path, default_pubenc_output_path,
     default_symmetric_output_path, open_regular_file_nonblocking, parse_aad_map,
-    preflight_check_output_path, read_regular_string_bounded, sanitize_for_terminal,
-    validate_password_length, write_file_slices_strict_with_options,
+    preflight_check_output_path, preflight_check_output_path_against, read_regular_string_bounded,
+    sanitize_for_terminal, validate_password_length, write_file_slices_strict_with_options,
     write_file_strict_with_options,
 };
 use base64::{engine::general_purpose, Engine as _};
@@ -229,12 +229,12 @@ pub fn encrypt_file_with_key_in_dir(
     }
     let pub_bytes_array = preflight_validate_recipient_pubkey(public_key_path, keystore_dir)?;
 
-    // 确定输出路径并执行前置冲突与同文件自覆盖预检
+    // 确定输出路径并执行前置冲突与输入/接收方公钥同文件自覆盖预检
     let out_path = match output {
         Some(p) => p.to_path_buf(),
         None => default_pubenc_output_path(input),
     };
-    preflight_check_output_path(Some(input), &out_path, force)?;
+    preflight_check_output_path_against(&[input, public_key_path], &out_path, force)?;
 
     let recipient_public = X25519PublicKey::from(pub_bytes_array);
 
@@ -609,12 +609,24 @@ mod tests {
             out
         );
 
-        // 4. Same-file self-overwrite is rejected even with force=true
+        // 4. Same-file self-overwrite (both input and recipient public key) is rejected even with force=true
         let err_same =
             encrypt_file_with_key(&input, &keys.x25519_pub_path, Some(&input), None, true)
                 .unwrap_err();
         assert!(err_same.to_string().contains("same file inode"));
         assert_eq!(std::fs::read(&input).unwrap(), b"quarterly numbers");
+
+        let pub_before = std::fs::read(&keys.x25519_pub_path).unwrap();
+        let err_same_pub = encrypt_file_with_key(
+            &input,
+            &keys.x25519_pub_path,
+            Some(&keys.x25519_pub_path),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_same_pub.to_string().contains("same file inode"));
+        assert_eq!(std::fs::read(&keys.x25519_pub_path).unwrap(), pub_before);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

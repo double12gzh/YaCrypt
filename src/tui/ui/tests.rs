@@ -522,3 +522,80 @@ fn help_guide_max_scroll_matches_exact_ratatui_wrapped_bottom_row() {
         }
     }
 }
+
+#[test]
+fn bundle_default_placeholders_match_backend_and_ui_sanitizes_bidi_and_zero_width() {
+    let mut terminal = Terminal::new(TestBackend::new(112, 30)).unwrap();
+    let ks_bidi = PathBuf::from("/tmp/ks_\u{202e}evil\u{200b}dir");
+    let mut app = TuiApp::new(ks_bidi);
+
+    // 1. Export/Import default empty placeholders MUST advertise yacrypt_pubkey_<FP16>.asc (never <label|fp>.bundle.asc)
+    let fp = "0123456789ABCDEF".repeat(4);
+    app.modal = ModalState::ExportKeyBundle {
+        fingerprint: fp.clone(),
+        display_name: "alice".into(),
+        output_path: String::new(),
+        force: false,
+        focus_field: 0,
+    };
+    let exp_default_en = render_logical_text(&mut terminal, &app);
+    assert!(
+        exp_default_en.contains("yacrypt_pubkey_0123456789ABCDEF.asc"),
+        "export placeholder should show actual backend default filename:\n{}",
+        exp_default_en
+    );
+    assert!(
+        !exp_default_en.contains(".bundle.asc") && !exp_default_en.contains("<label"),
+        "export modal must not reference stale .bundle.asc or <label>:\n{}",
+        exp_default_en
+    );
+
+    app.modal = ModalState::ImportKeyBundle {
+        bundle_path: String::new(),
+        label: String::new(),
+        force: false,
+        focus_field: 0,
+    };
+    let imp_default_en = render_logical_text(&mut terminal, &app);
+    assert!(
+        imp_default_en.contains("yacrypt_pubkey_*.asc"),
+        "import placeholder should reference yacrypt_pubkey_*.asc:\n{}",
+        imp_default_en
+    );
+    assert!(
+        !imp_default_en.contains(".bundle.asc"),
+        "import modal must not reference stale .bundle.asc:\n{}",
+        imp_default_en
+    );
+
+    // 2. Footer, modal_error, OperationSummary, HelpGuide, and file_browser_single_line MUST escape BiDi/zero-width/ANSI
+    app.status_msg = "bad_\x1b[31m_\u{202e}rlo_\u{200b}zw".into();
+    app.modal = ModalState::OperationSummary {
+        kind: SummaryKind::EncryptSymmetric,
+        output_path: PathBuf::from("/tmp/out_\u{202e}txt\u{200b}.enc"),
+        key_fingerprint: None,
+        verified_signer_fp: None,
+        companion_instr: CompanionInstrStatus::None,
+    };
+    let sum_rendered = render_logical_text(&mut terminal, &app);
+    assert!(!sum_rendered.contains('\u{202e}'), "BiDi RLO leaked:\n{}", sum_rendered);
+    assert!(!sum_rendered.contains('\u{200b}'), "ZWSP leaked:\n{}", sum_rendered);
+    assert!(!sum_rendered.contains('\x1b'), "ESC leaked:\n{}", sum_rendered);
+    assert!(sum_rendered.contains("\\u{202e}"), "expected escaped RLO:\n{}", sum_rendered);
+
+    app.modal = ModalState::HelpGuide { scroll: 20 };
+    let help_rendered = render_logical_text(&mut terminal, &app);
+    assert!(
+        !help_rendered.contains('\u{202e}'),
+        "BiDi RLO leaked in HelpGuide:\n{}",
+        help_rendered
+    );
+    assert!(!help_rendered.contains('\u{200b}'), "ZWSP leaked in HelpGuide:\n{}", help_rendered);
+
+    let single = super::file_browser_single_line("file_\u{202e}txt\u{200b}_👩🏽‍💻\nnext");
+    assert!(!single.contains('\u{202e}'));
+    assert!(!single.contains('\u{200b}'));
+    assert!(single.contains("\\u{202e}"));
+    assert!(single.contains("👩🏽‍💻"), "emoji ZWJ must remain intact: {}", single);
+    assert!(single.ends_with(" next"));
+}

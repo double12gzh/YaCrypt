@@ -17,6 +17,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Tabs, Wrap},
     Frame,
 };
+use yacrypt_core::utils::{is_bidi_control, is_zero_width_or_invisible, sanitize_for_terminal};
 
 pub fn render(frame: &mut Frame, app: &TuiApp) {
     // 无边框纯文本复制视图：整屏清空且不绘制任何 `│` 边框字符，杜绝窄屏复制混入边框符
@@ -111,13 +112,13 @@ fn render_plain_copy_backup_password(
         lines.push(Line::from(format!(
             "{} {}",
             app.lang.pick("Encrypted Output:", "加密输出文件:"),
-            enc_file.display()
+            sanitize_for_terminal(&enc_file.display().to_string())
         )));
     }
     if let Some(ref err) = app.modal_error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            err.as_str(),
+            sanitize_for_terminal(err),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
     }
@@ -155,7 +156,7 @@ fn render_busy_overlay(frame: &mut Frame, lang: UiLang, msg: &str) {
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(
-            format!("  {}", msg),
+            format!("  {}", sanitize_for_terminal(msg)),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -210,7 +211,7 @@ fn render_footer(frame: &mut Frame, app: &TuiApp, area: Rect) {
     };
 
     let status = Paragraph::new(Line::from(Span::styled(
-        format!(" {}", app.status_msg),
+        format!(" {}", sanitize_for_terminal(&app.status_msg)),
         Style::default().fg(color).add_modifier(Modifier::BOLD),
     )))
     .block(Block::default().borders(Borders::ALL).title(app.lang.pick(" Status ", " 状态 ")));
@@ -230,14 +231,28 @@ pub(super) fn push_modal_error(lines: &mut Vec<Line<'static>>, modal_error: &Opt
     if let Some(ref err) = modal_error {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            format!("  {}", err),
+            format!("  {}", sanitize_for_terminal(err)),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
     }
 }
 
+/// 将单行展示文本清洗为终端安全形式：控制字符折叠为空格，BiDi 与非 ZWJ 零宽欺骗符显式转义，
+/// 同时保留 Emoji ZWJ（U+200D）避免破坏组合表情文件名显示。
 pub(super) fn file_browser_single_line(text: &str) -> String {
-    text.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect()
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.push(' ');
+        } else if is_bidi_control(ch) || (is_zero_width_or_invisible(ch) && ch != '\u{200D}') {
+            let _ = write!(out, "\\u{{{:04x}}}", ch as u32);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub(super) fn format_bytes(bytes: u64) -> String {

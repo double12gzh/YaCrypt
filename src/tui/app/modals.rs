@@ -20,9 +20,13 @@ use yacrypt_core::{
         import_public_key_bundle, load_signing_key_with_password, set_key_label,
         validate_key_label,
     },
+    utils::{
+        default_pubenc_output_path, preflight_check_output_path,
+        preflight_check_output_path_against,
+    },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
-        encrypt_workflow_with_new_keys_opts,
+        encrypt_workflow_with_new_keys_opts, verify_signer_pubkey_file,
     },
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -1051,6 +1055,38 @@ impl TuiApp {
             if chosen.is_dir {
                 self.open_file_browser_in_dir_preserving_aux(target, chosen.path, show_hidden);
             } else if key.code == KeyCode::Enter {
+                let is_output_target = !self.browser_for_recipient_key
+                    && matches!(
+                        target,
+                        FileBrowserTarget::EncryptOutput
+                            | FileBrowserTarget::DecryptOutput
+                            | FileBrowserTarget::KeyExportOutput
+                    );
+                let is_symlink = chosen.is_symlink
+                    || std::fs::symlink_metadata(&chosen.path)
+                        .is_ok_and(|m| m.file_type().is_symlink());
+                if is_output_target && is_symlink {
+                    let msg = match self.lang {
+                        UiLang::En => format!(
+                            "❌ Refusing to select symlink as output path: {}",
+                            chosen.path.display()
+                        ),
+                        UiLang::Zh => format!(
+                            "❌ 拒绝选择符号链接作为输出目标（O_NOFOLLOW 保护）：{}",
+                            chosen.path.display()
+                        ),
+                    };
+                    self.modal_error = Some(msg.clone());
+                    self.set_status(StatusKind::Error, msg);
+                    self.modal = ModalState::FileBrowser {
+                        target,
+                        current_dir,
+                        entries,
+                        selected_idx,
+                        show_hidden,
+                    };
+                    return;
+                }
                 let formatted = Self::format_selected_path(&chosen.path);
                 let for_rec_key = self.browser_for_recipient_key;
                 self.apply_file_browser_selected_file(target, for_rec_key, formatted);
@@ -1549,6 +1585,25 @@ impl TuiApp {
             return;
         };
 
+        let input_path = PathBuf::from(self.enc_input_path.trim());
+        let planned_out = self.pending_encrypt_output.clone().unwrap_or_else(|| {
+            if self.enc_output_path.trim().is_empty() {
+                default_pubenc_output_path(&input_path)
+            } else {
+                PathBuf::from(self.enc_output_path.trim())
+            }
+        });
+        if let Err(e) = preflight_check_output_path_against(
+            &[input_path.as_path(), x_pub.as_path(), ed_enc.as_path()],
+            &planned_out,
+            self.enc_force,
+        ) {
+            self.modal = ModalState::None;
+            self.pending_encrypt_output = None;
+            self.set_status(StatusKind::Error, format!("❌ {}", e));
+            return;
+        }
+
         let busy_msg = self.lang.pick(
             "⏳ Unlocking Ed25519 signing key (Argon2id 64 MiB)...",
             "⏳ 正在解锁 Ed25519 签名私钥（Argon2id 64 MiB）...",
@@ -1693,7 +1748,51 @@ impl TuiApp {
         let signer_owned: Option<String> = if !self.dec_signer_arg.trim().is_empty() {
             Some(self.dec_signer_arg.trim().to_string())
         } else if self.dec_signer_choice > 0 {
-            self.keyring.get(self.dec_signer_choice - 1).map(|k| k.fingerprint.clone())
+            let Some(signer_entry) =
+                self.verifiable_signer_keys().get(self.dec_signer_choice - 1).copied().cloned()
+            else {
+                self.modal = ModalState::None;
+                let msg = self.lang.pick(
+                    "Selected Expected Signer key is no longer available.",
+                    "所选期望签名方密钥已不可用。",
+                );
+                self.set_status(StatusKind::Error, msg);
+                return;
+            };
+            let Some(ref ed_pub) = signer_entry.ed25519_pub_path else {
+                self.modal = ModalState::None;
+                let msg = match self.lang {
+                    UiLang::En => format!(
+                        "Selected Expected Signer ({}) is missing public_{}.asc.",
+                        signer_entry.display_name(),
+                        signer_entry.fingerprint
+                    ),
+                    UiLang::Zh => format!(
+                        "所选期望签名方 ({}) 缺少 public_{}.asc。",
+                        signer_entry.display_name(),
+                        signer_entry.fingerprint
+                    ),
+                };
+                self.set_status(StatusKind::Error, msg);
+                return;
+            };
+            let verified_fp =
+                match verify_signer_pubkey_file(ed_pub, Some(&signer_entry.fingerprint), &ks_dir) {
+                    Ok(fp) => fp,
+                    Err(e) => {
+                        self.modal = ModalState::None;
+                        self.set_status(StatusKind::Error, format!("❌ {}", e));
+                        return;
+                    }
+                };
+            if let Some(ref planned) = out_opt {
+                if let Err(e) = preflight_check_output_path(Some(ed_pub), planned, self.dec_force) {
+                    self.modal = ModalState::None;
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
+            }
+            Some(ed_pub.to_str().map(str::to_string).unwrap_or(verified_fp))
         } else {
             None
         };

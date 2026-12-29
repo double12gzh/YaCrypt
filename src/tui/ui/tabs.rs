@@ -10,7 +10,10 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame,
 };
-use yacrypt_core::workflow::{InspectedFile, PubencInfo, SgpgInfo};
+use yacrypt_core::{
+    utils::sanitize_for_terminal,
+    workflow::{InspectedFile, PubencInfo, SgpgInfo},
+};
 
 pub(super) fn render_keyring_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let cols = Layout::default()
@@ -90,13 +93,19 @@ fn render_keyring_list(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usi
 fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usize) {
     let detail_lines = if let Some(entry) = app.keyring.get(sel_idx) {
         let fmt_path = |opt: &Option<std::path::PathBuf>| match opt {
-            Some(p) => format!("✅ {}", p.display()),
+            Some(p) => format!("✅ {}", sanitize_for_terminal(&p.display().to_string())),
             None => app.lang.pick("❌ Missing", "❌ 缺失").to_string(),
         };
         let label_desc = match entry.label {
             Some(ref lbl) => match app.lang {
-                UiLang::En => format!("[{}] (local 0600 index only — never in ciphertexts)", lbl),
-                UiLang::Zh => format!("[{}] (仅保存在本机 0600 索引中，绝不写入密文)", lbl),
+                UiLang::En => format!(
+                    "[{}] (local 0600 index only — never in ciphertexts)",
+                    sanitize_for_terminal(lbl)
+                ),
+                UiLang::Zh => format!(
+                    "[{}] (仅保存在本机 0600 索引中，绝不写入密文)",
+                    sanitize_for_terminal(lbl)
+                ),
             },
             None => app
                 .lang
@@ -193,7 +202,7 @@ fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: 
         lines.push(Line::from(format!(
             "{} {}",
             app.lang.pick("Keystore Directory:", "密钥库目录:"),
-            app.keystore_dir.display()
+            sanitize_for_terminal(&app.keystore_dir.display().to_string())
         )));
         lines
     } else {
@@ -211,7 +220,7 @@ fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: 
             Line::from(format!(
                 "{} {}",
                 app.lang.pick("Active Keystore Directory:", "当前密钥库目录:"),
-                app.keystore_dir.display()
+                sanitize_for_terminal(&app.keystore_dir.display().to_string())
             )),
         ]
     };
@@ -249,7 +258,12 @@ fn encrypt_recipient_label(app: &TuiApp, ext_idx: usize) -> String {
             } else {
                 app.lang.pick("Peer Key", "对端公钥")
             };
-            format!("🔑 {} ({}): {}", k.display_name(), tag, &k.fingerprint[..12])
+            format!(
+                "🔑 {} ({}): {}",
+                sanitize_for_terminal(&k.display_name()),
+                tag,
+                &k.fingerprint[..12]
+            )
         } else {
             app.lang.pick("<None>", "<无>").to_string()
         }
@@ -273,7 +287,7 @@ fn encrypt_ext_key_value(app: &TuiApp, ext_idx: usize) -> String {
                 )
                 .to_string()
         } else {
-            app.enc_external_pub_path.clone()
+            sanitize_for_terminal(&app.enc_external_pub_path)
         }
     } else if app.enc_external_pub_path.is_empty() {
         app.lang
@@ -283,12 +297,13 @@ fn encrypt_ext_key_value(app: &TuiApp, ext_idx: usize) -> String {
             )
             .to_string()
     } else {
+        let safe_ext = sanitize_for_terminal(&app.enc_external_pub_path);
         match app.lang {
             UiLang::En => {
-                format!("{} (inactive — select External mode above)", app.enc_external_pub_path)
+                format!("{} (inactive — select External mode above)", safe_ext)
             }
             UiLang::Zh => {
-                format!("{} (未生效 — 需在上方选择外部公钥模式)", app.enc_external_pub_path)
+                format!("{} (未生效 — 需在上方选择外部公钥模式)", safe_ext)
             }
         }
     }
@@ -318,9 +333,10 @@ fn encrypt_sig_desc(app: &TuiApp) -> String {
             )
             .to_string()
     } else if let Some(sk) = own_signers.get(app.enc_sign_key_idx) {
+        let safe_disp = sanitize_for_terminal(&sk.display_name());
         match app.lang {
-            UiLang::En => format!("[x] Sign with Own Key: {}", sk.display_name()),
-            UiLang::Zh => format!("[x] 使用本机私钥签名: {}", sk.display_name()),
+            UiLang::En => format!("[x] Sign with Own Key: {}", safe_disp),
+            UiLang::Zh => format!("[x] 使用本机私钥签名: {}", safe_disp),
         }
     } else {
         app.lang
@@ -399,7 +415,7 @@ pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                     )
                     .into()
             } else {
-                app.enc_input_path.clone()
+                sanitize_for_terminal(&app.enc_input_path)
             },
         ),
         field_line(
@@ -422,7 +438,7 @@ pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
                         .into()
                 }
             } else {
-                app.enc_output_path.clone()
+                sanitize_for_terminal(&app.enc_output_path)
             },
         ),
         field_line(
@@ -495,7 +511,7 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
     let key_label = if is_sym_file {
         app.lang.pick("<N/A — Symmetric (Password Only)>", "<不适用 — 纯口令对称文件>").to_string()
     } else if let Some(k) = own_dec_keys.get(app.dec_key_idx) {
-        format!("🔑 {}", k.display_name())
+        format!("🔑 {}", sanitize_for_terminal(&k.display_name()))
     } else {
         app.lang
             .pick("<No Own X25519 Private Key in keystore>", "<本机密钥库无 X25519 解密私钥>")
@@ -503,10 +519,14 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
     };
 
     let signer_label = if !app.dec_signer_arg.trim().is_empty() {
-        app.dec_signer_arg.clone()
+        sanitize_for_terminal(&app.dec_signer_arg)
     } else if app.dec_signer_choice > 0 {
-        if let Some(peer) = app.keyring.get(app.dec_signer_choice - 1) {
-            format!("👤 {}: {}", app.lang.pick("Keyring", "密钥环"), peer.display_name())
+        if let Some(peer) = app.verifiable_signer_keys().get(app.dec_signer_choice - 1) {
+            format!(
+                "👤 {}: {}",
+                app.lang.pick("Keyring", "密钥环"),
+                sanitize_for_terminal(&peer.display_name())
+            )
         } else {
             app.lang.pick("<Self: Decryption Key Owner>", "<自身：与解密密钥同属主>").to_string()
         }
@@ -564,7 +584,7 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
                     )
                     .into()
             } else {
-                app.dec_input_path.clone()
+                sanitize_for_terminal(&app.dec_input_path)
             },
         ),
         field_line(
@@ -575,7 +595,7 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
                     .pick("<default: strip .pubenc / .enc>", "<默认: 去除 .pubenc / .enc 后缀>")
                     .into()
             } else {
-                app.dec_output_path.clone()
+                sanitize_for_terminal(&app.dec_output_path)
             },
         ),
         field_line(2, app.lang.pick("3. Private Key (←/→):", "3. 解密私钥 (←/→):"), key_label),
@@ -780,7 +800,7 @@ fn render_decrypt_inspector(
         }
         Some(Err(err)) => {
             inspect_lines.push(Line::from(Span::styled(
-                format!("  ❌ {}", err),
+                format!("  ❌ {}", sanitize_for_terminal(err)),
                 Style::default().fg(Color::Red),
             )));
         }

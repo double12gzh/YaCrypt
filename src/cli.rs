@@ -23,14 +23,15 @@ use yacrypt_core::{
     },
     password::generate_strong_password,
     utils::{
-        default_decrypt_output_path, default_der_output_path, default_pubenc_output_path,
-        default_symmetric_output_path, preflight_check_input_file_bounded,
-        preflight_check_output_path, sanitize_for_terminal,
+        companion_instructions_path, default_decrypt_output_path, default_der_output_path,
+        default_pubenc_output_path, default_symmetric_output_path,
+        preflight_check_input_file_bounded, preflight_check_output_path,
+        preflight_check_output_path_against, sanitize_for_terminal,
     },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
-        encrypt_workflow_with_new_keys_opts, inspect_file, resolve_signer_fingerprint_in_dir,
-        InspectedFile,
+        encrypt_workflow_with_new_keys_opts, inspect_file,
+        resolve_signer_fingerprint_and_path_in_dir, InspectedFile,
     },
 };
 use zeroize::Zeroizing;
@@ -227,7 +228,8 @@ where
     if candidates.is_empty() {
         return Err(empty_err.into());
     }
-    let items: Vec<String> = candidates.iter().map(|e| e.display_name()).collect();
+    let items: Vec<String> =
+        candidates.iter().map(|e| sanitize_for_terminal(&e.display_name())).collect();
     let idx = Select::new().with_prompt(prompt).items(&items).default(0).interact()?;
     Ok(candidates.into_iter().nth(idx).unwrap())
 }
@@ -355,7 +357,10 @@ fn print_generated_keys_notice(keys: &GeneratedKeys, label: Option<&str>) {
         println!("   ⚠️  IMPORTANT: Save this password securely! You will need it to decrypt your private key backup.");
     }
     if let Some(lbl) = label.map(str::trim).filter(|s| !s.is_empty()) {
-        println!("🏷️  Local key label: [{}] (stored only in local 0600 keystore index)", lbl);
+        println!(
+            "🏷️  Local key label: [{}] (stored only in local 0600 keystore index)",
+            sanitize_for_terminal(lbl)
+        );
     }
 }
 
@@ -506,7 +511,11 @@ pub fn cmd_key_label(
         return Err("Provide a <LABEL> to set, or pass --clear to remove an existing label".into());
     };
     set_key_label(keystore_dir, &entry.fingerprint, Some(lbl))?;
-    println!("✅ Assigned local label [{}] to key {}", lbl, entry.fingerprint);
+    println!(
+        "✅ Assigned local label [{}] to key {}",
+        sanitize_for_terminal(lbl),
+        entry.fingerprint
+    );
     Ok(())
 }
 
@@ -536,34 +545,41 @@ pub fn cmd_key_export(
         }
     };
 
+    let safe_disp = sanitize_for_terminal(&entry.display_name());
     let Some(ref ed_enc_path) = entry.ed25519_enc_path else {
         return Err(format!(
             "Cannot sign public key bundle for {}: Ed25519 private key backup is not in local keystore",
-            entry.display_name()
+            safe_disp
         )
         .into());
     };
-    if entry.ed25519_pub_path.is_none() || entry.x25519_pub_path.is_none() {
+    let (Some(ref ed_pub_path), Some(ref x_pub_path)) =
+        (&entry.ed25519_pub_path, &entry.x25519_pub_path)
+    else {
         return Err(format!(
             "Cannot export public key bundle for {}: missing Ed25519 or X25519 public key file in {}",
-            entry.display_name(),
+            safe_disp,
             safe_path(keystore_dir)
         )
         .into());
-    }
+    };
     preflight_expect_key_backup_type(ed_enc_path, "ed25519", "Ed25519 signing key")?;
 
     let planned_out = match output {
         Some(p) => p.to_path_buf(),
         None => default_bundle_output_path(&entry.fingerprint),
     };
-    preflight_check_output_path(None, &planned_out, force)?;
+    preflight_check_output_path_against(
+        &[ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()],
+        &planned_out,
+        force,
+    )?;
 
     let pass = Zeroizing::new(
         Password::new()
             .with_prompt(format!(
                 "Enter Ed25519 signing key password to sign bundle ({})",
-                entry.display_name()
+                safe_disp
             ))
             .interact()?,
     );
@@ -617,12 +633,13 @@ pub fn cmd_change_key_password(
         }
     };
 
+    let safe_disp = sanitize_for_terminal(&entry.display_name());
     let (Some(ref ed_enc_path), Some(ref x_enc_path)) =
         (&entry.ed25519_enc_path, &entry.x25519_enc_path)
     else {
         return Err(format!(
             "Key {} does not have both encrypted private keys in {}",
-            entry.display_name(),
+            safe_disp,
             safe_path(keystore_dir)
         )
         .into());
@@ -632,7 +649,7 @@ pub fn cmd_change_key_password(
 
     let old_pass = Zeroizing::new(
         Password::new()
-            .with_prompt(format!("Enter current password for {}", entry.display_name()))
+            .with_prompt(format!("Enter current password for {}", safe_disp))
             .interact()?,
     );
     let new_pass = match prompt_password_confirm("Enter new backup password") {
@@ -830,9 +847,12 @@ pub fn cmd_encrypt_file_with_key_cli(
         Some(p) => p.to_path_buf(),
         None => default_pubenc_output_path(input),
     };
-    preflight_check_output_path(Some(input), &planned_out, force)?;
+    preflight_check_output_path_against(&[input, pub_key_path.as_path()], &planned_out, force)?;
 
     let resolved_sign_key = resolve_optional_signing_key(keystore_dir, sign_key)?;
+    if let Some(ref sk_path) = resolved_sign_key {
+        preflight_check_output_path(Some(sk_path), &planned_out, force)?;
+    }
 
     let loaded_sk = match resolved_sign_key {
         Some(ref sk_path) => {
@@ -912,8 +932,16 @@ pub fn cmd_encrypt_workflow(
             resolve_recipient_key_arg(keystore_dir, key_arg)?
         };
         preflight_validate_recipient_pubkey(&key_path, Some(keystore_dir))?;
+        preflight_check_output_path_against(&[input, key_path.as_path()], &planned_out, force)?;
 
         let resolved_sk_path = resolve_optional_signing_key(keystore_dir, sign_key)?;
+        if let Some(ref sk_path) = resolved_sk_path {
+            preflight_check_output_path(Some(sk_path), &planned_out, force)?;
+            if write_instructions && force {
+                let instr_path = companion_instructions_path(&planned_out);
+                preflight_check_output_path(Some(sk_path), &instr_path, true)?;
+            }
+        }
 
         let loaded_sk = match resolved_sk_path {
             Some(ref sk_path) => {
@@ -1127,9 +1155,10 @@ pub fn cmd_decrypt_workflow(
         InspectedFile::Pubenc(_) => {}
     }
 
-    if let Some(s) = signer {
-        let _ = resolve_signer_fingerprint_in_dir(s, keystore_dir)?;
-    }
+    let explicit_signer_path = match signer {
+        Some(s) => resolve_signer_fingerprint_and_path_in_dir(s, keystore_dir)?.1,
+        None => None,
+    };
 
     let priv_key = match private_key_arg.filter(|s| !s.trim().is_empty()) {
         Some(arg) => resolve_decrypt_key_arg(keystore_dir, arg)?,
@@ -1156,8 +1185,11 @@ pub fn cmd_decrypt_workflow(
         Some(p) => p.to_path_buf(),
         None => default_decrypt_output_path(input, "pubenc"),
     };
-    preflight_check_output_path(Some(input), &planned_out, force)?;
-    preflight_check_output_path(Some(&priv_key), &planned_out, force)?;
+    let mut protected: Vec<&Path> = vec![input, priv_key.as_path()];
+    if let Some(ref sp) = explicit_signer_path {
+        protected.push(sp.as_path());
+    }
+    preflight_check_output_path_against(&protected, &planned_out, force)?;
 
     println!("🔓 Step 1/2: Decrypting private key...");
     let pass =

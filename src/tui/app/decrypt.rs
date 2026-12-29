@@ -9,9 +9,12 @@ use yacrypt_core::{
     constants::MAX_IN_MEMORY_CONTAINER_BYTES,
     utils::{
         default_decrypt_output_path, preflight_check_input_file_bounded,
-        preflight_check_output_path,
+        preflight_check_output_path, preflight_check_output_path_against,
     },
-    workflow::{inspect_file, resolve_signer_fingerprint_in_dir, InspectedFile},
+    workflow::{
+        inspect_file, resolve_signer_fingerprint_and_path_in_dir, verify_signer_pubkey_file,
+        InspectedFile,
+    },
 };
 
 impl TuiApp {
@@ -102,7 +105,7 @@ impl TuiApp {
         const FIELD_COUNT: usize = 7;
         let ch = plain_char(key);
         let own_dec_len = self.own_decrypt_keys().len();
-        let signer_choices = self.keyring.len() + 1;
+        let signer_choices = self.verifiable_signer_keys().len() + 1;
 
         if (key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')))
@@ -318,22 +321,67 @@ impl TuiApp {
         } else {
             PathBuf::from(self.dec_output_path.trim())
         };
-        if let Err(e) = preflight_check_output_path(Some(path), &planned_out, self.dec_force) {
-            self.set_status(StatusKind::Error, format!("❌ {}", e));
-            return;
-        }
-        if let Err(e) = preflight_check_output_path(Some(x_enc), &planned_out, self.dec_force) {
-            self.set_status(StatusKind::Error, format!("❌ {}", e));
-            return;
-        }
+        let mut protected: Vec<&Path> = vec![path, x_enc.as_path()];
 
-        if !self.dec_signer_arg.trim().is_empty() {
-            if let Err(e) =
-                resolve_signer_fingerprint_in_dir(self.dec_signer_arg.trim(), &self.keystore_dir)
-            {
+        let signer_pub_path_owned: Option<PathBuf> = if !self.dec_signer_arg.trim().is_empty() {
+            match resolve_signer_fingerprint_and_path_in_dir(
+                self.dec_signer_arg.trim(),
+                &self.keystore_dir,
+            ) {
+                Ok((_, maybe_path)) => maybe_path,
+                Err(e) => {
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
+            }
+        } else if self.dec_signer_choice > 0 {
+            let Some(signer_entry) =
+                self.verifiable_signer_keys().get(self.dec_signer_choice - 1).copied().cloned()
+            else {
+                let msg = self.lang.pick(
+                    "Selected Expected Signer key is no longer available — refresh keyring or reset Expected Signer.",
+                    "所选期望签名方密钥已不可用 — 请刷新密钥环或重置第 4 项期望签名方。",
+                );
+                self.set_status(StatusKind::Error, msg);
+                return;
+            };
+            let Some(ed_pub) = signer_entry.ed25519_pub_path else {
+                let msg = match self.lang {
+                    UiLang::En => format!(
+                        "Selected Expected Signer ({}) is missing its Ed25519 public key (public_{}.asc).",
+                        signer_entry.display_name(),
+                        signer_entry.fingerprint
+                    ),
+                    UiLang::Zh => format!(
+                        "所选期望签名方 ({}) 缺少 Ed25519 验签公钥文件 (public_{}.asc)。",
+                        signer_entry.display_name(),
+                        signer_entry.fingerprint
+                    ),
+                };
+                self.set_status(StatusKind::Error, msg);
+                return;
+            };
+            if let Err(e) = verify_signer_pubkey_file(
+                &ed_pub,
+                Some(&signer_entry.fingerprint),
+                &self.keystore_dir,
+            ) {
                 self.set_status(StatusKind::Error, format!("❌ {}", e));
                 return;
             }
+            Some(ed_pub)
+        } else {
+            None
+        };
+
+        if let Some(ref sp) = signer_pub_path_owned {
+            protected.push(sp.as_path());
+        }
+        if let Err(e) =
+            preflight_check_output_path_against(&protected, &planned_out, self.dec_force)
+        {
+            self.set_status(StatusKind::Error, format!("❌ {}", e));
+            return;
         }
 
         self.clear_secret_buffers();

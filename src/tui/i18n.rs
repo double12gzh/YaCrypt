@@ -4,7 +4,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::path::Path;
-use yacrypt_core::utils::write_file_atomic_strict;
+use yacrypt_core::utils::{sanitize_for_terminal, write_file_atomic_strict};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiLang {
@@ -123,6 +123,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
     let warn_style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
     let ok_style = Style::default().fg(Color::Green).add_modifier(Modifier::BOLD);
     let dim_style = Style::default().fg(Color::Gray);
+    let safe_ks_dir = sanitize_for_terminal(&keystore_dir.display().to_string());
 
     match lang {
         UiLang::Zh => vec![
@@ -166,7 +167,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             )),
             Line::from(""),
             Line::from(Span::styled(
-                format!("二、本地密钥环目录（当前: {}）", keystore_dir.display()),
+                format!("二、本地密钥环目录（当前: {}）", safe_ks_dir),
                 sec_style,
             )),
             Line::from("  注：私钥备份已用口令经 Argon2id + XChaCha20-Poly1305 强加密，并非裸露明文。"),
@@ -244,7 +245,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             )),
             Line::from(""),
             Line::from(Span::styled(
-                format!("2. Keystore Files (Active: {})", keystore_dir.display()),
+                format!("2. Keystore Files (Active: {})", safe_ks_dir),
                 sec_style,
             )),
             Line::from("  Note: Private key backups (*.asc.enc) are encrypted via Argon2id + XChaCha20-Poly1305."),

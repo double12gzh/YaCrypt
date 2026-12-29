@@ -9,15 +9,15 @@
 `change_keypair_password` 使用新随机 salt/nonce 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
 `resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` >
 `$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录（仅无 `HOME` 时兜底 `keystore`，绝不隐式优先读取当前工作目录 `./keystore` 防信任锚投毒）；`ensure_keystore_dir` 拒绝符号链接目录并以 `0700` 创建/收紧 `.yacrypt` 与 `keystore`。
-裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配，不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止 `.`、`..`、前导 `-` 与 `.asc`/`.enc` 后缀。
+裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配，不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止控制字符、Unicode BiDi 欺骗符、零宽不可见字符、`.`、`..`、前导 `-` 与 `.asc`/`.enc` 后缀；`set_key_label` 清除最后一个别名时直接删除 `labels.tsv`（含悬空符号链接），仅忽略 `NotFound` 并向上传播其余 I/O 错误。
 本地密钥别名仅保存在 `keystore/labels.tsv`（`0600`，自动过滤已删除密钥的孤立条目），严守 M-3 绝不写入密文、AAD 或导出的公钥包。
 [utils.rs](../../crates/yacrypt-core/src/utils.rs) 的 `open_regular_file_nonblocking`、`read_regular_bytes_bounded` / `read_regular_string_bounded`、
 `preflight_check_output_path`、`write_file_strict_with_options` 与 `write_file_atomic_strict_with_options` 统一检查有界普通文件输入与敏感输出；调用者负责决定路径与 `force`。
 
 ## 当前写入语义
 
-`preflight_check_output_path` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录、拒绝符号链接/非普通文件、无条件拒绝
-`input` 与 `output` 相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝）、在 `force=true` 遇多硬链接目标（`nlink > 1`）时拒绝原地覆盖以防连带篡改其他硬链接路径，并在 `!force`
+`preflight_check_output_path` / `preflight_check_output_path_against` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录、拒绝符号链接/非普通文件、无条件拒绝
+全部只读输入/密钥路径（源明文、密文、接收方公钥、签名私钥、`--signer` 公钥、公钥包导出源密钥及伴生 `.decrypt.txt` 目标）与输出相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝）、在 `force=true` 遇多硬链接目标（`nlink > 1`）时拒绝原地覆盖以防连带篡改其他硬链接路径，并在 `!force`
 时提前拦截既有目标文件。
 普通加密/解密结果输出默认通过 `write_file_slices_strict_with_options` 使用 `create_new` 拒绝覆盖（`force` 模式打开 fd 后复核普通文件与 `nlink <= 1`，再 `fchmod(0600)`、截断并分段写入后 `sync_all`，不承诺跨进程崩溃原子替换）；
 密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件并 `sync_all`，随后按 `force=true` 原子 `rename` 或 `force=false` 内核级原子 `hard_link` + 删除临时链接并同步父目录，异常路径由 RAII 守卫清理临时文件，防止中断损坏或并发覆写既有密钥环文件。

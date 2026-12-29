@@ -16,6 +16,7 @@ use ratatui::{
     Frame,
 };
 use std::{collections::VecDeque, path::Path};
+use yacrypt_core::{keystore::default_bundle_output_path, utils::sanitize_for_terminal};
 
 pub(super) fn render_modal(frame: &mut Frame, app: &TuiApp) {
     match &app.modal {
@@ -33,16 +34,21 @@ pub(super) fn render_modal(frame: &mut Frame, app: &TuiApp) {
         ModalState::SetKeyLabel { display_name, .. } => {
             render_set_key_label_modal(frame, app, display_name)
         }
-        ModalState::ExportKeyBundle { display_name, output_path, force, focus_field, .. } => {
-            render_export_key_bundle_modal(
-                frame,
-                app,
-                display_name,
-                output_path,
-                *force,
-                *focus_field,
-            )
-        }
+        ModalState::ExportKeyBundle {
+            fingerprint,
+            display_name,
+            output_path,
+            force,
+            focus_field,
+        } => render_export_key_bundle_modal(
+            frame,
+            app,
+            fingerprint,
+            display_name,
+            output_path,
+            *force,
+            *focus_field,
+        ),
         ModalState::ImportKeyBundle { bundle_path, label, force, focus_field } => {
             render_import_key_bundle_modal(frame, app, bundle_path, label, *force, *focus_field)
         }
@@ -114,7 +120,7 @@ fn render_password_prompt_modal(frame: &mut Frame, app: &TuiApp, title: &str) {
             Block::default()
                 .borders(Borders::ALL)
                 .style(Style::default().fg(Color::Cyan))
-                .title(format!(" 🔐 {} ", title)),
+                .title(format!(" 🔐 {} ", sanitize_for_terminal(title))),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(block, area);
@@ -252,12 +258,14 @@ fn render_new_keypair_modal(
                     31
                 ),
                 if app.label_input_buf.is_empty() {
-                    app.lang.pick(
-                        "<none — stored only in 0600 labels.tsv>",
-                        "<留空 — 仅存本机 0600 索引>",
-                    )
+                    app.lang
+                        .pick(
+                            "<none — stored only in 0600 labels.tsv>",
+                            "<留空 — 仅存本机 0600 索引>",
+                        )
+                        .to_string()
                 } else {
-                    app.label_input_buf.as_str()
+                    sanitize_for_terminal(&app.label_input_buf)
                 }
             ),
             focus_style(focus_field, 3),
@@ -299,13 +307,14 @@ fn render_change_key_password_modal(
     let old_mask = "*".repeat(app.old_password_buf.chars().count());
     let new_mask = "*".repeat(app.password_buf.chars().count());
     let cf_mask = "*".repeat(app.confirm_buf.chars().count());
+    let safe_disp = sanitize_for_terminal(display_name);
     let mut lines = vec![
         Line::from(match app.lang {
             UiLang::En => {
-                format!("  Rotate Ed25519 + X25519 Backup Password for {}:", display_name)
+                format!("  Rotate Ed25519 + X25519 Backup Password for {}:", safe_disp)
             }
             UiLang::Zh => {
-                format!("  同步轮换 {} 的 Ed25519 + X25519 私钥备份口令：", display_name)
+                format!("  同步轮换 {} 的 Ed25519 + X25519 私钥备份口令：", safe_disp)
             }
         }),
         Line::from(""),
@@ -363,10 +372,11 @@ fn render_change_key_password_modal(
 fn render_set_key_label_modal(frame: &mut Frame, app: &TuiApp, display_name: &str) {
     let area = centered_rect(68, 56, frame.area());
     frame.render_widget(Clear, area);
+    let safe_disp = sanitize_for_terminal(display_name);
     let mut lines = vec![
         Line::from(match app.lang {
-            UiLang::En => format!("  Assign local petname/alias for {}:", display_name),
-            UiLang::Zh => format!("  为密钥 {} 设置本机识别别名：", display_name),
+            UiLang::En => format!("  Assign local petname/alias for {}:", safe_disp),
+            UiLang::Zh => format!("  为密钥 {} 设置本机识别别名：", safe_disp),
         }),
         Line::from(app.lang.pick(
             "  (Stored ONLY in local 0600 labels.tsv — never written to ciphertexts)",
@@ -374,7 +384,7 @@ fn render_set_key_label_modal(frame: &mut Frame, app: &TuiApp, display_name: &st
         )),
         Line::from(""),
         Line::from(Span::styled(
-            format!("  > {}_", app.label_input_buf),
+            format!("  > {}_", sanitize_for_terminal(&app.label_input_buf)),
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
@@ -398,6 +408,7 @@ fn render_set_key_label_modal(frame: &mut Frame, app: &TuiApp, display_name: &st
 fn render_export_key_bundle_modal(
     frame: &mut Frame,
     app: &TuiApp,
+    fingerprint: &str,
     display_name: &str,
     output_path: &str,
     force: bool,
@@ -406,22 +417,23 @@ fn render_export_key_bundle_modal(
     let area = centered_rect_min(74, 62, 66, 15, frame.area());
     frame.render_widget(Clear, area);
     let pw_mask = "*".repeat(app.password_buf.chars().count());
+    let default_name = default_bundle_output_path(fingerprint);
     let path_display = if output_path.is_empty() {
-        app.lang
-            .pick("<default: ./<label|fp>.bundle.asc>", "<默认: 当前目录 <别名|指纹>.bundle.asc>")
+        match app.lang {
+            UiLang::En => format!("<default: ./{}>", default_name.display()),
+            UiLang::Zh => format!("<默认: ./{}>", default_name.display()),
+        }
     } else {
-        output_path
+        sanitize_for_terminal(output_path)
     };
+    let safe_disp = sanitize_for_terminal(display_name);
     let mut lines = vec![
         Line::from(match app.lang {
             UiLang::En => {
-                format!("  Export Ed25519 self-signed public key bundle for {}:", display_name)
+                format!("  Export Ed25519 self-signed public key bundle for {}:", safe_disp)
             }
             UiLang::Zh => {
-                format!(
-                    "  导出 {} 的 Ed25519 自签名合并公钥包（含双公钥，不含私钥）：",
-                    display_name
-                )
+                format!("  导出 {} 的 Ed25519 自签名合并公钥包（含双公钥，不含私钥）：", safe_disp)
             }
         }),
         Line::from(app.lang.pick(
@@ -466,8 +478,8 @@ fn render_export_key_bundle_modal(
                 "  {} {}",
                 if focus_field == 3 { "▶" } else { " " },
                 app.lang.pick(
-                    "[ 📤 Sign & Export Public Key Bundle (.bundle.asc) ]",
-                    "[ 📤 签名并导出合并公钥包 (.bundle.asc) ]",
+                    "[ 📤 Sign & Export Public Key Bundle (.asc) ]",
+                    "[ 📤 签名并导出合并公钥包 (.asc) ]",
                 ),
             ),
             focus_style(focus_field, 3),
@@ -495,20 +507,24 @@ fn render_import_key_bundle_modal(
     let area = centered_rect_min(74, 62, 66, 15, frame.area());
     frame.render_widget(Clear, area);
     let path_display = if bundle_path.is_empty() {
-        app.lang.pick(
-            "<type path or press Ctrl+O to browse .bundle.asc>",
-            "<输入路径或按 Ctrl+O 浏览 .bundle.asc>",
-        )
+        app.lang
+            .pick(
+                "<type path or press Ctrl+O: yacrypt_pubkey_*.asc>",
+                "<输入路径或按 Ctrl+O 浏览 yacrypt_pubkey_*.asc>",
+            )
+            .to_string()
     } else {
-        bundle_path
+        sanitize_for_terminal(bundle_path)
     };
     let label_display = if label.is_empty() {
-        app.lang.pick(
-            "<optional local alias in 0600 labels.tsv>",
-            "<可选本机别名，仅存 0600 labels.tsv>",
-        )
+        app.lang
+            .pick(
+                "<optional local alias in 0600 labels.tsv>",
+                "<可选本机别名，仅存 0600 labels.tsv>",
+            )
+            .to_string()
     } else {
-        label
+        sanitize_for_terminal(label)
     };
     let mut lines = vec![
         Line::from(app.lang.pick(
@@ -607,7 +623,7 @@ fn render_generated_password_modal(
             format!(
                 "{} {}",
                 app.lang.pick("✅ Encrypted Output:", "✅ 加密完成，输出文件:"),
-                enc_file.display()
+                sanitize_for_terminal(&enc_file.display().to_string())
             ),
             Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
         )));
@@ -752,13 +768,13 @@ fn push_summary_companion_line(
         (CompanionInstrStatus::Written(p), UiLang::En) => {
             lines.push(Line::from(format!(
                 "  Companion Guide:    {} (filename-only note)",
-                p.display()
+                sanitize_for_terminal(&p.display().to_string())
             )));
         }
         (CompanionInstrStatus::Written(p), UiLang::Zh) => {
             lines.push(Line::from(format!(
                 "  伴随解密指引：      {}（仅文件名参考，不含密码）",
-                p.display()
+                sanitize_for_terminal(&p.display().to_string())
             )));
         }
         (CompanionInstrStatus::Skipped, UiLang::En) => {
@@ -770,15 +786,17 @@ fn push_summary_companion_line(
         (CompanionInstrStatus::NotWritten { path, reason }, UiLang::En) => {
             lines.push(Line::from(format!(
                 "  Companion Guide:    Not written ({}: {})",
-                path.display(),
-                reason.as_deref().unwrap_or("already exists; not overwritten")
+                sanitize_for_terminal(&path.display().to_string()),
+                sanitize_for_terminal(
+                    reason.as_deref().unwrap_or("already exists; not overwritten")
+                )
             )));
         }
         (CompanionInstrStatus::NotWritten { path, reason }, UiLang::Zh) => {
             lines.push(Line::from(format!(
                 "  伴随解密指引：      未写入 ({}：{})",
-                path.display(),
-                reason.as_deref().unwrap_or("已存在未覆盖")
+                sanitize_for_terminal(&path.display().to_string()),
+                sanitize_for_terminal(reason.as_deref().unwrap_or("已存在未覆盖"))
             )));
         }
         (CompanionInstrStatus::None, _) => {}
@@ -869,7 +887,11 @@ fn render_operation_summary_modal(
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            format!("  {} {}", app.lang.pick("Output:", "产物："), output_path.display()),
+            format!(
+                "  {} {}",
+                app.lang.pick("Output:", "产物："),
+                sanitize_for_terminal(&output_path.display().to_string())
+            ),
             Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
         )),
     ];
@@ -1085,6 +1107,8 @@ fn build_file_browser_items(
             let cursor = if is_sel { "▶ " } else { "  " };
             let icon = if entry.is_parent {
                 "⬆️ "
+            } else if entry.is_symlink {
+                "🔗 "
             } else if entry.is_dir {
                 "📁 "
             } else if entry.name.ends_with(".pubenc") {
@@ -1095,9 +1119,17 @@ fn build_file_browser_items(
                 "📄 "
             };
             let suffix = if entry.is_dir && !entry.is_parent {
-                "/".to_string()
+                if entry.is_symlink {
+                    "/  (symlink)".to_string()
+                } else {
+                    "/".to_string()
+                }
             } else if !entry.is_dir {
-                format!("  ({})", format_bytes(entry.size))
+                if entry.is_symlink {
+                    format!("  ({}, symlink)", format_bytes(entry.size))
+                } else {
+                    format!("  ({})", format_bytes(entry.size))
+                }
             } else {
                 String::new()
             };

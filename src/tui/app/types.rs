@@ -63,6 +63,7 @@ pub struct FileBrowserEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_parent: bool,
+    pub is_symlink: bool,
     pub size: u64,
 }
 
