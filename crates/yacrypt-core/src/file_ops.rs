@@ -77,8 +77,21 @@ fn reject_ed25519_pubkey_passed_as_x25519(
             )));
         }
 
-        let default_ks = resolve_keystore_dir(keystore_dir);
-        for dir_to_check in [keystore_dir, Some(default_ks.as_path())].into_iter().flatten() {
+        let default_ks = resolve_keystore_dir(None);
+        let mut dirs_to_check: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ks) = keystore_dir {
+            dirs_to_check.push(ks);
+        }
+        let default_same = dirs_to_check.iter().any(|d| {
+            *d == default_ks.as_path()
+                || d.canonicalize()
+                    .ok()
+                    .is_some_and(|c| default_ks.canonicalize().ok().is_some_and(|dc| c == dc))
+        });
+        if !default_same {
+            dirs_to_check.push(default_ks.as_path());
+        }
+        for dir_to_check in dirs_to_check {
             if let Ok(entries) = scan_keystore(dir_to_check) {
                 if let Some(entry) = entries.into_iter().find(|e| e.fingerprint == self_fp) {
                     let hint = entry.x25519_pub_path.unwrap_or_else(|| {
@@ -158,6 +171,19 @@ pub fn encrypt_file_with_key(
     encrypt_file_with_key_in_dir(input, public_key_path, output, signing_key, force, None)
 }
 
+/// 将 `Zeroizing<Vec<u8>>` 安全扩容到至少 `min_cap`：分配新缓冲拷贝后立即释放并清零旧堆块，
+/// 避免并发文件增长触发标准 `Vec` 重分配导致旧明文堆块未经清零即归还分配器。
+fn grow_zeroizing_vec(buf: &mut Zeroizing<Vec<u8>>, min_cap: usize) {
+    if min_cap <= buf.capacity() {
+        return;
+    }
+    let new_cap = min_cap.max(buf.capacity().saturating_mul(2));
+    let mut next = Zeroizing::new(Vec::with_capacity(new_cap));
+    next.extend_from_slice(buf.as_slice());
+    let old = std::mem::replace(buf, next);
+    drop(old);
+}
+
 /// 直接将输入文件读入预留了内层头部与 16 字节 Poly1305 标签空间的单份 `Zeroizing<Vec<u8>>` 缓冲，
 /// 并原地追加随机混淆填充（Padmé + 随机抖动），使整个加解密过程仅保留 ~1× 大缓冲。
 fn read_and_pad_into_single_buffer(
@@ -176,7 +202,21 @@ fn read_and_pad_into_single_buffer(
 
     let mut buf = Zeroizing::new(Vec::with_capacity(initial_cap));
     buf.resize(header_len, 0u8);
-    f.take(MAX_IN_MEMORY_FILE_BYTES + 1).read_to_end(&mut buf)?;
+
+    let mut reader = f.take(MAX_IN_MEMORY_FILE_BYTES.saturating_add(1));
+    let mut chunk = Zeroizing::new([0u8; 64 * 1024]);
+    loop {
+        let n = reader.read(&mut *chunk)?;
+        if n == 0 {
+            break;
+        }
+        let needed = buf
+            .len()
+            .checked_add(n)
+            .ok_or_else(|| CryptError::Format("plaintext length overflow".into()))?;
+        grow_zeroizing_vec(&mut buf, needed);
+        buf.extend_from_slice(&chunk[..n]);
+    }
 
     let actual_pt_len = buf.len() - header_len;
     if actual_pt_len as u64 > MAX_IN_MEMORY_FILE_BYTES {
@@ -197,10 +237,7 @@ fn read_and_pad_into_single_buffer(
         let needed_cap = recomputed
             .checked_add(16)
             .ok_or_else(|| CryptError::Format("padded payload length overflow".into()))?;
-        if needed_cap > buf.capacity() {
-            let cur_len = buf.len();
-            buf.reserve(needed_cap - cur_len);
-        }
+        grow_zeroizing_vec(&mut buf, needed_cap);
         recomputed
     };
 
@@ -267,13 +304,13 @@ pub fn encrypt_file_with_key_in_dir(
             &pub_bytes_array,
             &payload_buf[inner_header_len..inner_header_len + pt_len],
         );
-        let sig = sk.sign(&*transcript);
+        let sig_bytes = Zeroizing::new(sk.sign(&*transcript).to_bytes());
         let vk = sk.verifying_key();
         payload_buf[idx] = PUBENC_FLAG_HAS_SIGNATURE;
         idx += 1;
         payload_buf[idx..idx + 32].copy_from_slice(&vk.to_bytes());
         idx += 32;
-        payload_buf[idx..idx + 64].copy_from_slice(&sig.to_bytes());
+        payload_buf[idx..idx + 64].copy_from_slice(&*sig_bytes);
         idx += 64;
     } else {
         payload_buf[idx] = 0x00;

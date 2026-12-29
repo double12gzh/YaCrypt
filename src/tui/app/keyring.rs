@@ -5,6 +5,7 @@ use yacrypt_core::{
     constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH},
     keystore::scan_keystore,
     password::generate_strong_password,
+    workflow::preflight_expect_key_backup_type,
 };
 
 impl TuiApp {
@@ -209,7 +210,9 @@ impl TuiApp {
                 }
                 Some('p') => {
                     if let Some(entry) = self.keyring.get(self.selected_key_idx).cloned() {
-                        if entry.ed25519_enc_path.is_none() || entry.x25519_enc_path.is_none() {
+                        let (Some(ref ed_enc), Some(ref x_enc)) =
+                            (&entry.ed25519_enc_path, &entry.x25519_enc_path)
+                        else {
                             let disp = entry.display_name();
                             let msg = match self.lang {
                                 UiLang::En => format!(
@@ -222,16 +225,31 @@ impl TuiApp {
                                 ),
                             };
                             self.set_status(StatusKind::Error, msg);
-                        } else {
-                            self.clear_secret_buffers();
-                            self.modal_error = None;
-                            let disp = entry.display_name();
-                            self.modal = ModalState::ChangeKeyPassword {
-                                fingerprint: entry.fingerprint,
-                                display_name: disp,
-                                focus_field: 0,
-                            };
+                            return;
+                        };
+                        if let Err(e) = preflight_expect_key_backup_type(
+                            ed_enc,
+                            "ed25519",
+                            "Ed25519 signing key",
+                        )
+                        .and_then(|()| {
+                            preflight_expect_key_backup_type(
+                                x_enc,
+                                "x25519",
+                                "X25519 decryption key",
+                            )
+                        }) {
+                            self.set_status(StatusKind::Error, format!("❌ {}", e));
+                            return;
                         }
+                        self.clear_secret_buffers();
+                        self.modal_error = None;
+                        let disp = entry.display_name();
+                        self.modal = ModalState::ChangeKeyPassword {
+                            fingerprint: entry.fingerprint,
+                            display_name: disp,
+                            focus_field: 0,
+                        };
                     } else {
                         let msg = self.lang.pick(
                             "No keypair selected to rotate password.",
@@ -253,10 +271,9 @@ impl TuiApp {
             self.set_status(StatusKind::Warning, msg);
             return;
         };
-        if entry.ed25519_enc_path.is_none()
-            || entry.ed25519_pub_path.is_none()
-            || entry.x25519_pub_path.is_none()
-        {
+        let (Some(ref ed_enc), Some(_), Some(_)) =
+            (&entry.ed25519_enc_path, &entry.ed25519_pub_path, &entry.x25519_pub_path)
+        else {
             let disp = entry.display_name();
             let msg = match self.lang {
                 UiLang::En => format!(
@@ -269,6 +286,10 @@ impl TuiApp {
                 ),
             };
             self.set_status(StatusKind::Error, msg);
+            return;
+        };
+        if let Err(e) = preflight_expect_key_backup_type(ed_enc, "ed25519", "Ed25519 signing key") {
+            self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }
         self.clear_secret_buffers();

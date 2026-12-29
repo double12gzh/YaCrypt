@@ -224,6 +224,10 @@ class Evolution:
                 save('reviewed',review_run=review['id'],verdict=review['review']['verdict'])
                 require(review['review']['verdict']=='PASS','Independent review did not pass; automatic retry disabled')
                 return self.complete(state,directory,save,gate)
+            except KeyboardInterrupt:
+                save('failed',failure_class=failure_class(state['state']),error='KeyboardInterrupt: interrupted',finished=time.time())
+                if integration.exists():self.writeback(integration,state,False)
+                raise
             except Exception as exc:
                 save('failed',failure_class=failure_class(state['state']),error=type(exc).__name__+': '+str(exc),finished=time.time())
                 if integration.exists():self.writeback(integration,state,False)
@@ -322,6 +326,9 @@ class Evolution:
                     save('reviewed',review_run=review['id'],verdict=review['review']['verdict'])
                     require(review['review']['verdict']=='PASS','Explicit recheck did not pass')
                 return self.complete(state,directory,save,gate)
+            except KeyboardInterrupt:
+                save('failed',failure_class=failure_class(state['state']),error='KeyboardInterrupt: interrupted',finished=time.time())
+                raise
             except Exception as exc:
                 save('failed',failure_class=failure_class(state['state']),error=type(exc).__name__+': '+str(exc),finished=time.time())
                 return state
@@ -370,6 +377,7 @@ def coauthor(model):
     key=model_key(model)
     for prefix,name,email in [
         ('gpt','GPT','noreply@openai.com'),
+        ('codex','GPT','noreply@openai.com'),
         ('o1','GPT','noreply@openai.com'),
         ('o3','GPT','noreply@openai.com'),
         ('o4','GPT','noreply@openai.com'),

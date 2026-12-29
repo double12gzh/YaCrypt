@@ -383,7 +383,10 @@ impl TuiApp {
                     self.update_decrypt_inspection();
                 }
                 1 => self.dec_output_path.extend(filtered),
-                3 => self.dec_signer_arg.extend(filtered),
+                3 => {
+                    self.dec_signer_choice = 0;
+                    self.dec_signer_arg.extend(filtered);
+                }
                 _ => {}
             },
             ActiveTab::Keyring | ActiveTab::Password => {}

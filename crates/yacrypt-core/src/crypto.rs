@@ -730,12 +730,13 @@ pub fn build_pubenc_v2_sig_transcript(
     recipient_pub: &[u8; 32],
     plaintext: &[u8],
 ) -> Zeroizing<[u8; 114]> {
-    let digest = Sha256::digest(plaintext);
+    let mut digest = Sha256::digest(plaintext);
     let mut out = Zeroizing::new([0u8; 114]);
     out[..18].copy_from_slice(b"yacrypt-scfv2-sig:");
     out[18..50].copy_from_slice(ephemeral_pub);
     out[50..82].copy_from_slice(recipient_pub);
-    out[82..114].copy_from_slice(&digest);
+    out[82..114].copy_from_slice(digest.as_slice());
+    digest.as_mut_slice().zeroize();
     out
 }
 

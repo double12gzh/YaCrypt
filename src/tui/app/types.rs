@@ -214,12 +214,16 @@ pub(super) fn pop_secret_char(buf: &mut Zeroizing<String>) {
     let Some(last_ch) = buf.chars().next_back() else {
         return;
     };
-    let ch_len = last_ch.len_utf8();
-    let new_len = buf.len() - ch_len;
-    buf.truncate(new_len);
-    for _ in 0..ch_len {
-        buf.push('\0');
+    let new_len = buf.len() - last_ch.len_utf8();
+    let mut bytes = std::mem::take(&mut **buf).into_bytes();
+    bytes[new_len..].zeroize();
+    bytes.truncate(new_len);
+    match String::from_utf8(bytes) {
+        Ok(s) => **buf = s,
+        Err(e) => {
+            let mut raw = e.into_bytes();
+            raw.zeroize();
+            reset_secret_buffer(buf);
+        }
     }
-    std::hint::black_box(buf.as_bytes());
-    buf.truncate(new_len);
 }

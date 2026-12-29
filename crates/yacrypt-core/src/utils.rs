@@ -64,13 +64,39 @@ pub fn write_file_strict_with_options(path: &Path, data: &[u8], force: bool) -> 
     write_file_slices_strict_with_options(path, &[data], force)
 }
 
-/// 以严格权限分段顺序写入文件（0o600），避免在打包容器头与大密文体时额外拷贝整块密文内存
+/// 以严格权限分段顺序写入文件（0o600），避免在打包容器头与大密文体时额外拷贝整块密文内存。
+/// 对新建文件（`force = false` 及 `force = true` 且目标尚不存在的场景）绑定 RAII 清理守卫，
+/// 若权限设置、写入或 `sync_all` 中途失败（如 `ENOSPC`），自动删除半截文件。
 pub fn write_file_slices_strict_with_options(
     path: &Path,
     slices: &[&[u8]],
     force: bool,
 ) -> io::Result<()> {
+    write_file_slices_with_writer(path, force, |f| {
+        for chunk in slices {
+            f.write_all(chunk)?;
+        }
+        f.sync_all()
+    })
+}
+
+fn write_file_slices_with_writer<W>(path: &Path, force: bool, write_fn: W) -> io::Result<()>
+where
+    W: FnOnce(&mut fs::File) -> io::Result<()>,
+{
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    struct NewFileCleanupGuard<'a> {
+        path: &'a Path,
+        armed: bool,
+    }
+    impl Drop for NewFileCleanupGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
 
     if let Ok(meta) = fs::symlink_metadata(path) {
         let ft = meta.file_type();
@@ -98,17 +124,27 @@ pub fn write_file_slices_strict_with_options(
         }
     }
 
-    let mut opts = fs::OpenOptions::new();
     // O_NOFOLLOW 阻断符号链接；O_NONBLOCK 保证万一检查与 open 之间路径被替换为 FIFO，
     // open 也不会永久阻塞，随后还会基于已打开的 fd 复核文件类型与硬链接数。
-    opts.write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    if force {
-        opts.create(true);
-    } else {
-        opts.create_new(true);
-    }
+    // 优先尝试 create_new(true)，明确区分“本轮新建”（出错必须删除半截文件）与“覆盖既有普通文件”。
+    let mut create_opts = fs::OpenOptions::new();
+    create_opts
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
 
-    let mut f = opts.open(path)?;
+    let (mut guard, mut f, overwriting_existing) = match create_opts.open(path) {
+        Ok(file) => (NewFileCleanupGuard { path, armed: true }, file, false),
+        Err(e) if force && e.kind() == io::ErrorKind::AlreadyExists => {
+            let mut open_opts = fs::OpenOptions::new();
+            open_opts.write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let file = open_opts.open(path)?;
+            (NewFileCleanupGuard { path, armed: false }, file, true)
+        }
+        Err(e) => return Err(e),
+    };
+
     let fd_meta = f.metadata()?;
     if !fd_meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -116,7 +152,7 @@ pub fn write_file_slices_strict_with_options(
             format!("Refusing to write to non-regular file: {}", path.display()),
         ));
     }
-    if force && fd_meta.nlink() > 1 {
+    if overwriting_existing && fd_meta.nlink() > 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -128,14 +164,12 @@ pub fn write_file_slices_strict_with_options(
     }
     // 对已打开的文件描述符显式执行 fchmod(0o600)，确保覆盖既有 0644 文件时权限也被收紧为 0600
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    if force {
+    if overwriting_existing {
         // 权限收紧之后再截断，避免旧内容与新内容在错误权限下的混写窗口
         f.set_len(0)?;
     }
-    for chunk in slices {
-        f.write_all(chunk)?;
-    }
-    f.sync_all()?; // 确保数据写入磁盘
+    write_fn(&mut f)?;
+    guard.armed = false;
     Ok(())
 }
 
@@ -220,25 +254,49 @@ pub fn write_file_atomic_strict_with_options(
         fs::rename(&tmp_path, path)?;
         guard.armed = false;
     } else {
-        // POSIX link(2) 提供内核级原子非覆盖发布语义，彻底消除检查后 rename 的并发覆写 TOCTOU 窗口
-        fs::hard_link(&tmp_path, path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                io::Error::new(
+        // POSIX link(2) 提供内核级原子非覆盖发布语义，彻底消除检查后 rename 的并发覆写 TOCTOU 窗口；
+        // 若目标位于不支持硬链接的文件系统（如 exFAT/FAT32/部分 FUSE 或 SMB，返回 EOPNOTSUPP/ENOTSUP/ENOSYS，
+        // 或在目标尚不存在时返回 EPERM），则回退至 O_CREAT|O_EXCL|O_NOFOLLOW 安全独占创建并清理临时文件。
+        match fs::hard_link(&tmp_path, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp_path);
+                guard.armed = false;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("Output file already exists: {}", path.display()),
-                )
-            } else {
-                e
+                ));
             }
-        })?;
-        let _ = fs::remove_file(&tmp_path);
-        guard.armed = false;
+            Err(e) if is_hardlink_unsupported_error(&e, path) => {
+                write_file_slices_strict_with_options(path, &[data], false)?;
+                let _ = fs::remove_file(&tmp_path);
+                guard.armed = false;
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     if let Ok(dir_fd) = fs::File::open(parent) {
         let _ = dir_fd.sync_all();
     }
     Ok(())
+}
+
+fn is_hardlink_unsupported_error(err: &io::Error, target: &Path) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    match err.raw_os_error() {
+        Some(code) if code == libc::EOPNOTSUPP || code == libc::ENOTSUP || code == libc::ENOSYS => {
+            true
+        }
+        // Linux/macOS 的 FAT32 / exFAT / 部分 SMB 挂载对 link(2) 返回 EPERM；仅当目标确不存在时回退
+        Some(code) if code == libc::EPERM => {
+            fs::symlink_metadata(target).is_err_and(|m| m.kind() == io::ErrorKind::NotFound)
+        }
+        _ => false,
+    }
 }
 
 /// 以非阻塞方式打开待读取的普通文件（允许指向普通文件的符号链接，立即拒绝目录、FIFO 命名管道、设备节点与套接字）
@@ -282,7 +340,7 @@ pub fn read_regular_bytes_bounded(
         )));
     }
     let mut buf = Vec::with_capacity(len as usize);
-    f.take(max_bytes + 1).read_to_end(&mut buf)?;
+    f.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
         return Err(CryptError::Format(format!(
             "File '{}' exceeds maximum allowed size ({} bytes)",
@@ -365,10 +423,17 @@ pub fn preflight_check_output_path_against(
                 )
                 .into());
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Output directory does not exist: {}", parent.display()),
+                )
+                .into());
+            }
             Err(e) => {
                 return Err(io::Error::new(
                     e.kind(),
-                    format!("Output directory does not exist: {}", parent.display()),
+                    format!("Cannot access output parent directory '{}': {}", parent.display(), e),
                 )
                 .into());
             }
@@ -965,6 +1030,72 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".yacrypt_tmp_"))
             .collect();
         assert!(leftover_tmps.is_empty(), "leftover temp files: {:?}", leftover_tmps);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_write_cleans_up_new_files_and_preflight_distinguishes_parent_errors() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_batch2_utils_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Partial write failure on newly created file MUST remove half-written artifact for both force=false and force=true
+        for force in [false, true] {
+            let target = dir.join(format!("partial_force_{}.bin", force));
+            let err = write_file_slices_with_writer(&target, force, |f| {
+                f.write_all(b"half-written-bytes")?;
+                Err(io::Error::other("simulated ENOSPC"))
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("simulated ENOSPC"));
+            assert!(
+                !target.exists(),
+                "half-written new file (force={}) must be cleaned up on write failure",
+                force
+            );
+        }
+
+        // 2. preflight_check_output_path distinguishes NotFound from PermissionDenied on parent directory
+        let missing_err = preflight_check_output_path(
+            None,
+            &dir.join("really_missing_dir").join("out.pubenc"),
+            false,
+        )
+        .unwrap_err();
+        assert!(missing_err.to_string().contains("Output directory does not exist"));
+
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            let sealed_parent = dir.join("sealed_parent");
+            let nested = sealed_parent.join("inner");
+            fs::create_dir_all(&nested).unwrap();
+            fs::set_permissions(&sealed_parent, fs::Permissions::from_mode(0o000)).unwrap();
+            let perm_err =
+                preflight_check_output_path(None, &nested.join("out.pubenc"), false).unwrap_err();
+            fs::set_permissions(&sealed_parent, fs::Permissions::from_mode(0o700)).unwrap();
+            let msg = perm_err.to_string();
+            assert!(
+                msg.contains("Cannot access output parent directory")
+                    && !msg.contains("does not exist"),
+                "permission error must not misreport 'does not exist', got: {}",
+                msg
+            );
+        }
+
+        // 3. Hard-link fallback classification: EOPNOTSUPP always triggers fallback; EPERM only when target absent
+        let absent = dir.join("absent.asc");
+        let existing = dir.join("existing.asc");
+        fs::write(&existing, b"keep").unwrap();
+        assert!(is_hardlink_unsupported_error(
+            &io::Error::from_raw_os_error(libc::EOPNOTSUPP),
+            &absent
+        ));
+        assert!(is_hardlink_unsupported_error(&io::Error::from_raw_os_error(libc::EPERM), &absent));
+        assert!(!is_hardlink_unsupported_error(
+            &io::Error::from_raw_os_error(libc::EPERM),
+            &existing
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

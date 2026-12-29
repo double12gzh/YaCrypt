@@ -10,7 +10,7 @@ from agentctl import git, require
 from agy_runner import worktree_digest
 
 BACKLOG_KIND = 'approved_backlog'
-SAFE_SOURCE = {'src/cli.rs', 'src/tui/app.rs', 'src/tui/ui.rs', 'docs/subsystems/interfaces.md'}
+SAFE_SOURCE = {'src/cli.rs', 'src/tui/mod.rs', 'src/tui/i18n.rs', 'docs/subsystems/interfaces.md'}
 PROTECTED_REDLINE_TESTS = {'tests/security_invariants.rs'}
 
 

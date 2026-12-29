@@ -12,8 +12,8 @@ use yacrypt_core::{
         preflight_check_output_path, preflight_check_output_path_against,
     },
     workflow::{
-        inspect_file, resolve_signer_fingerprint_and_path_in_dir, verify_signer_pubkey_file,
-        InspectedFile,
+        inspect_file, preflight_expect_key_backup_type, resolve_signer_fingerprint_and_path_in_dir,
+        verify_signer_pubkey_file, InspectedFile,
     },
 };
 
@@ -70,7 +70,10 @@ impl TuiApp {
                     self.update_decrypt_inspection();
                 }
                 1 => self.dec_output_path.clear(),
-                _ => self.dec_signer_arg.clear(),
+                _ => {
+                    self.dec_signer_arg.clear();
+                    self.dec_signer_choice = 0;
+                }
             }
             return;
         }
@@ -85,6 +88,7 @@ impl TuiApp {
                 }
                 _ => {
                     self.dec_signer_arg.pop();
+                    self.dec_signer_choice = 0;
                 }
             }
             return;
@@ -96,7 +100,10 @@ impl TuiApp {
                     self.update_decrypt_inspection();
                 }
                 1 => self.dec_output_path.push(c),
-                _ => self.dec_signer_arg.push(c),
+                _ => {
+                    self.dec_signer_choice = 0;
+                    self.dec_signer_arg.push(c);
+                }
             }
         }
     }
@@ -315,6 +322,10 @@ impl TuiApp {
             );
             return;
         };
+        if let Err(e) = preflight_expect_key_backup_type(x_enc, "x25519", "X25519 decryption key") {
+            self.set_status(StatusKind::Error, format!("❌ {}", e));
+            return;
+        }
 
         let planned_out = if self.dec_output_path.trim().is_empty() {
             default_decrypt_output_path(path, "pubenc")

@@ -30,7 +30,7 @@ use yacrypt_core::{
     },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
-        encrypt_workflow_with_new_keys_opts, inspect_file,
+        encrypt_workflow_with_new_keys_opts, inspect_file, preflight_expect_key_backup_type,
         resolve_signer_fingerprint_and_path_in_dir, InspectedFile,
     },
 };
@@ -278,57 +278,8 @@ pub fn prompt_password_confirm(prompt: &str) -> Option<Zeroizing<String>> {
     }
 }
 
-/// 在提示口令前免密校验私钥备份文件头，确保其为指定密钥角色的 SGPGv1 私钥备份（`ed25519` 或 `x25519`）
 fn safe_path(path: &Path) -> String {
     sanitize_for_terminal(&path.display().to_string())
-}
-
-fn preflight_expect_key_backup_type(
-    path: &Path,
-    expected_type: &str,
-    role_desc: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    preflight_check_input_file_bounded(
-        path,
-        MAX_KEY_BACKUP_BYTES,
-        &format!("{} file not found", role_desc),
-    )?;
-    match inspect_file(path)? {
-        InspectedFile::Sgpg(s) if s.format_version == 1 => match s.blob_type.as_deref() {
-            Some(actual) if actual == expected_type => Ok(()),
-            Some(other) => Err(format!(
-                "Invalid {} '{}': expected SGPGv1 key backup with type={}, got type={}",
-                role_desc,
-                safe_path(path),
-                expected_type,
-                sanitize_for_terminal(other)
-            )
-            .into()),
-            None => Err(format!(
-                "Invalid {} '{}': missing key type={} in SGPGv1 AAD",
-                role_desc,
-                safe_path(path),
-                expected_type
-            )
-            .into()),
-        },
-        InspectedFile::Sgpg(s) => Err(format!(
-            "'{}' is an SGPGv{} symmetric data container, not an encrypted {} backup (expected SGPGv1 type={})",
-            safe_path(path),
-            s.format_version,
-            role_desc,
-            expected_type
-        )
-        .into()),
-        InspectedFile::Pubenc(p) => Err(format!(
-            "'{}' is a public-key encrypted data file (SCFv{} / .pubenc), not an encrypted {} backup (expected SGPGv1 type={})",
-            safe_path(path),
-            p.format_version,
-            role_desc,
-            expected_type
-        )
-        .into()),
-    }
 }
 
 /// 交互式询问是否自动生成备份口令（默认高熵自动生成），否则读取用户确认口令

@@ -271,6 +271,45 @@ pub fn inspect_file(path: &Path) -> Result<InspectedFile, CryptError> {
     }
 }
 
+/// 免密前置校验私钥备份文件头，确保其为指定密钥角色（`ed25519` 或 `x25519`）的 `SGPGv1` 私钥备份，
+/// 供 CLI 与 TUI 在弹出口令提示和 Argon2id 派生之前共享同一防呆与域分离校验。
+pub fn preflight_expect_key_backup_type(
+    path: &Path,
+    expected_type: &str,
+    role_desc: &str,
+) -> Result<(), CryptError> {
+    preflight_check_input_file_bounded(
+        path,
+        MAX_KEY_BACKUP_BYTES,
+        &format!("{} file not found", role_desc),
+    )?;
+    let safe_p = sanitize_for_terminal(&path.display().to_string());
+    match inspect_file(path)? {
+        InspectedFile::Sgpg(s) if s.format_version == 1 => match s.blob_type.as_deref() {
+            Some(actual) if actual == expected_type => Ok(()),
+            Some(other) => Err(CryptError::Key(format!(
+                "Invalid {} '{}': expected SGPGv1 key backup with type={}, got type={}",
+                role_desc,
+                safe_p,
+                expected_type,
+                sanitize_for_terminal(other)
+            ))),
+            None => Err(CryptError::Key(format!(
+                "Invalid {} '{}': missing key type={} in SGPGv1 AAD",
+                role_desc, safe_p, expected_type
+            ))),
+        },
+        InspectedFile::Sgpg(s) => Err(CryptError::Key(format!(
+            "'{}' is an SGPGv{} symmetric data container, not an encrypted {} backup (expected SGPGv1 type={})",
+            safe_p, s.format_version, role_desc, expected_type
+        ))),
+        InspectedFile::Pubenc(p) => Err(CryptError::Key(format!(
+            "'{}' is a public-key encrypted data file (SCFv{} / .pubenc), not an encrypted {} backup (expected SGPGv1 type={})",
+            safe_p, p.format_version, role_desc, expected_type
+        ))),
+    }
+}
+
 fn display_file_name_only(path: &Path, fallback: &str) -> String {
     path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| fallback.into())
 }
@@ -528,8 +567,17 @@ fn reject_x25519_pubkey_passed_as_signer(
             }
         }
 
-        // 比对同目录或本地 keystore 中的 x25519_public_*.asc，拦截重命名后的 X25519 公钥
-        for dir_to_check in [Some(parent_dir), Some(keystore_dir)].into_iter().flatten() {
+        // 比对同目录与本地 keystore 中的 x25519_public_*.asc（同目录去重），拦截重命名后的 X25519 公钥
+        let mut dirs_to_check: Vec<&Path> = vec![parent_dir];
+        let same_dir = parent_dir == keystore_dir
+            || parent_dir
+                .canonicalize()
+                .ok()
+                .is_some_and(|p| keystore_dir.canonicalize().ok().is_some_and(|k| p == k));
+        if !same_dir {
+            dirs_to_check.push(keystore_dir);
+        }
+        for dir_to_check in dirs_to_check {
             if let Ok(entries) = scan_keystore(dir_to_check) {
                 for entry in entries {
                     if let Some(ref x_path) = entry.x25519_pub_path {

@@ -1264,3 +1264,175 @@ fn batch1_symlink_browser_guard_expected_signer_pubkey_check_paste_sanitization_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[allow(clippy::cognitive_complexity)]
+fn batch2_tui_key_type_preflight_modal_focus_duplicate_label_and_signer_clear() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_batch2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ks_dir = dir.join("keystore");
+    let pw = "batch2-tui-pass-1234";
+    let keys =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&ks_dir, Some(pw), Some("own"))
+            .unwrap();
+
+    let mut app = TuiApp::new(ks_dir.clone());
+
+    // 1. NewKeypair preflights duplicate label BEFORE closing modal (focus stays on field 3)
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.label_input_buf = "OWN".into(); // case-insensitive duplicate of "own"
+    app.modal = ModalState::NewKeypair { for_encrypt: false, auto_generate: true, focus_field: 4 };
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(app.modal, ModalState::NewKeypair { focus_field: 3, .. }),
+        "duplicate label must keep NewKeypair modal open at field 3, got {:?}",
+        app.modal
+    );
+    assert!(app.modal_error.as_deref().is_some_and(|e| e.contains("already assigned")));
+    assert_eq!(app.label_input_buf, "OWN");
+    app.modal = ModalState::None;
+
+    // 2. ExportKeyBundle output path conflict (AlreadyExists) focuses field 0 (Output Path), not password field 1
+    let existing_out = dir.join("already_exists.asc");
+    std::fs::write(&existing_out, b"do not clobber").unwrap();
+    app.switch_tab(ActiveTab::Keyring);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::ExportKeyBundle { .. }));
+    app.modal = ModalState::ExportKeyBundle {
+        fingerprint: keys.fingerprint.clone(),
+        display_name: "own".into(),
+        output_path: existing_out.to_string_lossy().to_string(),
+        force: false,
+        focus_field: 3,
+    };
+    app.password_buf = Zeroizing::new(pw.into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(app.modal, ModalState::ExportKeyBundle { focus_field: 0, .. }),
+        "output conflict on ExportKeyBundle must focus field 0, got {:?}",
+        app.modal
+    );
+
+    // Export a real bundle to test ImportKeyBundle error focus routing
+    let valid_bundle = dir.join("own_bundle.asc");
+    yacrypt_core::keystore::export_public_key_bundle(
+        &ks_dir,
+        &keys.fingerprint,
+        pw,
+        Some(&valid_bundle),
+        false,
+    )
+    .unwrap();
+
+    // 3. ImportKeyBundle routes label error -> field 1, AlreadyExists -> field 2, bad file -> field 0
+    let bob_ks = dir.join("bob_ks");
+    let mut bob = TuiApp::new(bob_ks.clone());
+    bob.modal = ModalState::ImportKeyBundle {
+        bundle_path: valid_bundle.to_string_lossy().to_string(),
+        label: "bad/label".into(),
+        force: false,
+        focus_field: 3,
+    };
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(bob.modal, ModalState::ImportKeyBundle { focus_field: 1, .. }),
+        "invalid label must focus field 1, got {:?}",
+        bob.modal
+    );
+
+    // First import succeeds; re-importing without force hits AlreadyExists -> focus field 2 (Overwrite)
+    bob.modal = ModalState::ImportKeyBundle {
+        bundle_path: valid_bundle.to_string_lossy().to_string(),
+        label: "alice".into(),
+        force: false,
+        focus_field: 3,
+    };
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(bob.modal, ModalState::None);
+
+    bob.modal = ModalState::ImportKeyBundle {
+        bundle_path: valid_bundle.to_string_lossy().to_string(),
+        label: String::new(),
+        force: false,
+        focus_field: 3,
+    };
+    bob.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(bob.modal, ModalState::ImportKeyBundle { focus_field: 2, .. }),
+        "AlreadyExists on ImportKeyBundle must focus field 2 (Overwrite), got {:?}",
+        bob.modal
+    );
+
+    // 4. Clearing dec_signer_arg in Decrypt edit mode resets dec_signer_choice to 0 instead of falling back
+    app.modal = ModalState::None;
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_focus = 3;
+    app.dec_signer_choice = 1;
+    app.dec_editing = true;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert_eq!(app.dec_signer_choice, 0);
+    assert!(app.dec_signer_arg.is_empty());
+
+    // 5. Key backup type preflight blocks swapped/corrupted private keys BEFORE opening password modals
+    let saved_ed = std::fs::read(&keys.enc_path).unwrap();
+    let saved_x = std::fs::read(&keys.x25519_enc_path).unwrap();
+    let plain = dir.join("doc.txt");
+    std::fs::write(&plain, b"preflight key type").unwrap();
+    let pubenc = yacrypt_core::file_ops::encrypt_file_with_key(
+        &plain,
+        &keys.x25519_pub_path,
+        None,
+        Some(&keys.signing_key),
+        false,
+    )
+    .unwrap();
+
+    // Swap ed25519 and x25519 backups on disk
+    std::fs::write(&keys.enc_path, &saved_x).unwrap();
+    std::fs::write(&keys.x25519_enc_path, &saved_ed).unwrap();
+
+    // Keyring 'p' and 'e' must refuse before opening modal
+    app.modal = ModalState::None;
+    app.switch_tab(ActiveTab::Keyring);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    // Encrypt with signing must refuse before opening PasswordPrompt
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = plain.to_string_lossy().to_string();
+    app.enc_output_path = dir.join("out_swapped.pubenc").to_string_lossy().to_string();
+    app.enc_sign_file = true;
+    app.trigger_encrypt_action();
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    // Decrypt must refuse before opening PasswordPrompt
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_input_path = pubenc.to_string_lossy().to_string();
+    app.dec_output_path = dir.join("dec_swapped.txt").to_string_lossy().to_string();
+    app.trigger_decrypt_action();
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.status_kind, StatusKind::Error);
+
+    // 6. execute_sign_and_encrypt closes PasswordPrompt on structural/key error (not password mismatch)
+    app.switch_tab(ActiveTab::Encrypt);
+    app.modal = ModalState::PasswordPrompt {
+        title: "Unlock".into(),
+        action: PasswordAction::SignAndEncrypt,
+    };
+    app.password_buf = Zeroizing::new(pw.into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.modal,
+        ModalState::None,
+        "structural key-type error in execute_sign_and_encrypt must close PasswordPrompt instead of retrying password"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -19,9 +19,9 @@ pub fn generate_strong_password(length: usize) -> Result<Zeroizing<String>, Cryp
     }
 
     let charset_len = PASSWORD_CHARSET.len();
-    let mut password = Vec::with_capacity(length);
+    let mut password = Zeroizing::new(Vec::with_capacity(length));
 
-    // 使用拒绝采样保证均匀分布，采样缓冲用 Zeroizing 自动清零
+    // 使用拒绝采样保证均匀分布，采样缓冲与口令缓冲均从构造起由 Zeroizing 托管自动清零
     let mut byte = Zeroizing::new([0u8; 1]);
     for _ in 0..length {
         loop {
@@ -35,7 +35,8 @@ pub fn generate_strong_password(length: usize) -> Result<Zeroizing<String>, Cryp
         }
     }
 
-    match String::from_utf8(password) {
+    let raw = std::mem::take(&mut *password);
+    match String::from_utf8(raw) {
         Ok(s) => Ok(Zeroizing::new(s)),
         Err(e) => {
             let mut bytes = e.into_bytes();

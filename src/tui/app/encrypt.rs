@@ -13,7 +13,7 @@ use yacrypt_core::{
         preflight_check_input_file_bounded, preflight_check_output_path,
         preflight_check_output_path_against,
     },
-    workflow::encrypt_workflow_with_existing_key_in_dir,
+    workflow::{encrypt_workflow_with_existing_key_in_dir, preflight_expect_key_backup_type},
 };
 
 impl TuiApp {
@@ -286,6 +286,12 @@ impl TuiApp {
                     return;
                 };
                 if let Some(ref ed_enc) = sign_entry.ed25519_enc_path {
+                    if let Err(e) =
+                        preflight_expect_key_backup_type(ed_enc, "ed25519", "Ed25519 signing key")
+                    {
+                        self.set_status(StatusKind::Error, format!("❌ {}", e));
+                        return;
+                    }
                     if let Err(e) =
                         preflight_check_output_path(Some(ed_enc), &planned_out, self.enc_force)
                     {

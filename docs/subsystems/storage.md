@@ -6,7 +6,7 @@
 `generate_and_store_keys_with_label` 生成 Ed25519 / X25519 密钥，`scan_keystore` 列出配对、完备状态与本地别名；
 `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
 （`--force` 导入时若本地存在任一私钥备份，强制以非阻塞有界方式读取并校验既有 `x25519_public_<FP>.asc`，若缺失、不可读、Base64 损坏或公钥字节不一致均 Fail-Closed 拒绝覆盖）；
-`change_keypair_password` 使用新随机 salt/nonce 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
+`change_keypair_password` 在 4 次 Argon2id 派生前先经 `symlink_metadata` 拒绝符号链接与非普通私钥备份文件，随后使用新随机 salt/nonce 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
 `resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` >
 `$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录（仅无 `HOME` 时兜底 `keystore`，绝不隐式优先读取当前工作目录 `./keystore` 防信任锚投毒）；`ensure_keystore_dir` 拒绝符号链接目录并以 `0700` 创建/收紧 `.yacrypt` 与 `keystore`。
 裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配，不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止控制字符、Unicode BiDi 欺骗符、零宽不可见字符、`.`、`..`、前导 `-` 与 `.asc`/`.enc` 后缀；`set_key_label` 清除最后一个别名时直接删除 `labels.tsv`（含悬空符号链接），仅忽略 `NotFound` 并向上传播其余 I/O 错误。
@@ -16,14 +16,14 @@
 
 ## 当前写入语义
 
-`preflight_check_output_path` / `preflight_check_output_path_against` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录、拒绝符号链接/非普通文件、无条件拒绝
+`preflight_check_output_path` / `preflight_check_output_path_against` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录（区分 `NotFound` 与权限/访问错误）、拒绝符号链接/非普通文件、无条件拒绝
 全部只读输入/密钥路径（源明文、密文、接收方公钥、签名私钥、`--signer` 公钥、公钥包导出源密钥及伴生 `.decrypt.txt` 目标）与输出相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝）、在 `force=true` 遇多硬链接目标（`nlink > 1`）时拒绝原地覆盖以防连带篡改其他硬链接路径，并在 `!force`
 时提前拦截既有目标文件。
-普通加密/解密结果输出默认通过 `write_file_slices_strict_with_options` 使用 `create_new` 拒绝覆盖（`force` 模式打开 fd 后复核普通文件与 `nlink <= 1`，再 `fchmod(0600)`、截断并分段写入后 `sync_all`，不承诺跨进程崩溃原子替换）；
-密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件并 `sync_all`，随后按 `force=true` 原子 `rename` 或 `force=false` 内核级原子 `hard_link` + 删除临时链接并同步父目录，异常路径由 RAII 守卫清理临时文件，防止中断损坏或并发覆写既有密钥环文件。
+普通加密/解密结果输出默认通过 `write_file_slices_strict_with_options` 优先以 `create_new` 独占创建（对本轮新建文件绑定 RAII 清理守卫，权限设置/写入/`sync_all` 中途失败自动删除半截文件；`force=true` 覆盖既有普通文件时打开 fd 后复核普通文件与 `nlink <= 1`，再 `fchmod(0600)`、截断并分段写入后 `sync_all`，避免 512 MiB 大文件双倍磁盘占用，不承诺跨进程崩溃原子替换）；
+密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件并 `sync_all`，随后按 `force=true` 原子 `rename` 或 `force=false` 内核级原子 `hard_link` + 删除临时链接并同步父目录（若底层文件系统如 exFAT/FAT32/部分 FUSE 或 SMB 不支持硬链接，则回退至 `O_CREAT|O_EXCL|O_NOFOLLOW` 独占创建），异常路径由 RAII 守卫清理临时文件，防止中断损坏或并发覆写既有密钥环文件。
 
 密钥目录（含新建的 `~/.yacrypt`）设置 0700，敏感输出与 `labels.tsv` 设置 0600。内存秘密通过
-Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MAC 状态、KDF/AEAD 返回值及预分配 `MAX_PASSWORD_LENGTH` 容量的 TUI 口令缓冲）以及 `RLIMIT_CORE=0` 防核心转储处理；仅凭磁盘权限测试不能证明内存已完全清零。
+Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MAC 状态、KDF/AEAD 返回值、并发文件增长时的安全扩容清零、SCFv2 转录本摘要与内层签名缓冲、口令生成 `Vec` 以及预分配 `MAX_PASSWORD_LENGTH` 容量的 TUI 口令缓冲与原地 `Zeroize` 退格）以及 `RLIMIT_CORE=0` 防核心转储处理。上游依赖客观边界：`hkdf 0.12.4`、`hmac 0.12.1`、`sha2 0.10.9`、`blake2 0.10.6` 无上游 `zeroize` 特性（`Hkdf::<Sha256>` 内部 PRK/HMAC 状态不会在 drop 时自动清零），且 CLI `dialoguer::Password` 动态扩容时的旧堆块无法擦除；仅凭磁盘权限测试不能证明内存已完全清零。
 
 ## 失败与回滚
 

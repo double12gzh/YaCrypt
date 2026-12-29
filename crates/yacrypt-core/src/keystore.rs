@@ -1182,6 +1182,33 @@ pub fn change_keypair_password(
         ))
     })?;
 
+    // 在执行 4 次 Argon2id 派生或写入任一文件前，前置拒绝符号链接与非普通私钥备份文件
+    for (role, path) in [("Ed25519", ed_enc_path), ("X25519", x_enc_path)] {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to rotate password on symlink {} key backup: {}",
+                    role,
+                    path.display()
+                ),
+            )
+            .into());
+        }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to rotate password on non-regular {} key backup: {}",
+                    role,
+                    path.display()
+                ),
+            )
+            .into());
+        }
+    }
+
     let ed_old_raw = read_regular_bytes_bounded(
         ed_enc_path,
         MAX_KEY_BACKUP_BYTES,
@@ -1675,6 +1702,32 @@ mod tests {
         assert!(fs::symlink_metadata(ks.join("labels.tsv")).is_ok());
         set_key_label(&ks, &alice.fingerprint, None).unwrap();
         assert!(fs::symlink_metadata(ks.join("labels.tsv")).is_err());
+
+        // 6. change_keypair_password MUST reject symlinked x25519 backup BEFORE mutating ed25519 backup
+        let real_x_moved = dir.join("moved_x25519.asc.enc");
+        fs::rename(&alice.x25519_enc_path, &real_x_moved).unwrap();
+        std::os::unix::fs::symlink(&real_x_moved, &alice.x25519_enc_path).unwrap();
+        let ed_bytes_before = fs::read(&alice.enc_path).unwrap();
+        let ed_ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&alice.enc_path).unwrap().ino()
+        };
+        let rot_err = change_keypair_password(&ks, &alice.fingerprint, pw, "rotated-new-pass-1234")
+            .unwrap_err();
+        assert!(
+            rot_err.to_string().contains("symlink"),
+            "expected symlink refusal before rotation, got: {}",
+            rot_err
+        );
+        assert_eq!(fs::read(&alice.enc_path).unwrap(), ed_bytes_before);
+        let ed_ino_after = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&alice.enc_path).unwrap().ino()
+        };
+        assert_eq!(
+            ed_ino_before, ed_ino_after,
+            "ed25519 key backup must not be rewritten before symlink preflight"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

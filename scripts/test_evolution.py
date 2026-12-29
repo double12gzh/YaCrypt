@@ -173,7 +173,7 @@ class EvolutionTests(unittest.TestCase):
         # 1. Root Markdown broken links are detected while inline backtick code spans `[demo](fake.md)` are ignored
         (self.root/'README.md').write_text('Inline sample `[demo](not_a_real_link.md)` and real [broken](missing_root.md)\n')
         (self.root/'src').mkdir();(self.root/'src/cli.rs').write_text('v0\n')
-        (self.root/'src/tui').mkdir();(self.root/'src/tui/app.rs').write_text('v0\n')
+        (self.root/'src/tui').mkdir();(self.root/'src/tui/app').mkdir();(self.root/'src/tui/app/mod.rs').write_text('v0\n')
         (self.root/'tests').mkdir()
         (self.root/'scripts').mkdir()
         for helper in ('agentctl.py','agy_runner.py'):
@@ -202,8 +202,8 @@ class EvolutionTests(unittest.TestCase):
         b2=Path(self.tmp.name)/'b2.json'
         b2.write_text(json.dumps(dict(
             title='Fix tui behavior',
-            goal='Fix src/tui/app.rs.',
-            allowed_paths=['src/tui/app.rs'],
+            goal='Fix src/tui/app/mod.rs.',
+            allowed_paths=['src/tui/app/mod.rs'],
             acceptance=['TUI fixed'],
             reproduction=['cargo test'],
             evidence='Operator repro 2',
@@ -221,7 +221,7 @@ class EvolutionTests(unittest.TestCase):
                 p.read_text()
                 .replace(
                     "Path('docs/result.md').write_text('real fixture subprocess\\n')",
-                    "(Path('src/tui/app.rs') if 'src/tui/app.rs' in a[-1] else Path('src/cli.rs')).write_text('real fixture subprocess\\n')",
+                    "(Path('src/tui/app/mod.rs') if 'src/tui/app/mod.rs' in a[-1] else Path('src/cli.rs')).write_text('real fixture subprocess\\n')",
                 )
                 .replace("['test-gemini','test-claude']","['o3-mini','claude-test']")
                 .replace("test-gemini","o3-mini")
@@ -289,6 +289,29 @@ class EvolutionTests(unittest.TestCase):
         cand=Path(failed['integration'])
         self.assertFalse((cand/'LESSONS.md').exists(),'post-finish commit failure must restore/remove dirty LESSONS.md')
         self.assertEqual(real_git(cand,'diff','--cached','--name-only'),'','post-finish commit failure must unstage feedback files')
+
+    def test_keyboard_interrupt_persists_failed_cycle_and_codex_coauthor(self):
+        from evolution import coauthor
+        self.assertEqual(coauthor('codex-mini'), 'Co-Authored-By: GPT <noreply@openai.com>')
+        self.assertEqual(coauthor('vendor/codex-5.3:high'), 'Co-Authored-By: GPT <noreply@openai.com>')
+
+        flow=self.prepare()
+        (self.root/'docs/exists.md').write_text('intended target')
+        (self.root/'scripts').mkdir()
+        (self.root/'scripts/verify.sh').write_text('#!/bin/sh\nexit 0\n')
+        git(self.root,'add','.');git(self.root,'commit','-m','interrupt fixture')
+        adapters.AdapterTests.fake_tools(self)
+        policy=dict(POLICY,author=dict(harness='pi',model='magpie/test-gemini'),reviewer=dict(harness='omp',model='magpie/test-claude'))
+
+        with patch('evolution.snapshot_probe',return_value={'stable':True}),patch.dict(os.environ,{'EV_DOC_FIX':'1'}),patch('evolution.coauthor',return_value='Co-Authored-By: GPT <noreply@openai.com>'),patch('evolution.full_gate',side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                flow.tick(self.root,policy)
+
+        cycles=list(flow.directory.glob('EV-*/cycle.json'))
+        self.assertEqual(len(cycles),1)
+        saved=json.loads(cycles[0].read_text(encoding='utf-8'))
+        self.assertEqual(saved['state'],'failed')
+        self.assertIn('KeyboardInterrupt',saved['error'])
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -139,6 +139,19 @@ echo 'VERIFY PASS'
         self.assertFalse(quality.allowed_path(self.root,'tests/security_invariants.rs'))
         self.assertTrue(quality.allowed_path(self.root,'tests/normal_e2e.rs'))
 
+        # Dead split paths (src/tui/app.rs, src/tui/ui.rs) must NOT be in allowed scope,
+        # while live TUI entry modules (src/tui/mod.rs, src/tui/i18n.rs) are allowed.
+        (self.root/'src/tui').mkdir(exist_ok=True)
+        for live in ('src/tui/mod.rs','src/tui/i18n.rs'):
+            (self.root/live).write_text('// live tui module\n')
+        for dead in ('src/tui/app.rs','src/tui/ui.rs'):
+            (self.root/dead).write_text('// dead legacy path\n')
+        git(self.root,'add','.');git(self.root,'commit','-m','add tui path fixtures')
+        for live in ('src/tui/mod.rs','src/tui/i18n.rs'):
+            self.assertTrue(quality.allowed_path(self.root,live))
+        for dead in ('src/tui/app.rs','src/tui/ui.rs'):
+            self.assertFalse(quality.allowed_path(self.root,dead))
+
         self.backlog.write_text(json.dumps(dict(self.spec,allowed_paths=['tests/security_invariants.rs'])))
         protected_prop=quality.propose(self.flow,self.root,backlog=self.backlog)
         self.assertEqual(protected_prop['payload']['risk'],'report_only')

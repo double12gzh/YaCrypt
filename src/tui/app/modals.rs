@@ -17,7 +17,7 @@ use yacrypt_core::{
     },
     keystore::{
         change_keypair_password, export_public_key_bundle, generate_and_store_keys_with_label,
-        import_public_key_bundle, load_signing_key_with_password, set_key_label,
+        import_public_key_bundle, load_signing_key_with_password, scan_keystore, set_key_label,
         validate_key_label,
     },
     utils::{
@@ -745,13 +745,17 @@ impl TuiApp {
                 self.set_status(StatusKind::Success, msg);
             }
             Err(e) => {
+                let next_focus = match &e {
+                    CryptError::Io(_) => 0,
+                    _ => 1,
+                };
                 self.modal_error = Some(format!("❌ {}", e));
                 self.modal = ModalState::ExportKeyBundle {
                     fingerprint,
                     display_name,
                     output_path,
                     force,
-                    focus_field: 1,
+                    focus_field: next_focus,
                 };
                 let prefix = self.lang.pick("❌ Key export failed", "❌ 公钥包导出失败");
                 self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
@@ -866,9 +870,24 @@ impl TuiApp {
                 self.set_status(StatusKind::Success, msg);
             }
             Err(e) => {
+                let err_str = e.to_string();
+                let next_focus = if err_str.contains("Key label") || err_str.contains("Label '") {
+                    1
+                } else if matches!(
+                    &e,
+                    CryptError::Io(ioe) if ioe.kind() == std::io::ErrorKind::AlreadyExists
+                ) {
+                    2
+                } else {
+                    0
+                };
                 self.modal_error = Some(format!("❌ {}", e));
-                self.modal =
-                    ModalState::ImportKeyBundle { bundle_path, label, force, focus_field: 0 };
+                self.modal = ModalState::ImportKeyBundle {
+                    bundle_path,
+                    label,
+                    force,
+                    focus_field: next_focus,
+                };
                 let prefix = self.lang.pick("❌ Key import failed", "❌ 公钥包导入失败");
                 self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
             }
@@ -1204,7 +1223,24 @@ impl TuiApp {
             None
         } else {
             match validate_key_label(&trimmed_label) {
-                Ok(clean) => Some(clean),
+                Ok(clean) => {
+                    let existing =
+                        scan_keystore(&self.keystore_dir).unwrap_or_else(|_| self.keyring.clone());
+                    if let Some(other) = existing.iter().find(|entry| {
+                        entry.label.as_deref().is_some_and(|lbl| lbl.eq_ignore_ascii_case(&clean))
+                    }) {
+                        let dup_err = format!(
+                            "Label '{}' is already assigned to key {}",
+                            clean, other.fingerprint
+                        );
+                        self.modal =
+                            ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 3 };
+                        self.modal_error = Some(format!("❌ {}", dup_err));
+                        self.set_status(StatusKind::Error, dup_err);
+                        return;
+                    }
+                    Some(clean)
+                }
                 Err(e) => {
                     self.modal =
                         ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 3 };
@@ -1613,18 +1649,27 @@ impl TuiApp {
         });
         let sk = match unlock_res {
             Ok(k) => k,
-            Err(e) => {
+            Err(CryptError::Crypto(msg)) => {
                 self.clear_secret_buffers();
                 let modal_err = match self.lang {
                     UiLang::En => {
-                        format!("❌ Failed to unlock signing key ({}) — try again or Esc", e)
+                        format!("❌ Failed to unlock signing key ({}) — try again or Esc", msg)
                     }
                     UiLang::Zh => {
-                        format!("❌ 签名私钥解锁失败 ({}) — 请重输口令或按 Esc 取消", e)
+                        format!("❌ 签名私钥解锁失败 ({}) — 请重输口令或按 Esc 取消", msg)
                     }
                 };
                 self.modal_error = Some(modal_err);
                 self.modal = ModalState::PasswordPrompt { title, action };
+                let prefix =
+                    self.lang.pick("❌ Failed to unlock signing key", "❌ 解锁签名私钥失败");
+                self.set_status(StatusKind::Error, format!("{}: {}", prefix, msg));
+                return;
+            }
+            Err(e) => {
+                self.clear_secret_buffers();
+                self.modal = ModalState::None;
+                self.pending_encrypt_output = None;
                 let prefix =
                     self.lang.pick("❌ Failed to unlock signing key", "❌ 解锁签名私钥失败");
                 self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
