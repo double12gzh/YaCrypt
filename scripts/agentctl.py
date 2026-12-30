@@ -81,12 +81,14 @@ class Ledger:
 
     @contextmanager
     def transaction(self):
-        self.db.execute('BEGIN IMMEDIATE')
+        started = not self.db.in_transaction
         try:
+            self.db.execute('BEGIN IMMEDIATE')
             yield
             self.db.execute('COMMIT')
         except BaseException:
-            self.db.execute('ROLLBACK')
+            if started and self.db.in_transaction:
+                self.db.execute('ROLLBACK')
             raise
 
     def task(self, name):

@@ -360,6 +360,46 @@ print(json.dumps(dict(status='SUCCESS', conversation_id='conv-1', response=respo
             exec2 = execute(self.ledger, 'agy-one', 'execute', 'gemini-test-high', 'author', claim2['token'], 10)
             self.assertEqual(exec2['state'], 'succeeded')
 
+    def test_transaction_preserves_keyboard_interrupt_at_begin_and_commit(self):
+        real_db = self.ledger.db
+
+        class InterruptingDB:
+            def __init__(self, target_sql):
+                self.target_sql = target_sql
+                self.fired = False
+
+            @property
+            def in_transaction(self):
+                return real_db.in_transaction
+
+            def execute(self, sql, *args, **kwargs):
+                result = real_db.execute(sql, *args, **kwargs)
+                if not self.fired and sql == self.target_sql:
+                    self.fired = True
+                    raise KeyboardInterrupt
+                return result
+
+            def __getattr__(self, attr):
+                return getattr(real_db, attr)
+
+        self.add('tx-int')
+        for phase in ('COMMIT', 'BEGIN IMMEDIATE'):
+            with self.subTest(phase=phase):
+                proxy = InterruptingDB(phase)
+                self.ledger.db = proxy
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        with self.ledger.transaction():
+                            task = self.ledger.task('tx-int')
+                            self.ledger.save(task, 'probe_' + phase.lower().replace(' ', '_'))
+                finally:
+                    self.ledger.db = real_db
+                self.assertTrue(proxy.fired)
+                self.assertFalse(real_db.in_transaction)
+                # Connection must remain clean for subsequent transactions.
+                with self.ledger.transaction():
+                    self.ledger.save(self.ledger.task('tx-int'), 'followup_' + phase.lower().replace(' ', '_'))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

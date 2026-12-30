@@ -66,3 +66,7 @@ finish 仅核对目标 ref 时也会接受脏工作区。路径保留原始分�
 ## YC-011：macOS XNU PTY 必须在排空 master 前持有父进程 `FD_CLOEXEC` slave 句柄
 
 在 macOS（XNU `bsd/kern/tty_pts.c`）上，当短生命周期子进程向 PTY slave 写入错误文案后迅速退出并关闭最后一个 slave 文件描述符时，内核 `ptsclose()` -> `ttyclose()` -> `ttyflush()` 会直接清空 PTY 输出队列中尚未被父进程 `master.read()` 读取的字节，导致 `run_with_pty` 返回非零退出码但 `transcript` 为空（`v3.0.0` `check-macos` 在 `tests/cli_e2e.rs:1218` 命中，受控复现 50/50 必现）。在父进程保留一份带 `FD_CLOEXEC` 的 `dup(slave_fd)` 直至 `child.try_wait()` 返回退出且排空全部 `master` 字节后再释放，可将该竞态降至 0/50，且在 Linux 与 macOS 上一致生效。Seen：2026-12-30（一次）。
+
+## YC-012：手动 SQLite 事务上下文必须按 `in_transaction` 条件回滚并将 `BEGIN IMMEDIATE` 纳入 `try`
+
+在 `scripts/agentctl.py` 的 `Ledger.transaction()` 中，当进程信号（如 `SIGHUP`）恰在 SQLite `COMMIT` 的 C 层 `fsync()` 期间到达时，SQLite 会先完成提交（`db.in_transaction` 变为 `False`），随后 CPython 在返回 `try:` 块内检查待决信号并抛出 `KeyboardInterrupt`；旧实现在 `except BaseException:` 中无条件调用 `ROLLBACK`，触发 `sqlite3.OperationalError: cannot rollback - no transaction is active` 掩盖了 `KeyboardInterrupt`，导致 `agy_runner.execute()` 将其误判为普通 `failed` 而未抛出中断 `Error`（`v3.0.0` `check-governance` 在 `scripts/test_agy_runner.py:293` 命中，受控复现 138/147 次触发）；同时 `BEGIN IMMEDIATE` 位于 `try:` 之外，若在该边界被中断会遗留未关闭事务。将 `BEGIN IMMEDIATE` 移入 `try:` 且仅在 `started and self.db.in_transaction` 为真时执行 `ROLLBACK` 后，压测降至 0/61，并已在 [test_agentctl.py](scripts/test_agentctl.py) 与 [test_agy_runner.py](scripts/test_agy_runner.py) 固化确定性边界回归。Seen：2026-12-30（一次）。

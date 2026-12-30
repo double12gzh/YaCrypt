@@ -300,6 +300,62 @@ print(json.dumps(dict(status='SUCCESS', conversation_id='fake-conversation', res
                 self.assertNotIn('active_run', self.ledger.task('one'))
                 self.assertEqual(before, {s: signal.getsignal(s) for s in before})
 
+    def test_interrupt_during_run_started_transaction_boundaries(self):
+        os.environ['FAKE_AGY'] = 'hang'
+        real_db = self.ledger.db
+        tracked_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+        class RunStartedInterruptDB:
+            def __init__(self, target_sql):
+                self.target_sql = target_sql
+                self.saw_run_reserved = False
+                self.saw_run_started = False
+                self.fired = False
+
+            @property
+            def in_transaction(self):
+                return real_db.in_transaction
+
+            def execute(self, sql, *args, **kwargs):
+                result = real_db.execute(sql, *args, **kwargs)
+                params = args[0] if args else ()
+                if isinstance(params, tuple):
+                    if 'run_reserved' in params:
+                        self.saw_run_reserved = True
+                    if 'run_started' in params:
+                        self.saw_run_started = True
+                # Only trigger on the run_started transaction (second transaction in execute()),
+                # right after SQLite finishes BEGIN IMMEDIATE or COMMIT in C.
+                should_fire = (
+                    (self.target_sql == 'BEGIN IMMEDIATE' and self.saw_run_reserved and sql == 'BEGIN IMMEDIATE')
+                    or (self.target_sql == 'COMMIT' and self.saw_run_started and sql == 'COMMIT')
+                )
+                if not self.fired and should_fire:
+                    self.fired = True
+                    raise KeyboardInterrupt
+                return result
+
+            def __getattr__(self, attr):
+                return getattr(real_db, attr)
+
+        for phase in ('COMMIT', 'BEGIN IMMEDIATE'):
+            with self.subTest(phase=phase):
+                ready = Path(self.tmp.name) / ('tx-boundary-' + phase.lower().replace(' ', '-'))
+                os.environ['CHILD_PID'] = str(ready)
+                before = {s: signal.getsignal(s) for s in tracked_signals}
+                proxy = RunStartedInterruptDB(phase)
+                self.ledger.db = proxy
+                try:
+                    with self.assertRaisesRegex(Error, 'interrupted'):
+                        self.run_author(10)
+                finally:
+                    self.ledger.db = real_db
+                self.assertTrue(proxy.fired)
+                self.assertFalse(real_db.in_transaction)
+                self.assertEqual(self.ledger.task('one')['runs'][-1]['state'], 'interrupted')
+                self.assertNotIn('active_run', self.ledger.task('one'))
+                self.assertEqual(before, {s: signal.getsignal(s) for s in before})
+
     def test_catalog_timeout_has_no_task_reservation(self):
         import subprocess
         with patch('agy_runner.wait_unreaped', side_effect=subprocess.TimeoutExpired('models', 45)):
