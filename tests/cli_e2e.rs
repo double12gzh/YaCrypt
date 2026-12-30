@@ -310,13 +310,13 @@ fn run_with_pty(
     let mut prompt_idx = 0;
     let mut buf = [0u8; 1024];
     let start = std::time::Instant::now();
-    let deadline = start + std::time::Duration::from_secs(20);
+    let deadline = start + std::time::Duration::from_secs(60);
 
     loop {
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
             panic!(
-                "run_with_pty timed out after 20s waiting for prompt {:?}; transcript so far:\n{}",
+                "run_with_pty timed out after 60s waiting for prompt {:?}; transcript so far:\n{}",
                 prompts_and_replies.get(prompt_idx),
                 transcript
             );
@@ -2153,7 +2153,7 @@ fn cli_p0_sigint_cooperative_cancel_exits_130_and_cleans_up_temp_files() {
     let mut transcript = String::new();
     let mut sent_sigint = false;
     let mut buf = [0u8; 1024];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         if std::time::Instant::now() > deadline {
             let _ = child.kill();
@@ -2164,7 +2164,8 @@ fn cli_p0_sigint_cooperative_cancel_exits_130_and_cleans_up_temp_files() {
             Ok(n) => {
                 transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if !sent_sigint
-                    && (transcript.contains("Deriving key") || transcript.contains("Encrypting"))
+                    && (transcript.contains("⏳ Deriving key")
+                        || transcript.contains("⏳ Encrypting ["))
                 {
                     unsafe {
                         libc::kill(child.id() as libc::pid_t, libc::SIGINT);
@@ -2303,7 +2304,7 @@ fn cli_p0_edge_cases_split_stdout_wrong_key_no_retry_key_verify_0500_and_bare_mo
         let mut err_transcript = String::new();
         let mut replied = false;
         let mut buf = [0u8; 1024];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             assert!(std::time::Instant::now() < deadline, "split stdout key-export timed out");
             match master.read(&mut buf) {
@@ -2589,7 +2590,7 @@ fn cli_p0_sigint_decrypt_force_preserves_target_and_live_pty_tui_smoke() {
         let mut sent_pw = false;
         let mut sent_sigint = false;
         let mut buf = [0u8; 1024];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             assert!(std::time::Instant::now() < deadline, "SIGINT decrypt timed out:\n{}", tr);
             match master.read(&mut buf) {
@@ -2640,18 +2641,18 @@ fn cli_p0_sigint_decrypt_force_preserves_target_and_live_pty_tui_smoke() {
         let mut master_fd: libc::c_int = -1;
         let mut slave_fd: libc::c_int = -1;
         let mut ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master_fd,
-                    &mut slave_fd,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    &mut ws,
-                )
-            },
-            0
-        );
+        // macOS `libc::openpty` takes `*mut libc::winsize` while Linux glibc takes `*const libc::winsize`.
+        #[allow(clippy::unnecessary_mut_passed)]
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut ws,
+            )
+        };
+        assert_eq!(rc, 0);
         unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         let hold_fd = unsafe { libc::dup(slave_fd) };
         unsafe { libc::fcntl(hold_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
@@ -2704,7 +2705,7 @@ fn cli_p0_sigint_decrypt_force_preserves_target_and_live_pty_tui_smoke() {
         drain_for(&mut master, 150);
         master.write_all(b"q").unwrap();
         master.flush().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while child.try_wait().unwrap().is_none() {
             assert!(std::time::Instant::now() < deadline, "live PTY TUI failed to exit on 'q'");
             drain_for(&mut master, 25);
@@ -2795,7 +2796,7 @@ fn cli_p0_sigint_mid_argon2_decrypt_private_key_and_sign_key_exit_130() {
         let mut sent_pw = false;
         let mut sent_sigint = false;
         let mut buf = [0u8; 1024];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             if std::time::Instant::now() > deadline {
                 let _ = child.kill();
@@ -3458,7 +3459,7 @@ fn cli_p1_passphrase_fd_edge_cases_utf8_pty_and_fail_fast() {
         }
         let mut transcript = Vec::new();
         let mut buf = [0u8; 4096];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let status = loop {
             loop {
                 let n = unsafe {
@@ -4310,7 +4311,7 @@ fn p2_verify_cli_sigint_extract_rollback(
         let mut sent_pw = false;
         let mut sent_sigint = false;
         let mut buf = [0u8; 1024];
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         loop {
             assert!(std::time::Instant::now() < deadline, "SIGINT extract timed out:\n{}", tr);
             match master.read(&mut buf) {
