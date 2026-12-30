@@ -3,20 +3,28 @@
 mod bundle;
 mod labels;
 mod ops;
+mod verify;
 
 #[cfg(test)]
 mod tests;
 
 pub use bundle::{
-    default_bundle_output_path, export_public_key_bundle, import_public_key_bundle,
-    PreparedKeyBundleExport,
+    default_bundle_output_path, export_public_key_bundle, export_public_key_bundle_with_control,
+    import_public_key_bundle, PreparedKeyBundleExport,
 };
 pub use labels::{load_key_labels, set_key_label, validate_key_label};
 pub use ops::{
-    change_keypair_password, decrypt_backup_with_password, find_keyring_entry,
-    generate_and_store_keys_in_dir, generate_and_store_keys_with_label,
-    load_signing_key_with_password, resolve_decrypt_key_arg, resolve_recipient_key_arg,
-    resolve_recipient_key_target, resolve_signing_key_arg, scan_keystore, ResolvedRecipientKey,
+    change_keypair_password, change_keypair_password_with_control, decrypt_backup_with_password,
+    decrypt_backup_with_password_with_control, find_keyring_entry, generate_and_store_keys_in_dir,
+    generate_and_store_keys_in_dir_with_control, generate_and_store_keys_with_label,
+    generate_and_store_keys_with_label_with_control, load_signing_key_with_password,
+    load_signing_key_with_password_with_control, resolve_decrypt_key_arg,
+    resolve_recipient_key_arg, resolve_recipient_key_target, resolve_signing_key_arg,
+    scan_keystore, ResolvedRecipientKey,
+};
+pub use verify::{
+    read_keyring_entry_public_keys, KeyVerifyReport, PermissionWarning, PreparedKeyPasswordChange,
+    PreparedKeyVerify, PublicKeyDisplay, UnlockedKeyPasswordChange,
 };
 
 use crate::error::CryptError;

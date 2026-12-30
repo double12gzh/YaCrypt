@@ -698,6 +698,11 @@ fn assert_decrypt_private_key_cli_export(
     );
     assert!(!ed_priv_path.parent().unwrap().join(format!("private_{}.asc.der", fp)).exists());
     assert!(
+        out_l5_ok.contains("⏳ Deriving key (Argon2id)"),
+        "decrypt-private-key must render Argon2id progress feedback on TTY stderr: {}",
+        out_l5_ok
+    );
+    assert!(
         out_l5_ok.contains("SENSITIVE PLAINTEXT PRIVATE KEY"),
         "decrypt-private-key must warn that output is an unencrypted plaintext private key: {}",
         out_l5_ok
@@ -1743,6 +1748,11 @@ fn cli_bech32m_inline_keys_cross_machine_rejection_and_rfc9106_argon2_defaults()
         &[("Enter signing private key password", pw)],
     );
     assert_eq!(c_enc, 0, "inline signed encrypt failed: {}", out_enc);
+    assert!(
+        out_enc.contains("⏳ Deriving key (Argon2id)"),
+        "encrypt --sign-key must render Argon2id progress feedback on TTY stderr: {}",
+        out_enc
+    );
 
     // Reject inline ycxpub1... passed to --signer BEFORE prompting for Bob's password
     let bad_signer = isolated_cmd(&dir)
@@ -1781,6 +1791,16 @@ fn cli_bech32m_inline_keys_cross_machine_rejection_and_rfc9106_argon2_defaults()
         &[("Enter private key password", pw)],
     );
     assert_eq!(c_dec, 0, "inline signer decrypt failed: {}", out_dec);
+    assert!(
+        !out_dec.contains("Step 1/2"),
+        "decrypt output must not leave an orphaned Step 1/2 line: {}",
+        out_dec
+    );
+    assert!(
+        out_dec.contains("Unlocking private key and decrypting file..."),
+        "expected unified decrypt status line: {}",
+        out_dec
+    );
     assert!(out_dec.contains(&format!("signer fingerprint: {}", alice.fingerprint)));
     assert_eq!(fs::read(&restored).unwrap(), b"inline bech32m confidential payload");
 
@@ -1797,6 +1817,1089 @@ fn cli_bech32m_inline_keys_cross_machine_rejection_and_rfc9106_argon2_defaults()
             stdout
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::cognitive_complexity)] // 端到端 PTY 夹具复用单密钥库以控制 Argon2id 耗时
+fn cli_p0_key_show_stdout_export_verify_retries_bare_encrypt_and_sym_auto() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_cli_p0_ux_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ks = dir.join("ks");
+    let pw = "p0-e2e-initial-pass-1234";
+    let alice =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&ks, Some(pw), Some("alice"))
+            .unwrap();
+    let expected_x = fs::read_to_string(&alice.x25519_pub_path).unwrap().trim().to_string();
+    let expected_ed = fs::read_to_string(&alice.pub_path).unwrap().trim().to_string();
+
+    // 1. `key-show` (auto-selects single key in non-TTY pipe!) + --x25519-only + --ed25519-only
+    let ks_str = ks.to_str().unwrap();
+    let show_all =
+        isolated_cmd(&dir).args(["--keystore-dir", ks_str, "key-show"]).output().unwrap();
+    assert!(show_all.status.success(), "stderr: {}", String::from_utf8_lossy(&show_all.stderr));
+    let show_out = String::from_utf8_lossy(&show_all.stdout);
+    assert!(show_out.contains(&expected_x), "missing ycxpub1 in key-show:\n{}", show_out);
+    assert!(show_out.contains(&expected_ed), "missing ycedpub1 in key-show:\n{}", show_out);
+    assert!(show_out.contains(&alice.fingerprint));
+
+    let show_x = isolated_cmd(&dir)
+        .args(["--keystore-dir", ks_str, "key-show", "--x25519-only"])
+        .output()
+        .unwrap();
+    assert!(show_x.status.success());
+    assert_eq!(String::from_utf8_lossy(&show_x.stdout).trim(), expected_x);
+
+    let show_ed = isolated_cmd(&dir)
+        .args(["--keystore-dir", ks_str, "key-show", "alice", "--ed25519-only"])
+        .output()
+        .unwrap();
+    assert!(show_ed.status.success());
+    assert_eq!(String::from_utf8_lossy(&show_ed.stdout).trim(), expected_ed);
+
+    // 2. `key-export alice -o -` on PTY: wrong password retries, right password emits clean bundle importable by Bob
+    let (c_exp, sig_exp, out_exp) = run_with_pty(
+        &dir,
+        &["--keystore-dir", ks_str, "key-export", "alice", "-o", "-"],
+        &[("Enter Ed25519 signing key password", "wrong-exp-pw-1"), ("2 attempt(s) remaining", pw)],
+    );
+    assert_eq!(sig_exp, None);
+    assert_eq!(c_exp, 0, "key-export -o - failed:\n{}", out_exp);
+    assert!(out_exp.contains("attempt(s) remaining"), "expected retry hint:\n{}", out_exp);
+    let begin_idx = out_exp
+        .find("-----BEGIN YACRYPT PUBLIC KEY BUNDLE V1-----")
+        .expect("armored bundle header in stdout");
+    let end_marker = "-----END YACRYPT PUBLIC KEY BUNDLE V1-----";
+    let end_idx = out_exp[begin_idx..].find(end_marker).expect("armored bundle footer")
+        + begin_idx
+        + end_marker.len();
+    let extracted_bundle = out_exp[begin_idx..end_idx].replace("\r\n", "\n");
+    let piped_bundle = dir.join("from_stdout.asc");
+    fs::write(&piped_bundle, format!("{}\n", extracted_bundle)).unwrap();
+    let bob_ks = dir.join("bob_ks");
+    let imp_bob = isolated_cmd(&dir)
+        .args([
+            "--keystore-dir",
+            bob_ks.to_str().unwrap(),
+            "key-import",
+            piped_bundle.to_str().unwrap(),
+            "--label",
+            "alice-peer",
+        ])
+        .output()
+        .unwrap();
+    assert!(imp_bob.status.success(), "stderr: {}", String::from_utf8_lossy(&imp_bob.stderr));
+
+    // 3. `key-verify alice` on PTY: wrong password retries, right password passes strict 0700/0600,
+    //    and permissive 0644 private key surfaces chmod 0600 remediation warning
+    let (c_ver, _, out_ver) = run_with_pty(
+        &dir,
+        &["--keystore-dir", ks_str, "key-verify", "alice"],
+        &[("Enter backup password to verify", "wrong-ver-pw-1"), ("2 attempt(s) remaining", pw)],
+    );
+    assert_eq!(c_ver, 0, "key-verify failed:\n{}", out_ver);
+    assert!(out_ver.contains("All checked paths meet 0700/0600 baseline"), "out:\n{}", out_ver);
+    assert!(out_ver.contains("Zero plaintext written to disk"), "out:\n{}", out_ver);
+
+    fs::set_permissions(&alice.x25519_enc_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let (c_ver_lax, _, out_ver_lax) = run_with_pty(
+        &dir,
+        &["--keystore-dir", ks_str, "key-verify", "alice"],
+        &[("Enter backup password to verify", pw)],
+    );
+    fs::set_permissions(&alice.x25519_enc_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(c_ver_lax, 0, "lax key-verify failed:\n{}", out_ver_lax);
+    assert!(out_ver_lax.contains("chmod 0600"), "expected chmod 0600 warning:\n{}", out_ver_lax);
+
+    // 4. `change-key-password alice`: wrong old password retries BEFORE asking for new password twice!
+    let pw2 = "p0-e2e-rotated-pass-5678";
+    let (c_rot, _, out_rot) = run_with_pty(
+        &dir,
+        &["--keystore-dir", ks_str, "change-key-password", "alice"],
+        &[
+            ("Enter current password", "wrong-old-pw-1"),
+            ("2 attempt(s) remaining", pw),
+            ("Enter new backup password", pw2),
+            ("Confirm password", pw2),
+        ],
+    );
+    assert_eq!(c_rot, 0, "change-key-password failed:\n{}", out_rot);
+    let first_retry_pos = out_rot.find("attempt(s) remaining").expect("old password retry message");
+    let new_pw_pos = out_rot.find("Enter new backup password").expect("new password prompt");
+    assert!(
+        first_retry_pos < new_pw_pos,
+        "old password must be verified BEFORE prompting for new password:\n{}",
+        out_rot
+    );
+
+    // 5. Bare `yacrypt encrypt <file>` when keystore already has [alice] prompts reuse/new/symmetric
+    //    Choosing default (0: Reuse existing key) + default (0: alice) + default sign (y) reuses [alice] without creating a 2nd key!
+    let doc = dir.join("bare_doc.txt");
+    fs::write(&doc, b"bare encrypt reuse payload").unwrap();
+    let reused_out = dir.join("reused.pubenc");
+    let (c_bare, _, out_bare) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            ks_str,
+            "encrypt",
+            doc.to_str().unwrap(),
+            "-o",
+            reused_out.to_str().unwrap(),
+        ],
+        &[
+            ("Existing keypair(s) found in keystore", ""),
+            ("Select recipient X25519 public key", ""),
+            ("Sign file with this keypair's Ed25519 key?", ""),
+            ("Enter signing private key password", pw2),
+        ],
+    );
+    assert_eq!(c_bare, 0, "bare encrypt reuse failed:\n{}", out_bare);
+    assert_eq!(
+        yacrypt_core::keystore::scan_keystore(&ks).unwrap().len(),
+        1,
+        "bare encrypt reuse must NOT generate a duplicate keypair"
+    );
+
+    // `--new-key` skips the reuse prompt deterministically
+    let newkey_out = dir.join("explicit_new.pubenc");
+    let (c_nk, _, out_nk) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            ks_str,
+            "encrypt",
+            doc.to_str().unwrap(),
+            "--new-key",
+            "-o",
+            newkey_out.to_str().unwrap(),
+        ],
+        &[("Auto-generate backup encryption password", "y")],
+    );
+    assert_eq!(c_nk, 0, "--new-key encrypt failed:\n{}", out_nk);
+    assert!(!out_nk.contains("Existing keypair(s) found in keystore"));
+    assert_eq!(yacrypt_core::keystore::scan_keystore(&ks).unwrap().len(), 2);
+
+    // 6. `decrypt` retries wrong password (succeeds on 2nd attempt; fails after 3 wrong attempts with zero output)
+    let dec_ok = dir.join("reused_dec.txt");
+    let (c_dec_retry, _, out_dec_retry) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            ks_str,
+            "decrypt",
+            reused_out.to_str().unwrap(),
+            "--private-key",
+            "alice",
+            "-o",
+            dec_ok.to_str().unwrap(),
+        ],
+        &[("Enter private key password", "wrong-dec-pw-1"), ("2 attempt(s) remaining", pw2)],
+    );
+    assert_eq!(c_dec_retry, 0, "decrypt retry failed:\n{}", out_dec_retry);
+    assert_eq!(fs::read(&dec_ok).unwrap(), b"bare encrypt reuse payload");
+
+    let dec_fail3 = dir.join("should_not_exist_3fail.txt");
+    let (c_fail3, _, out_fail3) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            ks_str,
+            "decrypt",
+            reused_out.to_str().unwrap(),
+            "--private-key",
+            "alice",
+            "-o",
+            dec_fail3.to_str().unwrap(),
+        ],
+        &[
+            ("Enter private key password", "bad-1"),
+            ("2 attempt(s) remaining", "bad-2"),
+            ("1 attempt(s) remaining", "bad-3"),
+        ],
+    );
+    assert_ne!(c_fail3, 0, "3 wrong passwords must fail:\n{}", out_fail3);
+    assert!(!dec_fail3.exists());
+
+    // 7. Symmetric `-c --auto-password` (non-TTY!) & interactive empty-Enter auto-generate + symmetric decrypt retry
+    let sym_auto_out = dir.join("sym_auto.enc");
+    let auto_cmd = isolated_cmd(&dir)
+        .args([
+            "encrypt",
+            doc.to_str().unwrap(),
+            "-c",
+            "--auto-password",
+            "-o",
+            sym_auto_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(auto_cmd.status.success(), "stderr: {}", String::from_utf8_lossy(&auto_cmd.stderr));
+    let auto_stdout = String::from_utf8_lossy(&auto_cmd.stdout);
+    let auto_pw = auto_stdout
+        .lines()
+        .skip_while(|l| !l.contains("Encryption password generated:"))
+        .nth(1)
+        .expect("printed auto password line")
+        .trim()
+        .to_string();
+    assert_eq!(auto_pw.len(), 64);
+
+    let sym_dec_out = dir.join("sym_auto_dec.txt");
+    let (c_sdec, _, out_sdec) = run_with_pty(
+        &dir,
+        &["decrypt", sym_auto_out.to_str().unwrap(), "-o", sym_dec_out.to_str().unwrap()],
+        &[("Enter decryption password", "wrong-sym-pw-1"), ("2 attempt(s) remaining", &auto_pw)],
+    );
+    assert_eq!(c_sdec, 0, "symmetric decrypt retry failed:\n{}", out_sdec);
+    assert_eq!(fs::read(&sym_dec_out).unwrap(), b"bare encrypt reuse payload");
+
+    let sym_empty_out = dir.join("sym_empty_enter.enc");
+    let (c_empty, _, out_empty) = run_with_pty(
+        &dir,
+        &["encrypt", doc.to_str().unwrap(), "-c", "-o", sym_empty_out.to_str().unwrap()],
+        &[
+            ("Enter encryption password", ""),
+            ("Auto-generate a 64-char high-entropy encryption password?", "y"),
+        ],
+    );
+    assert_eq!(c_empty, 0, "interactive empty-enter auto-gen failed:\n{}", out_empty);
+    assert!(out_empty.contains("Encryption password generated:"), "out:\n{}", out_empty);
+    assert!(sym_empty_out.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_p0_sigint_cooperative_cancel_exits_130_and_cleans_up_temp_files() {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_cli_sigint_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("_test_home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Create a 16 MiB input file so Argon2id + STREAM gives a wide deterministic window after "Deriving key"
+    let big_in = dir.join("big_input.bin");
+    let f = fs::File::create(&big_in).unwrap();
+    f.set_len(16 * 1024 * 1024).unwrap();
+    drop(f);
+    let target_out = dir.join("cancelled_out.enc");
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    unsafe {
+        libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let slave_hold_fd = unsafe { libc::dup(slave_fd) };
+    assert!(slave_hold_fd >= 0);
+    unsafe {
+        libc::fcntl(slave_hold_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let slave_hold = unsafe { fs::File::from_raw_fd(slave_hold_fd) };
+
+    let slave_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+    let slave_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+    let slave_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+    let mut cmd = Command::new(yacrypt_bin());
+    cmd.current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args([
+            "encrypt",
+            big_in.to_str().unwrap(),
+            "-c",
+            "--auto-password",
+            "-o",
+            target_out.to_str().unwrap(),
+        ])
+        .stdin(slave_in)
+        .stdout(slave_out)
+        .stderr(slave_err);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+
+    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+    unsafe {
+        let flags = libc::fcntl(master_fd, libc::F_GETFL);
+        libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+
+    let mut transcript = String::new();
+    let mut sent_sigint = false;
+    let mut buf = [0u8; 1024];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("SIGINT E2E test timed out; transcript:\n{}", transcript);
+        }
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if !sent_sigint
+                    && (transcript.contains("Deriving key") || transcript.contains("Encrypting"))
+                {
+                    unsafe {
+                        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                    }
+                    sent_sigint = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    loop {
+                        match master.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => transcript.push_str(&String::from_utf8_lossy(&buf[..n])),
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+    drop(slave_hold);
+
+    let status = child.wait().unwrap();
+    assert!(sent_sigint, "progress bar did not appear before exit; transcript:\n{}", transcript);
+    assert_eq!(status.signal(), None, "child must exit cooperatively, not die from raw signal");
+    assert_eq!(
+        status.code(),
+        Some(130),
+        "expected cooperative cancel exit code 130, got {:?}; transcript:\n{}",
+        status.code(),
+        transcript
+    );
+    assert!(
+        transcript.contains("Cancelled by user"),
+        "expected cooperative cancellation notice:\n{}",
+        transcript
+    );
+    assert!(!target_out.exists(), "cancelled encrypt must not leave partial output file");
+    assert!(
+        fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".yacrypt_")),
+        "cancelled encrypt must leave zero temp files"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::cognitive_complexity)] // 集中验证 CLI P0 边界回归，复用单套密钥夹具控制 Argon2id 耗时
+fn cli_p0_edge_cases_split_stdout_wrong_key_no_retry_key_verify_0500_and_bare_modes() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_cli_p0_edges_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("_test_home");
+    fs::create_dir_all(&home).unwrap();
+
+    let alice_ks = dir.join("alice_ks");
+    let bob_ks = dir.join("bob_ks");
+    let pw = "p0-edges-pass-123456";
+    let alice = yacrypt_core::keystore::generate_and_store_keys_with_label(
+        &alice_ks,
+        Some(pw),
+        Some("alice"),
+    )
+    .unwrap();
+    let bob =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&bob_ks, Some(pw), Some("bob"))
+            .unwrap();
+
+    // 1. `key-export alice -o -` with SPLIT stdout=PIPE while stdin/stderr=PTY:
+    //    stdout MUST contain ONLY the raw armored bundle with zero ANSI escapes or prompt text!
+    let piped_stdout = {
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let hold_fd = unsafe { libc::dup(slave_fd) };
+        unsafe { libc::fcntl(hold_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let _hold = unsafe { fs::File::from_raw_fd(hold_fd) };
+        let s_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+        let mut cmd = Command::new(yacrypt_bin());
+        cmd.current_dir(&dir)
+            .env("HOME", &home)
+            .env_remove("YACRYPT_KEYSTORE")
+            .args(["--keystore-dir", alice_ks.to_str().unwrap(), "key-export", "alice", "-o", "-"])
+            .stdin(s_in)
+            .stdout(Stdio::piped())
+            .stderr(s_err);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let stdout_thread = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            stdout_pipe.read_to_end(&mut out).unwrap();
+            out
+        });
+
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        unsafe {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let mut err_transcript = String::new();
+        let mut replied = false;
+        let mut buf = [0u8; 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "split stdout key-export timed out");
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    err_transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if !replied && err_transcript.contains("Enter Ed25519 signing key password") {
+                        if wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline) {
+                            let _ = master.write_all(format!("{}\n", pw).as_bytes());
+                            let _ = master.flush();
+                        }
+                        replied = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(status.success(), "split stdout key-export failed; stderr:\n{}", err_transcript);
+        String::from_utf8(stdout_thread.join().unwrap()).unwrap()
+    };
+    assert!(
+        piped_stdout.starts_with("-----BEGIN YACRYPT PUBLIC KEY BUNDLE V1-----\n"),
+        "stdout polluted before BEGIN:\n{:?}",
+        piped_stdout
+    );
+    assert!(
+        piped_stdout.ends_with("-----END YACRYPT PUBLIC KEY BUNDLE V1-----\n"),
+        "stdout polluted after END:\n{:?}",
+        piped_stdout
+    );
+    assert!(!piped_stdout.contains('\x1b'), "stdout contains ANSI escapes:\n{:?}", piped_stdout);
+    let peer_bundle = dir.join("pure_alice.asc");
+    fs::write(&peer_bundle, &piped_stdout).unwrap();
+
+    // 2. Wrong-key `.pubenc` decrypt with CORRECT private key password MUST NOT spuriously retry password!
+    let msg = dir.join("for_bob.txt");
+    fs::write(&msg, b"only bob can decrypt this").unwrap();
+    let bob_pubenc = dir.join("for_bob.pubenc");
+    yacrypt_core::file_ops::encrypt_file_with_key(
+        &msg,
+        &bob.x25519_pub_path,
+        Some(&bob_pubenc),
+        None,
+        false,
+    )
+    .unwrap();
+    let wrong_dec_out = dir.join("wrong_key_out.txt");
+    let (c_wrong_key, _, out_wrong_key) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            alice_ks.to_str().unwrap(),
+            "decrypt",
+            bob_pubenc.to_str().unwrap(),
+            "--private-key",
+            "alice",
+            "--allow-unsigned",
+            "-o",
+            wrong_dec_out.to_str().unwrap(),
+        ],
+        &[("Enter private key password", pw)],
+    );
+    assert_ne!(c_wrong_key, 0, "wrong-key decrypt must fail");
+    assert!(
+        !out_wrong_key.contains("attempt(s) remaining"),
+        "wrong-key .pubenc decrypt with CORRECT password must NOT retry password:\n{}",
+        out_wrong_key
+    );
+    assert!(!wrong_dec_out.exists());
+
+    // 3. `key-verify` auto-selects single keypair & passes cleanly on read-only 0500 keystore dir
+    fs::set_permissions(&alice_ks, fs::Permissions::from_mode(0o500)).unwrap();
+    let (c_ro_ver, _, out_ro_ver) = run_with_pty(
+        &dir,
+        &["--keystore-dir", alice_ks.to_str().unwrap(), "key-verify"],
+        &[("Enter backup password to verify", pw)],
+    );
+    fs::set_permissions(&alice_ks, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(c_ro_ver, 0, "0500 read-only single-key key-verify failed:\n{}", out_ro_ver);
+    assert!(
+        out_ro_ver.contains("All checked paths meet 0700/0600 baseline"),
+        "0500 read-only dir must not trigger permissive warning:\n{}",
+        out_ro_ver
+    );
+    assert!(!out_ro_ver.contains("Permissive"), "0500 falsely called Permissive:\n{}", out_ro_ver);
+
+    // 4. `key-show` with >1 keys on non-TTY errors clearly, and handles missing Ed25519 pubkey with --x25519-only
+    let peer_only_ks = dir.join("peer_only_ks");
+    yacrypt_core::keystore::import_public_key_bundle(
+        &peer_only_ks,
+        &peer_bundle,
+        Some("alice-peer"),
+        false,
+    )
+    .unwrap();
+    // Copy alice's x25519 key into a partial keystore missing public_<FP>.asc
+    let partial_ks = dir.join("partial_ks");
+    fs::create_dir_all(&partial_ks).unwrap();
+    fs::copy(&alice.x25519_pub_path, partial_ks.join(alice.x25519_pub_path.file_name().unwrap()))
+        .unwrap();
+    let show_x_partial = isolated_cmd(&dir)
+        .args(["--keystore-dir", partial_ks.to_str().unwrap(), "key-show", "--x25519-only"])
+        .output()
+        .unwrap();
+    assert!(show_x_partial.status.success());
+    assert!(String::from_utf8_lossy(&show_x_partial.stdout).trim().starts_with("ycxpub1"));
+    let show_ed_partial = isolated_cmd(&dir)
+        .args(["--keystore-dir", partial_ks.to_str().unwrap(), "key-show", "--ed25519-only"])
+        .output()
+        .unwrap();
+    assert!(!show_ed_partial.status.success());
+
+    // Multi-key non-TTY `key-show` and `key-verify` error clearly
+    let multi_ks = dir.join("multi_ks");
+    yacrypt_core::keystore::generate_and_store_keys_with_label(&multi_ks, Some(pw), Some("k1"))
+        .unwrap();
+    yacrypt_core::keystore::generate_and_store_keys_with_label(&multi_ks, Some(pw), Some("k2"))
+        .unwrap();
+    let multi_show = isolated_cmd(&dir)
+        .args(["--keystore-dir", multi_ks.to_str().unwrap(), "key-show"])
+        .output()
+        .unwrap();
+    assert!(!multi_show.status.success());
+    assert!(String::from_utf8_lossy(&multi_show.stderr).contains("Multiple keypairs found"));
+    let multi_verify = isolated_cmd(&dir)
+        .args(["--keystore-dir", multi_ks.to_str().unwrap(), "key-verify"])
+        .output()
+        .unwrap();
+    assert!(!multi_verify.status.success());
+    assert!(String::from_utf8_lossy(&multi_verify.stderr).contains("Multiple keypairs found"));
+
+    // 5. Bare `yacrypt encrypt <file>` interactive branches:
+    //    (a) Option 0 on peer-only keyring (no own Ed25519 signing key -> encrypts unsigned cleanly)
+    let peer_out = dir.join("bare_peer.pubenc");
+    let (c_peer, _, out_peer) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            peer_only_ks.to_str().unwrap(),
+            "encrypt",
+            msg.to_str().unwrap(),
+            "-o",
+            peer_out.to_str().unwrap(),
+        ],
+        &[
+            ("Existing keypair(s) found in keystore", ""),
+            ("Select recipient X25519 public key", ""),
+        ],
+    );
+    assert_eq!(c_peer, 0, "bare encrypt peer-only reuse failed:\n{}", out_peer);
+    assert!(peer_out.exists());
+    //    (b) Option 2 (Symmetric .enc) in bare encrypt menu
+    let bare_sym_out = dir.join("bare_sym.enc");
+    let (c_bsym, _, out_bsym) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            peer_only_ks.to_str().unwrap(),
+            "encrypt",
+            msg.to_str().unwrap(),
+            "-o",
+            bare_sym_out.to_str().unwrap(),
+        ],
+        &[
+            ("Existing keypair(s) found in keystore", "\x1b[B\x1b[B"),
+            ("Enter encryption password", ""),
+            ("Auto-generate a 64-char high-entropy encryption password?", "y"),
+        ],
+    );
+    assert_eq!(c_bsym, 0, "bare encrypt symmetric choice failed:\n{}", out_bsym);
+    assert!(bare_sym_out.exists());
+    //    (c) Option 1 (New keypair) in bare encrypt menu
+    let bare_new_out = dir.join("bare_new.pubenc");
+    let (c_bnew, _, out_bnew) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            peer_only_ks.to_str().unwrap(),
+            "encrypt",
+            msg.to_str().unwrap(),
+            "-o",
+            bare_new_out.to_str().unwrap(),
+        ],
+        &[
+            ("Existing keypair(s) found in keystore", "\x1b[B"),
+            ("Auto-generate backup encryption password?", "y"),
+        ],
+    );
+    assert_eq!(c_bnew, 0, "bare encrypt new-keypair choice failed:\n{}", out_bnew);
+    assert!(bare_new_out.exists());
+    assert_eq!(yacrypt_core::keystore::scan_keystore(&peer_only_ks).unwrap().len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_p0_sigint_decrypt_force_preserves_target_and_live_pty_tui_smoke() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let dir =
+        std::env::temp_dir().join(format!("yacrypt_cli_p0_sigdec_tui_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("_test_home");
+    fs::create_dir_all(&home).unwrap();
+    let alice_ks = dir.join("alice_ks");
+    let pw = "p0-sigdec-tui-pass-1234";
+    yacrypt_core::keystore::generate_and_store_keys_with_label(&alice_ks, Some(pw), Some("alice"))
+        .unwrap();
+
+    // 1. Real SIGINT during `decrypt --force` preserves pre-existing target & exits 130 with zero temp files
+    let big_src = dir.join("big_dec_src.bin");
+    let f = fs::File::create(&big_src).unwrap();
+    f.set_len(16 * 1024 * 1024).unwrap();
+    drop(f);
+    let big_enc = dir.join("big_dec_src.enc");
+    yacrypt_core::file_ops::encrypt_file_symmetric(&big_src, pw, Some(&big_enc), false).unwrap();
+    let existing_target = dir.join("preserve_on_sigint_dec.bin");
+    fs::write(&existing_target, b"ORIGINAL_MUST_SURVIVE_SIGINT").unwrap();
+    {
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let hold_fd = unsafe { libc::dup(slave_fd) };
+        unsafe { libc::fcntl(hold_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let _hold = unsafe { fs::File::from_raw_fd(hold_fd) };
+        let s_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+        let mut cmd = Command::new(yacrypt_bin());
+        cmd.current_dir(&dir)
+            .env("HOME", &home)
+            .env_remove("YACRYPT_KEYSTORE")
+            .args([
+                "decrypt",
+                big_enc.to_str().unwrap(),
+                "--force",
+                "-o",
+                existing_target.to_str().unwrap(),
+            ])
+            .stdin(s_in)
+            .stdout(s_out)
+            .stderr(s_err);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        unsafe {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let mut tr = String::new();
+        let mut sent_pw = false;
+        let mut sent_sigint = false;
+        let mut buf = [0u8; 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "SIGINT decrypt timed out:\n{}", tr);
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tr.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if !sent_pw && tr.contains("Enter decryption password") {
+                        if wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline) {
+                            let _ = master.write_all(format!("{}\n", pw).as_bytes());
+                            let _ = master.flush();
+                        }
+                        sent_pw = true;
+                    }
+                    if sent_pw
+                        && !sent_sigint
+                        && (tr.contains("⏳ Deriving key") || tr.contains("⏳ Decrypting ["))
+                    {
+                        unsafe {
+                            libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                        }
+                        sent_sigint = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(sent_sigint, "decrypt progress bar did not appear:\n{}", tr);
+        assert_eq!(status.signal(), None);
+        assert_eq!(status.code(), Some(130), "decrypt SIGINT exit code:\n{}", tr);
+    }
+    assert_eq!(fs::read(&existing_target).unwrap(), b"ORIGINAL_MUST_SURVIVE_SIGINT");
+    assert!(fs::read_dir(&dir).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".yacrypt_")));
+
+    // 7. Live 80x24 PTY smoke test for `yacrypt tui` (`y` pubkey copy view -> `Esc` -> `q` clean exit + terminal restore)
+    {
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let mut ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut ws,
+                )
+            },
+            0
+        );
+        unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let hold_fd = unsafe { libc::dup(slave_fd) };
+        unsafe { libc::fcntl(hold_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let _hold = unsafe { fs::File::from_raw_fd(hold_fd) };
+        let s_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+        let mut cmd = Command::new(yacrypt_bin());
+        cmd.current_dir(&dir)
+            .env("HOME", &home)
+            .env_remove("YACRYPT_KEYSTORE")
+            .args(["--keystore-dir", alice_ks.to_str().unwrap(), "tui"])
+            .stdin(s_in)
+            .stdout(s_out)
+            .stderr(s_err);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        unsafe {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let mut tui_bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut drain_for = |m: &mut fs::File, ms: u64| {
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < end {
+                match m.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => tui_bytes.extend_from_slice(&buf[..n]),
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        };
+        drain_for(&mut master, 250);
+        master.write_all(b"y").unwrap();
+        master.flush().unwrap();
+        drain_for(&mut master, 200);
+        master.write_all(b"\x1b").unwrap();
+        master.flush().unwrap();
+        drain_for(&mut master, 150);
+        master.write_all(b"q").unwrap();
+        master.flush().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "live PTY TUI failed to exit on 'q'");
+            drain_for(&mut master, 25);
+        }
+        drain_for(&mut master, 50);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "live PTY TUI exited non-zero: {:?}", status);
+        let tui_text = String::from_utf8_lossy(&tui_bytes);
+        assert!(tui_text.contains("ycxpub1"), "live PTY TUI did not render ycxpub1");
+        assert!(tui_text.contains("ycedpub1"), "live PTY TUI did not render ycedpub1");
+        assert!(
+            tui_text.contains("\x1b[?1049l"),
+            "live PTY TUI must leave alternate screen cleanly on exit"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_p0_sigint_mid_argon2_decrypt_private_key_and_sign_key_exit_130() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_cli_sigint_kdf_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let home = dir.join("_test_home");
+    fs::create_dir_all(&home).unwrap();
+    let alice_ks = dir.join("alice_ks");
+    let pw = "p0-sigint-kdf-pass-1234";
+    yacrypt_core::keystore::generate_and_store_keys_with_label(&alice_ks, Some(pw), Some("alice"))
+        .unwrap();
+    let src = dir.join("payload.bin");
+    fs::write(&src, b"signed encrypt payload").unwrap();
+
+    let run_sigint_after_argon2 = |args: &[&str],
+                                   pw_prompt: &str|
+     -> (Option<i32>, Option<i32>, String) {
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let hold_fd = unsafe { libc::dup(slave_fd) };
+        assert!(hold_fd >= 0);
+        unsafe { libc::fcntl(hold_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let slave_hold = unsafe { fs::File::from_raw_fd(hold_fd) };
+        let s_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+        let mut cmd = Command::new(yacrypt_bin());
+        cmd.current_dir(&dir)
+            .env("HOME", &home)
+            .env_remove("YACRYPT_KEYSTORE")
+            .args(args)
+            .stdin(s_in)
+            .stdout(s_out)
+            .stderr(s_err);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        unsafe {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let mut tr = String::new();
+        let mut sent_pw = false;
+        let mut sent_sigint = false;
+        let mut buf = [0u8; 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                panic!("SIGINT mid-Argon2id timed out for {:?}:\n{}", args, tr);
+            }
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tr.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if !sent_pw && tr.contains(pw_prompt) {
+                        if wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline) {
+                            let _ = master.write_all(format!("{}\n", pw).as_bytes());
+                            let _ = master.flush();
+                        }
+                        sent_pw = true;
+                    }
+                    if sent_pw && !sent_sigint && tr.contains("⏳ Deriving key (Argon2id)") {
+                        unsafe {
+                            libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                        }
+                        sent_sigint = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        // YC-011: drain remaining PTY bytes while slave_hold is still open
+                        loop {
+                            match master.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => tr.push_str(&String::from_utf8_lossy(&buf[..n])),
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        drop(slave_hold);
+        let status = child.wait().unwrap();
+        assert!(sent_sigint, "Argon2id progress bar did not appear for {:?}:\n{}", args, tr);
+        (status.code(), status.signal(), tr)
+    };
+
+    let existing_der = dir.join("preserve_on_sigint.der");
+    fs::write(&existing_der, b"EXISTING_DER_SENTINEL").unwrap();
+    let (der_code, der_sig, der_tr) = run_sigint_after_argon2(
+        &[
+            "--keystore-dir",
+            alice_ks.to_str().unwrap(),
+            "decrypt-private-key",
+            "alice",
+            "--force",
+            "-o",
+            existing_der.to_str().unwrap(),
+        ],
+        "Enter backup password",
+    );
+    assert_eq!(der_sig, None, "decrypt-private-key must unwind cooperatively:\n{}", der_tr);
+    assert_eq!(der_code, Some(130), "decrypt-private-key SIGINT must exit 130:\n{}", der_tr);
+    assert!(
+        der_tr.contains("Cancelled by user"),
+        "decrypt-private-key SIGINT must report cooperative cancellation:\n{}",
+        der_tr
+    );
+    assert_eq!(
+        fs::read(&existing_der).unwrap(),
+        b"EXISTING_DER_SENTINEL",
+        "cancelled decrypt-private-key --force must preserve existing target untouched"
+    );
+
+    let cancelled_signed_out = dir.join("cancelled_signed.pubenc");
+    let (sk_code, sk_sig, sk_tr) = run_sigint_after_argon2(
+        &[
+            "--keystore-dir",
+            alice_ks.to_str().unwrap(),
+            "encrypt",
+            src.to_str().unwrap(),
+            "--key",
+            "alice",
+            "--sign-key",
+            "alice",
+            "-o",
+            cancelled_signed_out.to_str().unwrap(),
+        ],
+        "Enter signing private key password",
+    );
+    assert_eq!(sk_sig, None, "encrypt --sign-key must unwind cooperatively:\n{}", sk_tr);
+    assert_eq!(sk_code, Some(130), "encrypt --sign-key SIGINT must exit 130:\n{}", sk_tr);
+    assert!(
+        sk_tr.contains("Cancelled by user"),
+        "encrypt --sign-key SIGINT must report cooperative cancellation:\n{}",
+        sk_tr
+    );
+    assert!(
+        !cancelled_signed_out.exists(),
+        "cancelled encrypt --sign-key must leave zero .pubenc output"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

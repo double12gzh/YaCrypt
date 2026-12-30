@@ -3,27 +3,28 @@
 use super::{
     ensure_keystore_dir, is_explicit_key_path_syntax, load_key_labels, set_key_label,
     validate_key_backup_aad, validate_key_label, GeneratedKeys, KeyringEntry,
+    PreparedKeyPasswordChange,
 };
 use crate::constants::{
     DEFAULT_ARGON_M_COST_KIB, DEFAULT_ARGON_P_COST, DEFAULT_ARGON_T_COST, MAX_KEY_BACKUP_BYTES,
-    MAX_KEY_TEXT_BYTES, SALT_LEN, XNONCE_LEN,
+    SALT_LEN, XNONCE_LEN,
 };
 use crate::crypto::{
     decrypt_with_aad, derive_key_locked, encrypt_with_aad, pack_encrypted_blob,
     unpack_encrypted_blob_ref,
 };
 use crate::error::CryptError;
+use crate::password::generate_auto_password;
+use crate::progress::{OperationControl, ProgressStage};
 use crate::pubkey::{
     decode_x25519_pubkey_str, encode_ed25519_pubkey, encode_x25519_pubkey, is_inline_bech32_pubkey,
 };
 use crate::secret::LockedArray;
 use crate::utils::{
     compute_fingerprint, default_der_output_path, parse_aad_map, preflight_check_output_path,
-    read_regular_bytes_bounded, read_regular_string_bounded, sanitize_for_terminal,
-    validate_password_length, write_file_atomic_strict, write_file_strict,
+    read_regular_bytes_bounded, sanitize_for_terminal, validate_password_length, write_file_strict,
     write_file_strict_with_options,
 };
-use base64::{engine::general_purpose, Engine as _};
 use chacha20poly1305::aead::OsRng;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use pkcs8::{DecodePrivateKey, EncodePrivateKey};
@@ -46,9 +47,23 @@ pub fn generate_and_store_keys_in_dir(
     keystore_dir: &Path,
     password: Option<&str>,
 ) -> Result<GeneratedKeys, CryptError> {
+    let mut ctrl = OperationControl::none();
+    generate_and_store_keys_in_dir_with_control(keystore_dir, password, &mut ctrl)
+}
+
+/// 在指定 keystore 目录下生成 Ed25519 + X25519 密钥对（支持协作取消与进度阶段上报）：
+/// 在两次 Argon2id 之间与落盘写入前均检查取消令牌，取消时零文件落盘、零孤儿密钥。
+pub fn generate_and_store_keys_in_dir_with_control(
+    keystore_dir: &Path,
+    password: Option<&str>,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<GeneratedKeys, CryptError> {
+    ctrl.check_cancelled()?;
     if let Some(pw) = password {
         validate_password_length(pw)?;
     }
+
+    ctrl.report(ProgressStage::DerivingKey, 0, 0);
 
     // 1. 在页隔离锁页内存中生成 Ed25519 签名密钥对
     let mut secret_bytes = LockedArray::<32>::new_zeroed()?;
@@ -79,10 +94,7 @@ pub fn generate_and_store_keys_in_dir(
         match password {
             Some(user_pw) => (Zeroizing::new(user_pw.to_owned()), None),
             None => {
-                let mut rnd = LockedArray::<48>::new_zeroed()?;
-                OsRng.fill_bytes(&mut *rnd);
-                let auto_pw = Zeroizing::new(general_purpose::URL_SAFE_NO_PAD.encode(*rnd));
-                drop(rnd);
+                let auto_pw = generate_auto_password()?;
                 (auto_pw.clone(), Some(auto_pw))
             }
         };
@@ -99,18 +111,21 @@ pub fn generate_and_store_keys_in_dir(
     OsRng.fill_bytes(&mut nonce);
 
     let sym_key = derive_key_locked(&backup_pass, &salt, mem_kib, t_cost, p_cost)?;
+    ctrl.check_cancelled()?;
     let aad_str = format!("fp={}|type=ed25519", fingerprint);
     let aad_bytes = aad_str.as_bytes();
     let ciphertext = encrypt_with_aad(&sym_key, &nonce, pkcs8_der, aad_bytes)?;
     drop(sym_key);
     let blob = pack_encrypted_blob(mem_kib, t_cost, p_cost, &salt, &nonce, aad_bytes, &ciphertext)?;
 
+    ctrl.check_cancelled()?;
     let mut x25519_salt = [0u8; SALT_LEN];
     OsRng.fill_bytes(&mut x25519_salt);
     let mut x25519_nonce = [0u8; XNONCE_LEN];
     OsRng.fill_bytes(&mut x25519_nonce);
 
     let x25519_sym_key = derive_key_locked(&backup_pass, &x25519_salt, mem_kib, t_cost, p_cost)?;
+    ctrl.check_cancelled()?;
     let x25519_aad_str = format!("fp={}|type=x25519", fingerprint);
     let x25519_aad_bytes = x25519_aad_str.as_bytes();
     let x25519_ciphertext =
@@ -127,7 +142,9 @@ pub fn generate_and_store_keys_in_dir(
         &x25519_ciphertext,
     )?;
 
-    // 5. 全部密码学运算成功后，一次性落盘写入 keystore（若任一文件写入失败则回滚清理）
+    // 5. 全部密码学运算成功后，在落盘前最后核对取消令牌，随后一次性落盘写入 keystore（若任一文件写入失败则回滚清理）
+    ctrl.check_cancelled()?;
+    ctrl.report(ProgressStage::Committing, 0, 0);
     ensure_keystore_dir(keystore_dir)?;
 
     let pub_fname = format!("public_{}.asc", fingerprint);
@@ -195,6 +212,17 @@ pub fn load_signing_key_with_password(
     enc_path: &Path,
     password: &str,
 ) -> Result<SigningKey, CryptError> {
+    let mut ctrl = OperationControl::none();
+    load_signing_key_with_password_with_control(enc_path, password, &mut ctrl)
+}
+
+/// 从加密的 Ed25519 私钥备份文件加载 SigningKey（支持 Argon2id 阶段进度上报与协作取消）
+pub fn load_signing_key_with_password_with_control(
+    enc_path: &Path,
+    password: &str,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<SigningKey, CryptError> {
+    ctrl.check_cancelled()?;
     let data =
         read_regular_bytes_bounded(enc_path, MAX_KEY_BACKUP_BYTES, "Signing key file not found")?;
 
@@ -211,7 +239,10 @@ pub fn load_signing_key_with_password(
             ))
         })?;
 
+    ctrl.check_cancelled()?;
+    ctrl.report(ProgressStage::DerivingKey, 0, 0);
     let key = derive_key_locked(password, blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+    ctrl.check_cancelled()?;
     let plaintext =
         decrypt_with_aad(&key, blob.nonce, blob.ciphertext, blob.aad).map_err(|_| {
             CryptError::PrivateKeyUnlockFailed(
@@ -231,6 +262,7 @@ pub fn load_signing_key_with_password(
         )));
     }
 
+    ctrl.check_cancelled()?;
     Ok(signing_key)
 }
 
@@ -240,6 +272,18 @@ pub fn generate_and_store_keys_with_label(
     password: Option<&str>,
     label: Option<&str>,
 ) -> Result<GeneratedKeys, CryptError> {
+    let mut ctrl = OperationControl::none();
+    generate_and_store_keys_with_label_with_control(keystore_dir, password, label, &mut ctrl)
+}
+
+/// 生成密钥对并可选写入本地 `0600` 别名（支持协作取消与进度阶段上报；取消时绝不残留未展示口令的孤儿密钥对）
+pub fn generate_and_store_keys_with_label_with_control(
+    keystore_dir: &Path,
+    password: Option<&str>,
+    label: Option<&str>,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<GeneratedKeys, CryptError> {
+    ctrl.check_cancelled()?;
     let clean_label = match label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let clean = validate_key_label(raw)?;
@@ -258,7 +302,19 @@ pub fn generate_and_store_keys_with_label(
         None => None,
     };
 
-    let keys = generate_and_store_keys_in_dir(keystore_dir, password)?;
+    let keys = generate_and_store_keys_in_dir_with_control(keystore_dir, password, ctrl)?;
+    if let Err(cancel_err) = ctrl.check_cancelled() {
+        for p in [
+            &keys.pub_path,
+            &keys.x25519_pub_path,
+            &keys.enc_path,
+            &keys.x25519_enc_path,
+            &keys.instr_path,
+        ] {
+            let _ = fs::remove_file(p);
+        }
+        return Err(cancel_err);
+    }
     if let Some(ref lbl) = clean_label {
         if let Err(e) = set_key_label(keystore_dir, &keys.fingerprint, Some(lbl)) {
             for p in [
@@ -283,6 +339,19 @@ pub fn decrypt_backup_with_password(
     out: Option<&Path>,
     force: bool,
 ) -> Result<PathBuf, CryptError> {
+    let mut ctrl = OperationControl::none();
+    decrypt_backup_with_password_with_control(enc_path, password, out, force, &mut ctrl)
+}
+
+/// 解密备份文件并输出 Ed25519 PKCS#8 DER 私钥到目标文件（支持 Argon2id 阶段进度上报与协作取消；取消时零明文落盘并立即清零）
+pub fn decrypt_backup_with_password_with_control(
+    enc_path: &Path,
+    password: &str,
+    out: Option<&Path>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    ctrl.check_cancelled()?;
     let data =
         read_regular_bytes_bounded(enc_path, MAX_KEY_BACKUP_BYTES, "Encrypted file not found")?;
 
@@ -311,7 +380,10 @@ pub fn decrypt_backup_with_password(
         },
     )?;
 
+    ctrl.check_cancelled()?;
+    ctrl.report(ProgressStage::DerivingKey, 0, 0);
     let key = derive_key_locked(password, blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+    ctrl.check_cancelled()?;
 
     let mut plaintext =
         decrypt_with_aad(&key, blob.nonce, blob.ciphertext, blob.aad).map_err(|_| {
@@ -337,6 +409,11 @@ pub fn decrypt_backup_with_password(
         )));
     }
 
+    if let Err(cancel_err) = ctrl.check_cancelled() {
+        plaintext.zeroize();
+        return Err(cancel_err);
+    }
+    ctrl.report(ProgressStage::Committing, 0, 0);
     write_file_strict_with_options(&out_path, &plaintext, force)?;
     plaintext.zeroize();
 
@@ -569,198 +646,27 @@ pub fn change_keypair_password(
     old_password: &str,
     new_password: &str,
 ) -> Result<String, CryptError> {
-    validate_password_length(new_password)?;
-
-    let entry = find_keyring_entry(keystore_dir, selector)?;
-    let ed_candidate = entry
-        .ed25519_enc_path
-        .clone()
-        .unwrap_or_else(|| keystore_dir.join(format!("private_{}.asc.enc", entry.fingerprint)));
-    let x_candidate = entry.x25519_enc_path.clone().unwrap_or_else(|| {
-        keystore_dir.join(format!("x25519_private_{}.asc.enc", entry.fingerprint))
-    });
-
-    // 在执行 4 次 Argon2id 派生或写入任一文件前，前置拒绝符号链接与非普通私钥备份文件
-    for (role, path, present_in_scan) in [
-        ("Ed25519", &ed_candidate, entry.ed25519_enc_path.is_some()),
-        ("X25519", &x_candidate, entry.x25519_enc_path.is_some()),
-    ] {
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "Refusing to rotate password on symlink {} key backup: {}",
-                            role,
-                            path.display()
-                        ),
-                    )
-                    .into());
-                }
-                if !meta.file_type().is_file() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!(
-                            "Refusing to rotate password on non-regular {} key backup: {}",
-                            role,
-                            path.display()
-                        ),
-                    )
-                    .into());
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !present_in_scan => {
-                return Err(CryptError::Key(format!(
-                    "Missing {} encrypted private key backup for {}",
-                    role,
-                    entry.display_name()
-                )));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let ed_enc_path = &ed_candidate;
-    let x_enc_path = &x_candidate;
-
-    let ed_old_raw = read_regular_bytes_bounded(
-        ed_enc_path,
-        MAX_KEY_BACKUP_BYTES,
-        "Ed25519 private key backup missing",
-    )?;
-    let x_old_raw = read_regular_bytes_bounded(
-        x_enc_path,
-        MAX_KEY_BACKUP_BYTES,
-        "X25519 private key backup missing",
-    )?;
-
-    let ed_blob = unpack_encrypted_blob_ref(&ed_old_raw)
-        .map_err(|e| CryptError::Format(format!("Invalid Ed25519 key backup format: {}", e)))?;
-    let x_blob = unpack_encrypted_blob_ref(&x_old_raw)
-        .map_err(|e| CryptError::Format(format!("Invalid X25519 key backup format: {}", e)))?;
-
-    let ed_aad_map = parse_aad_map(ed_blob.aad)
-        .map_err(|e| CryptError::Format(format!("Invalid Ed25519 key backup AAD: {}", e)))?;
-    let x_aad_map = parse_aad_map(x_blob.aad)
-        .map_err(|e| CryptError::Format(format!("Invalid X25519 key backup AAD: {}", e)))?;
-
-    let ed_fp =
-        validate_key_backup_aad(&ed_aad_map, "ed25519", ed_enc_path, "private_", |other| {
-            CryptError::Key(format!(
-                "Ed25519 key backup AAD type mismatch: got '{}'",
-                sanitize_for_terminal(other)
-            ))
-        })?;
-    let x_fp =
-        validate_key_backup_aad(&x_aad_map, "x25519", x_enc_path, "x25519_private_", |other| {
-            CryptError::Key(format!(
-                "X25519 key backup AAD type mismatch: got '{}'",
-                sanitize_for_terminal(other)
-            ))
-        })?;
-    if ed_fp != entry.fingerprint || x_fp != entry.fingerprint {
-        return Err(CryptError::Key("Key backup AAD fingerprint mismatch".into()));
-    }
-
-    let old_ed_key = derive_key_locked(
+    let mut ctrl = OperationControl::none();
+    change_keypair_password_with_control(
+        keystore_dir,
+        selector,
         old_password,
-        ed_blob.salt,
-        ed_blob.mem_kib,
-        ed_blob.t_cost,
-        ed_blob.p_cost,
-    )?;
-    let ed_plain = decrypt_with_aad(&old_ed_key, ed_blob.nonce, ed_blob.ciphertext, ed_blob.aad)
-        .map_err(|_| {
-            CryptError::PrivateKeyUnlockFailed(
-                "Failed to unlock Ed25519 private key — wrong current password or corrupted backup"
-                    .into(),
-            )
-        })?;
-    drop(old_ed_key);
-    let sk = SigningKey::from_pkcs8_der(&ed_plain)
-        .map_err(|e| CryptError::Key(format!("Invalid Ed25519 PKCS#8 DER payload: {}", e)))?;
-    if compute_fingerprint(&sk.verifying_key().to_bytes()) != entry.fingerprint {
-        return Err(CryptError::Key("Decrypted Ed25519 key does not match fingerprint".into()));
-    }
+        new_password,
+        &mut ctrl,
+    )
+}
 
-    let old_x_key =
-        derive_key_locked(old_password, x_blob.salt, x_blob.mem_kib, x_blob.t_cost, x_blob.p_cost)?;
-    let x_plain = decrypt_with_aad(&old_x_key, x_blob.nonce, x_blob.ciphertext, x_blob.aad)
-        .map_err(|_| {
-            CryptError::PrivateKeyUnlockFailed(
-                "Failed to unlock X25519 private key — wrong current password or corrupted backup"
-                    .into(),
-            )
-        })?;
-    drop(old_x_key);
-    if x_plain.len() != 32 {
-        return Err(CryptError::Key("Invalid X25519 private key payload length".into()));
-    }
-    if let Some(ref x_pub_path) = entry.x25519_pub_path {
-        let x_pub_text = read_regular_string_bounded(
-            x_pub_path,
-            MAX_KEY_TEXT_BYTES,
-            "X25519 public key missing",
-        )?;
-        let x_pub_bytes = decode_x25519_pubkey_str(&x_pub_text)?;
-        let mut x_sec_locked = LockedArray::<32>::new_zeroed()?;
-        x_sec_locked.copy_from_slice(&x_plain);
-        let derived_x_pub = X25519PublicKey::from(&StaticSecret::from(*x_sec_locked)).to_bytes();
-        drop(x_sec_locked);
-        if derived_x_pub.as_slice() != x_pub_bytes.as_slice() {
-            return Err(CryptError::Key(
-                "Decrypted X25519 private key does not match x25519_public_<FP>.asc".into(),
-            ));
-        }
-    }
-
-    let mem_kib = DEFAULT_ARGON_M_COST_KIB;
-    let t_cost = DEFAULT_ARGON_T_COST;
-    let p_cost = DEFAULT_ARGON_P_COST;
-    let canonical_ed_aad = format!("fp={}|type=ed25519", entry.fingerprint);
-    let canonical_x_aad = format!("fp={}|type=x25519", entry.fingerprint);
-
-    let mut new_ed_salt = [0u8; SALT_LEN];
-    OsRng.fill_bytes(&mut new_ed_salt);
-    let mut new_ed_nonce = [0u8; XNONCE_LEN];
-    OsRng.fill_bytes(&mut new_ed_nonce);
-    let new_ed_key = derive_key_locked(new_password, &new_ed_salt, mem_kib, t_cost, p_cost)?;
-    let new_ed_ct =
-        encrypt_with_aad(&new_ed_key, &new_ed_nonce, &ed_plain, canonical_ed_aad.as_bytes())?;
-    drop(new_ed_key);
-    let new_ed_packed = pack_encrypted_blob(
-        mem_kib,
-        t_cost,
-        p_cost,
-        &new_ed_salt,
-        &new_ed_nonce,
-        canonical_ed_aad.as_bytes(),
-        &new_ed_ct,
-    )?;
-
-    let mut new_x_salt = [0u8; SALT_LEN];
-    OsRng.fill_bytes(&mut new_x_salt);
-    let mut new_x_nonce = [0u8; XNONCE_LEN];
-    OsRng.fill_bytes(&mut new_x_nonce);
-    let new_x_key = derive_key_locked(new_password, &new_x_salt, mem_kib, t_cost, p_cost)?;
-    let new_x_ct =
-        encrypt_with_aad(&new_x_key, &new_x_nonce, &x_plain, canonical_x_aad.as_bytes())?;
-    drop(new_x_key);
-    let new_x_packed = pack_encrypted_blob(
-        mem_kib,
-        t_cost,
-        p_cost,
-        &new_x_salt,
-        &new_x_nonce,
-        canonical_x_aad.as_bytes(),
-        &new_x_ct,
-    )?;
-
-    write_file_atomic_strict(ed_enc_path, &new_ed_packed)?;
-    if let Err(e) = write_file_atomic_strict(x_enc_path, &new_x_packed) {
-        let _ = write_file_atomic_strict(ed_enc_path, &ed_old_raw);
-        return Err(e.into());
-    }
-
-    Ok(entry.fingerprint)
+/// 轮换本地密钥对备份口令（支持 4 次 Argon2id 之间与落盘前的协作取消，取消时原备份文件完好无损）
+pub fn change_keypair_password_with_control(
+    keystore_dir: &Path,
+    selector: &str,
+    old_password: &str,
+    new_password: &str,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<String, CryptError> {
+    ctrl.check_cancelled()?;
+    validate_password_length(new_password)?;
+    PreparedKeyPasswordChange::prepare(keystore_dir, selector)?
+        .unlock_with_old_password_with_control(old_password, ctrl)?
+        .finish_rotation_with_control(new_password, ctrl)
 }

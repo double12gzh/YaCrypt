@@ -1576,3 +1576,543 @@ fn tui_inline_bech32m_external_recipient_and_signer_verification() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[allow(clippy::cognitive_complexity)] // 多步骤 P0 TUI 回归复用单套 Argon2id 密钥夹具以控制测试耗时
+fn tui_p0_pubkey_copy_view_key_verify_and_symmetric_auto_password() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_p0_ux_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ks = dir.join("ks");
+    let pw = "tui-p0-verify-pass-1234";
+    let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+    let expected_x = std::fs::read_to_string(&keys.x25519_pub_path).unwrap();
+    let expected_ed = std::fs::read_to_string(&keys.pub_path).unwrap();
+
+    let mut app = TuiApp::new(ks.clone());
+
+    // 1. Keyring caches Bech32m pubkeys and 'y' opens PublicKeyCopyView
+    let cached = app.keyring_bech32.get(&keys.fingerprint).expect("bech32 cached");
+    assert_eq!(cached.0.as_deref(), Some(expected_x.trim()));
+    assert_eq!(cached.1.as_deref(), Some(expected_ed.trim()));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    match &app.modal {
+        ModalState::PublicKeyCopyView { x25519_bech32, ed25519_bech32, fingerprint, .. } => {
+            assert_eq!(fingerprint, &keys.fingerprint);
+            assert_eq!(x25519_bech32.as_deref(), Some(expected_x.trim()));
+            assert_eq!(ed25519_bech32.as_deref(), Some(expected_ed.trim()));
+        }
+        other => panic!("expected PublicKeyCopyView, got {:?}", other),
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // 2. 'v' opens VerifyKeypair prompt; wrong password retries, right password shows KeyVerifyResult
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::VerifyKeypair, .. }
+    ));
+
+    app.password_buf = Zeroizing::new("wrong-verify-pw".into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::VerifyKeypair, .. }
+    ));
+    assert!(app.password_buf.is_empty());
+    assert!(app.modal_error.is_some());
+
+    app.password_buf = Zeroizing::new(pw.into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    match &app.modal {
+        ModalState::KeyVerifyResult { report } => {
+            assert_eq!(report.fingerprint, keys.fingerprint);
+            assert!(report.keystore_dir_strict);
+            assert!(report.ed25519_pub_verified);
+            assert!(report.x25519_pub_verified);
+            assert!(report.permission_warnings.is_empty());
+        }
+        other => panic!("expected KeyVerifyResult, got {:?}", other),
+    }
+    assert_eq!(app.status_kind, StatusKind::Success);
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+
+    // Permissive 0644 private key surfaces Warning status & permission_warnings in KeyVerifyResult
+    std::fs::set_permissions(&keys.x25519_enc_path, std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    app.password_buf = Zeroizing::new(pw.into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    match &app.modal {
+        ModalState::KeyVerifyResult { report } => {
+            assert_eq!(report.permission_warnings.len(), 1);
+            assert_eq!(report.permission_warnings[0].actual_mode, 0o644);
+        }
+        other => panic!("expected KeyVerifyResult with warning, got {:?}", other),
+    }
+    assert_eq!(app.status_kind, StatusKind::Warning);
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    std::fs::set_permissions(&keys.x25519_enc_path, std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+
+    // 3. SymmetricPassword auto-generate (Ctrl+G) chains GeneratedPasswordDisplay -> OperationSummary(EncryptSymmetric)
+    let src = dir.join("sym_auto_src.txt");
+    let enc_out = dir.join("sym_auto_out.enc");
+    let dec_out = dir.join("sym_auto_dec.txt");
+    std::fs::write(&src, b"auto-generated symmetric password payload").unwrap();
+
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = src.to_string_lossy().to_string();
+    app.enc_output_path = enc_out.to_string_lossy().to_string();
+    app.enc_key_choice = 1; // Symmetric SGPGv3
+    app.trigger_encrypt_action();
+    assert_eq!(app.modal, ModalState::SymmetricPassword { focus_field: 0 });
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        app.modal,
+        ModalState::GeneratedPasswordDisplay { ref fingerprint, confirmed_saved: false, .. }
+            if fingerprint.is_empty()
+    ));
+    let generated_pw = app.one_time_backup_pass.as_ref().expect("auto password stored").clone();
+    assert_eq!(generated_pw.len(), 64);
+
+    // Confirmation lock prevents closing before Space
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.one_time_backup_pass.is_some());
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.one_time_backup_pass.is_none());
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary { kind: SummaryKind::EncryptSymmetric, .. }
+    ));
+
+    // Decrypt using the captured auto-generated password -> exact roundtrip!
+    yacrypt_core::file_ops::decrypt_file_symmetric(&enc_out, &generated_pw, Some(&dec_out), false)
+        .unwrap();
+    assert_eq!(std::fs::read(&dec_out).unwrap(), b"auto-generated symmetric password payload");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tui_p0_async_background_worker_completes_and_esc_cancels_safely() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_p0_async_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ks = dir.join("ks");
+    let pw = "tui-p0-async-pass-1234";
+    let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+    // 1. Background encrypt + decrypt roundtrip with polling
+    let src = dir.join("payload_512k.bin");
+    let payload: Vec<u8> = (0..(512 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+    std::fs::write(&src, &payload).unwrap();
+    let enc_out = dir.join("async_out.pubenc");
+    let dec_out = dir.join("async_dec.bin");
+
+    let mut app = TuiApp::new(ks.clone());
+    app.enable_background_worker();
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = src.to_string_lossy().to_string();
+    app.enc_output_path = enc_out.to_string_lossy().to_string();
+    app.enc_key_choice = 2; // existing keypair
+    app.enc_sign_file = false;
+    app.trigger_encrypt_action();
+    assert!(app.has_active_job(), "async worker should be running");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.has_active_job() {
+        assert!(std::time::Instant::now() < deadline, "background encrypt timed out");
+        app.poll_background_job();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary { kind: SummaryKind::EncryptExistingUnsigned, .. }
+    ));
+    app.modal = ModalState::None;
+
+    // Background decrypt
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_input_path = enc_out.to_string_lossy().to_string();
+    app.dec_output_path = dec_out.to_string_lossy().to_string();
+    app.dec_require_sig = false;
+    app.update_decrypt_inspection();
+    app.trigger_decrypt_action();
+    app.password_buf = Zeroizing::new(pw.into());
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.has_active_job());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.has_active_job() {
+        assert!(std::time::Instant::now() < deadline, "background decrypt timed out");
+        app.poll_background_job();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary { kind: SummaryKind::DecryptPubenc, .. }
+    ));
+    assert_eq!(std::fs::read(&dec_out).unwrap(), payload);
+    app.modal = ModalState::None;
+
+    // 2. Pressing Esc during background symmetric encrypt (Argon2id + 4 MiB stream) cancels safely & preserves --force target
+    let big_src = dir.join("big_cancel.bin");
+    let f = std::fs::File::create(&big_src).unwrap();
+    f.set_len(4 * 1024 * 1024).unwrap();
+    drop(f);
+    let precious = dir.join("precious_async.enc");
+    std::fs::write(&precious, b"PRESERVE_ON_TUI_ESC").unwrap();
+
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = big_src.to_string_lossy().to_string();
+    app.enc_output_path = precious.to_string_lossy().to_string();
+    app.enc_key_choice = 1; // Symmetric SGPGv3 (starts with Argon2id -> plenty of time to press Esc)
+    app.enc_force = true;
+    app.trigger_encrypt_action();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    assert!(app.has_active_job());
+
+    // Press Esc immediately -> sets cooperative cancel flag!
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.active_job_view().is_some_and(|v| v.cancel_requested));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.has_active_job() {
+        assert!(std::time::Instant::now() < deadline, "background cancel timed out");
+        app.poll_background_job();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app.status_kind, StatusKind::Warning);
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(
+        std::fs::read(&precious).unwrap(),
+        b"PRESERVE_ON_TUI_ESC",
+        "Esc cancel must preserve existing --force target"
+    );
+    assert!(
+        std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".yacrypt_")),
+        "Esc cancel must leave zero temp files"
+    );
+    let _ = keys;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tui_p0_async_cancel_generate_keypair_and_change_password_leaves_zero_orphans() {
+    use yacrypt_core::keystore::{scan_keystore, PreparedKeyVerify};
+
+    let dir =
+        std::env::temp_dir().join(format!("yacrypt_tui_p0_gen_cancel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ks = dir.join("ks");
+
+    // 1. Ctrl+C mid-GenerateKeypair (auto-generated password) must cancel BEFORE writing any unrecoverable keypair!
+    let mut app = TuiApp::new(ks.clone());
+    app.enable_background_worker();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // 0 -> 3
+    app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // 3 -> 4
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.has_active_job(), "GenerateKeypair background worker must start");
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app.has_active_job() {
+        assert!(std::time::Instant::now() < deadline, "GenerateKeypair cancel timed out");
+        app.poll_background_job();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.should_quit, "Ctrl+C during active job must quit once worker cancels");
+    assert!(
+        !ks.exists() || scan_keystore(&ks).unwrap().is_empty(),
+        "Ctrl+C mid-GenerateKeypair must NOT leave an unrecoverable orphan keypair on disk"
+    );
+
+    // 2. Esc mid-ChangeKeyPassword must cancel cleanly and leave original backup password intact
+    let old_pw = "old-tui-cancel-pw-1234";
+    let new_pw = "new-tui-cancel-pw-5678";
+    let keys = generate_and_store_keys_in_dir(&ks, Some(old_pw)).unwrap();
+    let mut app2 = TuiApp::new(ks.clone());
+    app2.enable_background_worker();
+    app2.handle_key_event(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(matches!(app2.modal, ModalState::ChangeKeyPassword { .. }));
+    app2.old_password_buf = Zeroizing::new(old_pw.into());
+    app2.password_buf = Zeroizing::new(new_pw.into());
+    app2.confirm_buf = Zeroizing::new(new_pw.into());
+    app2.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // 0 -> 1
+    app2.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // 1 -> 2
+    app2.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app2.has_active_job(), "ChangeKeyPassword background worker must start");
+
+    app2.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while app2.has_active_job() {
+        assert!(std::time::Instant::now() < deadline2, "ChangeKeyPassword cancel timed out");
+        app2.poll_background_job();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(app2.status_kind, StatusKind::Warning);
+    assert_eq!(app2.modal, ModalState::None);
+    assert!(
+        PreparedKeyVerify::prepare(&ks, &keys.fingerprint).unwrap().execute(old_pw).is_ok(),
+        "cancelled password rotation must keep old password valid"
+    );
+
+    // 3. Symmetric GeneratedPasswordDisplay lock warning & close status use encryption password copy
+    app2.one_time_backup_pass = Some(Zeroizing::new("Z".repeat(64)));
+    app2.modal = ModalState::GeneratedPasswordDisplay {
+        fingerprint: String::new(),
+        confirmed_saved: false,
+        plain_copy_mode: false,
+    };
+    app2.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app2.modal_error.as_deref().is_some_and(|e| e.contains("encryption password")),
+        "lock warning should say encryption password: {:?}",
+        app2.modal_error
+    );
+    app2.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    app2.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app2.status_msg.contains("encryption password"),
+        "close status should say encryption password: {}",
+        app2.status_msg
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tui_ctrl_c_race_after_commit_preserves_one_time_password_modal() {
+    use super::worker::{worker_test_progress, BackgroundJobOutcome};
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+    use std::time::Instant;
+    use yacrypt_core::{
+        keystore::GeneratedKeys,
+        progress::{ProgressStage, ProgressUpdate},
+        workflow::NewKeyEncryptOutcome,
+        SigningKey,
+    };
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_ctrlc_race_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ks = dir.join("ks");
+    let fake_fp = "A".repeat(64);
+    let make_keys = |pw: &str| GeneratedKeys {
+        fingerprint: fake_fp.clone(),
+        signing_key: SigningKey::from_bytes(&[7u8; 32]),
+        x25519_pub_path: ks.join("x25519_public.asc"),
+        x25519_enc_path: ks.join("x25519_private.asc.enc"),
+        enc_path: ks.join("private.asc.enc"),
+        pub_path: ks.join("public.asc"),
+        instr_path: ks.join("recovery.txt"),
+        auto_generated_password: Some(Zeroizing::new(pw.to_string())),
+    };
+
+    // Cover all 3 auto-generated password job types racing with Ctrl+C right after disk commit:
+    // 1. GenerateKeypair
+    // 2. EncryptNewKeypair
+    // 3. EncryptSymmetric (auto-password)
+    let cases: Vec<(BackgroundJobKind, &str, BackgroundJobOutcome)> = vec![
+        (
+            BackgroundJobKind::GenerateKeypair,
+            "GenKeyAutoPass-0123456789abcdef-0123456789abcdef-0123456789abcde",
+            BackgroundJobOutcome::GenerateKeypair {
+                result: Ok(make_keys(
+                    "GenKeyAutoPass-0123456789abcdef-0123456789abcdef-0123456789abcde",
+                )),
+            },
+        ),
+        (
+            BackgroundJobKind::EncryptNewKeypair,
+            "NewEncAutoPass-0123456789abcdef-0123456789abcdef-0123456789abcde",
+            BackgroundJobOutcome::EncryptNewKeypair {
+                result: Ok(NewKeyEncryptOutcome {
+                    keys: make_keys(
+                        "NewEncAutoPass-0123456789abcdef-0123456789abcdef-0123456789abcde",
+                    ),
+                    encrypted_file: dir.join("out.pubenc"),
+                    instructions_file: dir.join("out.pubenc.decrypt.txt"),
+                    instructions_written: false,
+                    instructions_skipped: true,
+                    instructions_error: None,
+                }),
+            },
+        ),
+        (
+            BackgroundJobKind::EncryptSymmetric,
+            "SymEncAutoPass-0123456789abcdef-0123456789abcdef-0123456789abcde",
+            BackgroundJobOutcome::EncryptSymmetric {
+                result: Ok(dir.join("out.enc")),
+                auto_password: Some(Zeroizing::new(
+                    "SymEncAutoPass-0123456789abcdef-0123456789abcdef-0123456789abcde".into(),
+                )),
+            },
+        ),
+    ];
+
+    for (kind, expected_pw, outcome) in cases {
+        let mut app = TuiApp::new(ks.clone());
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(worker_test_progress(ProgressUpdate {
+            stage: ProgressStage::Committing,
+            processed_bytes: 0,
+            total_bytes: 0,
+        }));
+        app.install_test_active_job(
+            kind,
+            "Committing...",
+            Instant::now(),
+            Arc::new(AtomicBool::new(false)),
+            progress,
+            rx,
+        );
+        // Simulate worker having already committed to disk right as Ctrl+C arrives
+        tx.send(outcome).unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.quit_after_job, "{kind:?}: Ctrl+C during active job must arm quit_after_job");
+        assert!(!app.should_quit, "{kind:?}: must wait for worker outcome before quitting");
+
+        assert!(app.poll_background_job(), "{kind:?}: poll must process completed outcome");
+        assert!(!app.has_active_job());
+        assert!(
+            !app.should_quit,
+            "{kind:?}: must NOT auto-quit and strand unrecoverable disk artifact when one-time password was generated"
+        );
+        assert!(
+            !app.quit_after_job,
+            "{kind:?}: quit_after_job must reset to false once deferred for password display"
+        );
+        assert!(
+            matches!(app.modal, ModalState::GeneratedPasswordDisplay { .. }),
+            "{kind:?}: GeneratedPasswordDisplay modal must stay open, got {:?}",
+            app.modal
+        );
+        assert_eq!(
+            app.one_time_backup_pass.as_deref().map(String::as_str),
+            Some(expected_pw),
+            "{kind:?}: one-time password buffer must NOT be wiped before user sees it"
+        );
+        assert_eq!(app.status_kind, StatusKind::Warning);
+        assert!(
+            app.status_msg.contains("save password first")
+                && app.status_msg.contains("Ctrl+C again to quit"),
+            "{kind:?}: expected concise warning status guiding user to save password, got {:?}",
+            app.status_msg
+        );
+        assert_eq!(
+            app.modal_error.as_deref(),
+            Some(app.status_msg.as_str()),
+            "{kind:?}: modal_error must mirror the deferred Ctrl+C warning inside the modal & plain-copy view"
+        );
+
+        // Pressing Ctrl+C directly on the modal still force-quits and wipes the secret buffer
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.should_quit, "{kind:?}: explicit Ctrl+C on modal must still force-quit");
+        assert!(
+            app.one_time_backup_pass.is_none(),
+            "{kind:?}: force-quit Ctrl+C must wipe one_time_backup_pass"
+        );
+    }
+
+    // Sanity check: when a job finishes WITHOUT opening GeneratedPasswordDisplay (e.g., manual symmetric encrypt),
+    // Ctrl+C still honors quit_after_job and exits cleanly.
+    let mut app = TuiApp::new(ks);
+    let (tx, rx) = mpsc::channel();
+    let progress = Arc::new(worker_test_progress(ProgressUpdate {
+        stage: ProgressStage::Committing,
+        processed_bytes: 0,
+        total_bytes: 0,
+    }));
+    app.install_test_active_job(
+        BackgroundJobKind::EncryptSymmetric,
+        "Committing...",
+        Instant::now(),
+        Arc::new(AtomicBool::new(false)),
+        progress,
+        rx,
+    );
+    tx.send(BackgroundJobOutcome::EncryptSymmetric {
+        result: Ok(dir.join("manual.enc")),
+        auto_password: None,
+    })
+    .unwrap();
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(app.poll_background_job());
+    assert!(app.should_quit, "non-auto-password job should still quit on Ctrl+C");
+    assert!(!app.quit_after_job);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tui_live_worker_ctrl_c_race_after_commit_preserves_usable_password() {
+    let dir =
+        std::env::temp_dir().join(format!("yacrypt_tui_live_ctrlc_race_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let live_ks = dir.join("live_race_ks");
+
+    // Live spawned worker thread race: GenerateKeypair commits on worker thread, then Ctrl+C arrives
+    // right before the UI event loop polls `poll_background_job` -> must preserve one-time password
+    // that actually unlocks the newly committed keypair on disk!
+    let mut live_app = TuiApp::new(live_ks.clone());
+    live_app.enable_background_worker();
+    live_app.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    live_app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    live_app.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    live_app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(live_app.has_active_job());
+    let commit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while yacrypt_core::keystore::scan_keystore(&live_ks)
+        .map(|v| v.first().is_none_or(|k| k.x25519_enc_path.is_none() || k.instr_path.is_none()))
+        .unwrap_or(true)
+    {
+        assert!(std::time::Instant::now() < commit_deadline, "live GenerateKeypair timed out");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    live_app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(live_app.quit_after_job);
+    let poll_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while live_app.has_active_job() {
+        assert!(std::time::Instant::now() < poll_deadline, "live poll timed out");
+        live_app.poll_background_job();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!live_app.should_quit, "live race must preserve GeneratedPasswordDisplay");
+    assert!(!live_app.quit_after_job);
+    assert!(matches!(live_app.modal, ModalState::GeneratedPasswordDisplay { .. }));
+    assert!(live_app.modal_error.is_some());
+    let saved_pw = live_app
+        .one_time_backup_pass
+        .as_deref()
+        .expect("one-time backup password must remain intact after live race")
+        .to_string();
+    let fp_on_disk =
+        yacrypt_core::keystore::scan_keystore(&live_ks).unwrap()[0].fingerprint.clone();
+    assert!(
+        yacrypt_core::keystore::PreparedKeyVerify::prepare(&live_ks, &fp_on_disk)
+            .unwrap()
+            .execute(&saved_pw)
+            .is_ok(),
+        "preserved one-time password must actually unlock the committed keypair"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -6,6 +6,7 @@ mod encrypt;
 mod keyring;
 mod modals;
 mod types;
+mod worker;
 
 #[cfg(test)]
 mod tests;
@@ -14,10 +15,13 @@ pub use types::{
     ActiveTab, CompanionInstrStatus, FileBrowserEntry, FileBrowserTarget, ModalState,
     PasswordAction, StatusKind, SummaryKind,
 };
+#[cfg(test)]
+pub(crate) use worker::worker_test_progress;
+pub use worker::{ActiveJobView, BackgroundJobKind};
 
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 use types::{new_secret_buffer, plain_char, push_secret_char, reset_secret_buffer};
 use yacrypt_core::{
     keystore::KeyringEntry,
@@ -37,6 +41,7 @@ pub struct TuiApp {
 
     // Keyring tab state
     pub keyring: Vec<KeyringEntry>,
+    pub keyring_bech32: BTreeMap<String, (Option<String>, Option<String>)>,
     pub selected_key_idx: usize,
 
     // Encrypt tab state
@@ -95,11 +100,16 @@ pub struct TuiApp {
 
     pub(super) drain_events_requested: bool,
     pub(super) pending_browser_return_modal: Option<ModalState>,
+    pub(super) pending_verify_fp: Option<String>,
+    pub(crate) async_worker_enabled: bool,
+    pub(crate) quit_after_job: bool,
+    pub(crate) active_job: Option<worker::ActiveBackgroundJob>,
     pub viewport_size: (u16, u16),
 }
 
 impl Drop for TuiApp {
     fn drop(&mut self) {
+        self.wait_for_active_job_cancel();
         self.clear_secret_buffers();
         self.clear_generated_password();
     }
@@ -120,6 +130,7 @@ impl TuiApp {
             should_quit: false,
             quit_confirm_pending: false,
             keyring: Vec::new(),
+            keyring_bech32: BTreeMap::new(),
             selected_key_idx: 0,
             enc_focus: 0,
             enc_editing: false,
@@ -166,6 +177,10 @@ impl TuiApp {
                 .into(),
             drain_events_requested: false,
             pending_browser_return_modal: None,
+            pending_verify_fp: None,
+            async_worker_enabled: false,
+            quit_after_job: false,
+            active_job: None,
             viewport_size: (80, 24),
         };
         app.refresh_keyring();
@@ -355,6 +370,9 @@ impl TuiApp {
     /// 处理 Bracketed Paste 终端粘贴事件：自动剥离 CR/LF 等控制字符、BiDi 欺骗符与零宽字符，避免粘贴换行提前误提交半截口令或触发视觉欺骗。
     /// 全路径直接流式迭代字符并写入预分配 `Zeroizing<String>` 或目标字段，严禁在堆上分配未清零的临时明文副本。
     pub fn handle_paste_event(&mut self, pasted: &str) {
+        if self.active_job.is_some() {
+            return;
+        }
         let mut filtered = pasted.chars().filter(|c| !is_terminal_unsafe_char(*c)).peekable();
         if filtered.peek().is_none() {
             return;
@@ -473,6 +491,20 @@ impl TuiApp {
     where
         F: FnMut(&Self),
     {
+        if self.active_job.is_some() {
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+            {
+                self.quit_after_job = true;
+                self.request_cancel_active_job();
+            } else if key.code == KeyCode::Esc {
+                self.request_cancel_active_job();
+            } else if key.code == KeyCode::F(2) || plain_char(key) == Some('L') {
+                self.toggle_lang();
+            }
+            return;
+        }
+
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
         {

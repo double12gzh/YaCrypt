@@ -11,6 +11,7 @@ use ratatui::{
     Frame,
 };
 use yacrypt_core::{
+    keystore::KeyringEntry,
     utils::sanitize_for_terminal,
     workflow::{InspectedFile, PubencInfo, SgpgInfo},
 };
@@ -26,35 +27,107 @@ pub(super) fn render_keyring_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     render_keyring_details(frame, app, cols[1], sel_idx);
 }
 
+fn truncate_display_width(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 || Line::from(text).width() <= max_cols {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    let limit = max_cols.saturating_sub(1);
+    for ch in text.chars() {
+        let mut buf = [0u8; 4];
+        let s: &str = ch.encode_utf8(&mut buf);
+        let w = Line::from(s).width();
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn keyring_shortcut_footer_lines(lang: UiLang, inner_w: u16) -> Option<(Vec<Line<'static>>, u16)> {
+    let style = Style::default().fg(Color::DarkGray);
+    if inner_w >= 32 {
+        let lines = match lang {
+            UiLang::En => vec![
+                Line::from(Span::styled("Enter:Use n:New y:Copy v:Verify", style)),
+                Line::from(Span::styled("e:Exp i:Imp l:Lbl p:Pw r:Ref", style)),
+            ],
+            UiLang::Zh => vec![
+                Line::from(Span::styled("Enter:用 n:新建 y:复制 v:自检", style)),
+                Line::from(Span::styled("e:导出 i:导入 l:别名 p:改密 r:刷", style)),
+            ],
+        };
+        Some((lines, 3))
+    } else if inner_w >= 18 {
+        let lines = match lang {
+            UiLang::En => vec![
+                Line::from(Span::styled("Enter:Use n:New", style)),
+                Line::from(Span::styled("y:Copy v:Verify", style)),
+                Line::from(Span::styled("e:Exp i:Imp l/p/r", style)),
+            ],
+            UiLang::Zh => vec![
+                Line::from(Span::styled("Enter:用 n:新建", style)),
+                Line::from(Span::styled("y:复制 v:自检", style)),
+                Line::from(Span::styled("e:导 i:入 l/p/r", style)),
+            ],
+        };
+        Some((lines, 4))
+    } else {
+        None
+    }
+}
+
 fn render_keyring_list(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usize) {
     let list_title = match app.lang {
-        UiLang::En => format!(
-            " Local Keyring ({}) (↑/↓ | Enter: Use | n: New | e: Export | i: Import | l: Label | p: Passwd | r: Refresh) ",
-            app.keyring.len()
-        ),
-        UiLang::Zh => format!(
-            " 本地密钥环 ({}) (↑/↓ | Enter: 选用 | n: 新建 | e: 导出 | i: 导入 | l: 别名 | p: 改密 | r: 刷新) ",
-            app.keyring.len()
-        ),
+        UiLang::En => format!(" Keyring ({}) · ↑/↓ ", app.keyring.len()),
+        UiLang::Zh => format!(" 密钥环 ({}) · ↑/↓ ", app.keyring.len()),
     };
     let list_block = Block::default().borders(Borders::ALL).title(list_title);
-    let inner_list_area = list_block.inner(area);
+    let inner_area = list_block.inner(area);
     frame.render_widget(list_block, area);
 
-    if inner_list_area.width == 0 || inner_list_area.height == 0 {
+    if inner_area.width == 0 || inner_area.height == 0 {
         return;
     }
 
-    let visible_count = usize::from(inner_list_area.height);
-    let available_width = usize::from(inner_list_area.width);
+    let (list_area, footer_spec) = match keyring_shortcut_footer_lines(app.lang, inner_area.width) {
+        Some((lines, footer_h)) if inner_area.height >= footer_h + 3 => {
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(3), Constraint::Length(footer_h)])
+                .split(inner_area);
+            (parts[0], Some((parts[1], lines)))
+        }
+        _ => (inner_area, None),
+    };
+
+    let visible_count = usize::from(list_area.height);
+    let available_width = usize::from(list_area.width);
     let start = sel_idx.saturating_add(1).saturating_sub(visible_count);
     let end = start.saturating_add(visible_count).min(app.keyring.len());
 
     let items: Vec<ListItem> = if app.keyring.is_empty() {
-        vec![ListItem::new(app.lang.pick(
+        let single_line = app.lang.pick(
             "  (No keypairs in keystore — press 'n' to generate)",
             "  (本地密钥库暂无密钥 — 按 'n' 生成新密钥对)",
-        ))]
+        );
+        if available_width >= Line::from(single_line).width() || list_area.height < 2 {
+            vec![ListItem::new(single_line)]
+        } else {
+            vec![
+                ListItem::new(
+                    app.lang.pick("  (No keypairs in keystore)", "  (本地密钥库暂无密钥)"),
+                ),
+                ListItem::new(
+                    app.lang
+                        .pick("  Press 'n' or Enter to create", "  按 'n' 或 Enter 生成新密钥对"),
+                ),
+            ]
+        }
     } else {
         app.keyring
             .iter()
@@ -73,7 +146,7 @@ fn render_keyring_list(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usi
                     <= available_width
                 {
                     full_prefix
-                } else if inner_list_area.width >= 4 {
+                } else if list_area.width >= 4 {
                     cursor.to_string()
                 } else {
                     String::new()
@@ -87,124 +160,313 @@ fn render_keyring_list(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usi
             })
             .collect()
     };
-    frame.render_widget(List::new(items), inner_list_area);
+    frame.render_widget(List::new(items), list_area);
+
+    if let Some((footer_area, lines)) = footer_spec {
+        let footer = Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+        frame.render_widget(footer, footer_area);
+    }
+}
+
+fn push_aligned_bech32_lines(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &'static str,
+    value: Option<&str>,
+    missing_text: &str,
+    inner_w: usize,
+) {
+    let prefix_style = Style::default().fg(Color::Cyan);
+    let key_style = Style::default().fg(Color::Green);
+    let Some(raw) = value else {
+        lines.push(Line::from(vec![
+            Span::styled(prefix, prefix_style),
+            Span::raw(missing_text.to_string()),
+        ]));
+        return;
+    };
+    let prefix_w = Line::from(prefix).width();
+    if inner_w == 0 || inner_w >= prefix_w + raw.len() || inner_w <= prefix_w + 8 {
+        lines.push(Line::from(vec![
+            Span::styled(prefix, prefix_style),
+            Span::styled(raw.to_string(), key_style),
+        ]));
+        return;
+    }
+    let chunk_chars = inner_w - prefix_w;
+    let indent = " ".repeat(prefix_w);
+    let chars: Vec<char> = raw.chars().collect();
+    for (idx, chunk) in chars.chunks(chunk_chars).enumerate() {
+        let part: String = chunk.iter().collect();
+        if idx == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(prefix, prefix_style),
+                Span::styled(part, key_style),
+            ]));
+        } else {
+            lines.push(Line::from(vec![Span::raw(indent.clone()), Span::styled(part, key_style)]));
+        }
+    }
+}
+
+fn build_compact_keyring_details(
+    app: &TuiApp,
+    entry: &KeyringEntry,
+    inner_w: usize,
+) -> Vec<Line<'static>> {
+    let short_fp = entry.short_fingerprint();
+    let header_text = match (&entry.label, app.lang) {
+        (Some(lbl), UiLang::En) => {
+            format!("Alias: [{}] · {}", sanitize_for_terminal(lbl), short_fp)
+        }
+        (Some(lbl), UiLang::Zh) => {
+            format!("别名: [{}] · {}", sanitize_for_terminal(lbl), short_fp)
+        }
+        (None, UiLang::En) => format!("FP: {} (l:Label)", short_fp),
+        (None, UiLang::Zh) => format!("指纹: {} (l:别名)", short_fp),
+    };
+    let (x_bech, ed_bech) = app
+        .keyring_bech32
+        .get(&entry.fingerprint)
+        .map(|(x, ed)| (x.as_deref(), ed.as_deref()))
+        .unwrap_or((None, None));
+    let missing = app.lang.pick("❌ Missing", "❌ 缺失");
+    let mark = |opt: &Option<std::path::PathBuf>| {
+        if opt.is_some() {
+            "✅"
+        } else {
+            app.lang.pick("❌ No", "❌ 缺")
+        }
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            truncate_display_width(&header_text, inner_w),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            app.lang.pick(
+                "Bech32m PubKeys ('y':Copy | 'v':Verify):",
+                "Bech32m 公钥 (y:复制 | v:自检):",
+            ),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    push_aligned_bech32_lines(&mut lines, "X25519:  ", x_bech, missing, inner_w);
+    push_aligned_bech32_lines(&mut lines, "Ed25519: ", ed_bech, missing, inner_w);
+    lines.push(Line::from(Span::styled(
+        app.lang.pick("Keystore Files (Role & Secrecy):", "关联密钥文件 (用途与保密级别):"),
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    )));
+    match app.lang {
+        UiLang::En => {
+            lines.push(Line::from(format!(
+                " • Ed25519 Pub  [Public·Verify]: {}",
+                mark(&entry.ed25519_pub_path)
+            )));
+            lines.push(Line::from(format!(
+                " • Ed25519 Priv [SECRET·Sign]:   {}",
+                mark(&entry.ed25519_enc_path)
+            )));
+            lines.push(Line::from(format!(
+                " • X25519  Pub  [Public·Enc]:    {}",
+                mark(&entry.x25519_pub_path)
+            )));
+            lines.push(Line::from(format!(
+                " • X25519  Priv [SECRET·Dec!]:   {}",
+                mark(&entry.x25519_enc_path)
+            )));
+            lines.push(Line::from(format!(
+                " • Recovery Note [Local Ref]:    {}",
+                mark(&entry.instr_path)
+            )));
+            lines.push(Line::from(Span::styled(
+                "Cross-Machine: .asc.enc+pw only | ?:Guide",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+        UiLang::Zh => {
+            lines.push(Line::from(format!(
+                " • Ed25519 公钥 [公开·验签]:   {}",
+                mark(&entry.ed25519_pub_path)
+            )));
+            lines.push(Line::from(format!(
+                " • Ed25519 私钥 [绝密·签名]:   {}",
+                mark(&entry.ed25519_enc_path)
+            )));
+            lines.push(Line::from(format!(
+                " • X25519  公钥 [公开·加密]:   {}",
+                mark(&entry.x25519_pub_path)
+            )));
+            lines.push(Line::from(format!(
+                " • X25519  私钥 [绝密核心·解密]: {}",
+                mark(&entry.x25519_enc_path)
+            )));
+            lines.push(Line::from(format!(
+                " • 恢复说明卡   [仅本机参考]:  {}",
+                mark(&entry.instr_path)
+            )));
+            lines.push(Line::from(Span::styled(
+                "跨机解密: .asc.enc+口令 | ?:完整说明",
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+    lines.push(Line::from(format!(
+        "{} {}",
+        app.lang.pick("Keystore:", "密钥库:"),
+        sanitize_for_terminal(&app.keystore_dir.display().to_string())
+    )));
+    lines
+}
+
+fn build_full_keyring_details(
+    app: &TuiApp,
+    entry: &KeyringEntry,
+    inner_w: usize,
+) -> Vec<Line<'static>> {
+    let fmt_file = |opt: &Option<std::path::PathBuf>, short_pattern: &str| match opt {
+        Some(_) => format!("✅ {}", short_pattern),
+        None => app.lang.pick("❌ Missing", "❌ 缺失").to_string(),
+    };
+    let label_desc = match entry.label {
+        Some(ref lbl) => match app.lang {
+            UiLang::En => format!(
+                "[{}] (local 0600 index only — never in ciphertexts)",
+                sanitize_for_terminal(lbl)
+            ),
+            UiLang::Zh => {
+                format!("[{}] (仅保存在本机 0600 索引中，绝不写入密文)", sanitize_for_terminal(lbl))
+            }
+        },
+        None => app
+            .lang
+            .pick("<None — press 'l' to assign a local alias>", "<未设置 — 按 'l' 绑定本机别名>")
+            .to_string(),
+    };
+    let (x_bech, ed_bech) = app
+        .keyring_bech32
+        .get(&entry.fingerprint)
+        .map(|(x, ed)| (x.as_deref(), ed.as_deref()))
+        .unwrap_or((None, None));
+    let missing = app.lang.pick("❌ Missing / Unreadable", "❌ 缺失或不可读");
+    let mut lines = vec![
+        Line::from(Span::styled(
+            app.lang.pick("Local Petname / Alias:", "本机别名 (Petname):"),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("  {}", label_desc)),
+        Line::from(""),
+        Line::from(Span::styled(
+            app.lang.pick("Ed25519 Identity Fingerprint (SHA-256):", "Ed25519 身份指纹 (SHA-256):"),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!("  {}", entry.fingerprint)),
+        Line::from(""),
+        Line::from(Span::styled(
+            app.lang.pick(
+                "Bech32m Public Keys ('y': Borderless Copy | 'v': Verify Backup):",
+                "Bech32m 自描述公钥（'y': 无边框复制视图 | 'v': 只读备份自检）:",
+            ),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    push_aligned_bech32_lines(&mut lines, "X25519:  ", x_bech, missing, inner_w);
+    push_aligned_bech32_lines(&mut lines, "Ed25519: ", ed_bech, missing, inner_w);
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.lang.pick(
+            "Associated Keystore Files (Role & Secrecy):",
+            "关联密钥库文件（用途、受众与保密级别）:",
+        ),
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    )));
+    match app.lang {
+        UiLang::En => {
+            lines.push(Line::from(format!(
+                "  • Ed25519 Public  [Public · Verify]:  {}",
+                fmt_file(&entry.ed25519_pub_path, "public_<FP>.asc")
+            )));
+            lines.push(Line::from(format!(
+                "  • Ed25519 Private [SECRET · Sign]:    {}",
+                fmt_file(&entry.ed25519_enc_path, "private_<FP>.asc.enc")
+            )));
+            lines.push(Line::from(format!(
+                "  • X25519 Public   [Public · Encrypt]: {}",
+                fmt_file(&entry.x25519_pub_path, "x25519_public_<FP>.asc")
+            )));
+            lines.push(Line::from(format!(
+                "  • X25519 Private  [SECRET · Decrypt]: {}",
+                fmt_file(&entry.x25519_enc_path, "x25519_private_<FP>.asc.enc")
+            )));
+            lines.push(Line::from(format!(
+                "  • Recovery Note   [Local Ref Only]:   {}",
+                fmt_file(&entry.instr_path, "recovery_instructions_<FP>.txt")
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Cross-Machine: .asc.enc (+ password) decrypts .pubenc on another PC; never expose .asc.enc.",
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(
+                "Press [?] or [F1] for the complete file guide (roles, secrecy, cross-machine rules).",
+            ));
+        }
+        UiLang::Zh => {
+            lines.push(Line::from(format!(
+                "  • Ed25519 公钥 [可公开 · 验签]:     {}",
+                fmt_file(&entry.ed25519_pub_path, "public_<FP>.asc")
+            )));
+            lines.push(Line::from(format!(
+                "  • Ed25519 私钥 [绝密 · 签名备份]:   {}",
+                fmt_file(&entry.ed25519_enc_path, "private_<FP>.asc.enc")
+            )));
+            lines.push(Line::from(format!(
+                "  • X25519 公钥  [可公开 · 加密]:     {}",
+                fmt_file(&entry.x25519_pub_path, "x25519_public_<FP>.asc")
+            )));
+            lines.push(Line::from(format!(
+                "  • X25519 私钥  [绝密核心 · 解密!]:  {}",
+                fmt_file(&entry.x25519_enc_path, "x25519_private_<FP>.asc.enc")
+            )));
+            lines.push(Line::from(format!(
+                "  • 恢复说明卡   [仅本机参考]:        {}",
+                fmt_file(&entry.instr_path, "recovery_instructions_<FP>.txt")
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "跨机解密要点：带走 x25519_private*.asc.enc + 口令即可异机解密 .pubenc；切勿上传 .asc.enc。",
+                Style::default().fg(Color::Yellow),
+            )));
+            lines.push(Line::from(
+                "按 [?] 或 [F1] 打开完整文件指南（含 .pubenc / .enc / .decrypt.txt 的用途与保密要求）。",
+            ));
+        }
+    }
+    lines.push(Line::from(format!(
+        "{} {}",
+        app.lang.pick("Keystore Directory:", "密钥库目录:"),
+        sanitize_for_terminal(&app.keystore_dir.display().to_string())
+    )));
+    lines
 }
 
 fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usize) {
+    let details_block = Block::default()
+        .borders(Borders::ALL)
+        .title(app.lang.pick(" Keypair Details & File Roles ", " 密钥详情与文件说明 "));
+    let inner = details_block.inner(area);
+    let compact = inner.height < 26 || inner.width < 76;
+
     let detail_lines = if let Some(entry) = app.keyring.get(sel_idx) {
-        let fmt_path = |opt: &Option<std::path::PathBuf>| match opt {
-            Some(p) => format!("✅ {}", sanitize_for_terminal(&p.display().to_string())),
-            None => app.lang.pick("❌ Missing", "❌ 缺失").to_string(),
-        };
-        let label_desc = match entry.label {
-            Some(ref lbl) => match app.lang {
-                UiLang::En => format!(
-                    "[{}] (local 0600 index only — never in ciphertexts)",
-                    sanitize_for_terminal(lbl)
-                ),
-                UiLang::Zh => format!(
-                    "[{}] (仅保存在本机 0600 索引中，绝不写入密文)",
-                    sanitize_for_terminal(lbl)
-                ),
-            },
-            None => app
-                .lang
-                .pick(
-                    "<None — press 'l' to assign a local alias>",
-                    "<未设置 — 按 'l' 绑定本机别名>",
-                )
-                .to_string(),
-        };
-        let mut lines = vec![
-            Line::from(Span::styled(
-                app.lang.pick("Local Petname / Alias:", "本机别名 (Petname):"),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!("  {}", label_desc)),
-            Line::from(""),
-            Line::from(Span::styled(
-                app.lang
-                    .pick("Ed25519 Identity Fingerprint (SHA-256):", "Ed25519 身份指纹 (SHA-256):"),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!("  {}", entry.fingerprint)),
-            Line::from(""),
-            Line::from(Span::styled(
-                app.lang.pick(
-                    "Associated Keystore Files (Role & Secrecy):",
-                    "关联密钥库文件（用途、受众与保密级别）:",
-                ),
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            )),
-        ];
-        match app.lang {
-            UiLang::En => {
-                lines.push(Line::from(format!(
-                    "  • Ed25519 Public  [Public · Verify Your Sigs]:  {}",
-                    fmt_path(&entry.ed25519_pub_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • Ed25519 Private [SECRET · Sign · Backup]:     {}",
-                    fmt_path(&entry.ed25519_enc_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • X25519 Public   [Public · Share to Recv]:     {}",
-                    fmt_path(&entry.x25519_pub_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • X25519 Private  [SECRET · Decrypt · Backup!]: {}",
-                    fmt_path(&entry.x25519_enc_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • Recovery Note   [Local Ref Only · Low Sec]:   {}",
-                    fmt_path(&entry.instr_path)
-                )));
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "Cross-Machine: .asc.enc (+ password) decrypts .pubenc on another PC; never expose .asc.enc publicly.",
-                    Style::default().fg(Color::Yellow),
-                )));
-                lines.push(Line::from(
-                    "Press [?] or [F1] for the complete file guide (meaning, secrecy, cross-machine rules).",
-                ));
-            }
-            UiLang::Zh => {
-                lines.push(Line::from(format!(
-                    "  • Ed25519 公钥 [可公开 · 他人验证你签名]:     {}",
-                    fmt_path(&entry.ed25519_pub_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • Ed25519 私钥 [绝密 · 签名身份 · 务必备份]:  {}",
-                    fmt_path(&entry.ed25519_enc_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • X25519 公钥  [可公开 · 发给他人给你加密]:   {}",
-                    fmt_path(&entry.x25519_pub_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • X25519 私钥  [绝密核心 · 解密唯一凭证!]:   {}",
-                    fmt_path(&entry.x25519_enc_path)
-                )));
-                lines.push(Line::from(format!(
-                    "  • 恢复说明卡   [仅本机参考 · 非核心秘密]:     {}",
-                    fmt_path(&entry.instr_path)
-                )));
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    "跨机解密要点：带走 x25519_private*.asc.enc + 口令即可在另一台电脑解密 .pubenc；切勿上传 .asc.enc。",
-                    Style::default().fg(Color::Yellow),
-                )));
-                lines.push(Line::from(
-                    "按 [?] 或 [F1] 打开完整文件指南（含 .pubenc / .enc / .decrypt.txt 的用途与保密要求）。",
-                ));
-            }
+        if compact {
+            build_compact_keyring_details(app, entry, usize::from(inner.width))
+        } else {
+            build_full_keyring_details(app, entry, usize::from(inner.width))
         }
-        lines.push(Line::from(format!(
-            "{} {}",
-            app.lang.pick("Keystore Directory:", "密钥库目录:"),
-            sanitize_for_terminal(&app.keystore_dir.display().to_string())
-        )));
-        lines
     } else {
         vec![
             Line::from(app.lang.pick("No keypair selected.", "未选中任何密钥对。")),
@@ -225,13 +487,7 @@ fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: 
         ]
     };
 
-    let details = Paragraph::new(detail_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(app.lang.pick(" Keypair Details & File Roles ", " 密钥详情与文件说明 ")),
-        )
-        .wrap(Wrap { trim: false });
+    let details = Paragraph::new(detail_lines).block(details_block).wrap(Wrap { trim: false });
     frame.render_widget(details, area);
 }
 

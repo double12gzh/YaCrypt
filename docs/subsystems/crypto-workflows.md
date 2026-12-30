@@ -3,13 +3,13 @@
 ## 职责和入口
 
 [crypto.rs](../../crates/yacrypt-core/src/crypto.rs) 提供 Argon2id KDF、XChaCha20-Poly1305 AEAD、HKDF、Padmé 长度对齐与 `SGPGv1` 私钥备份打包/零拷贝解包；
-[stream.rs](../../crates/yacrypt-core/src/stream.rs) 提供 `SCFv3` / `SGPGv3` STREAM 64 KiB 分块认证加密、32B CTX (CMT-4) 密钥与头部承诺及 `128 MiB` RAM/隐藏暂存文件双模先验后显引擎；
+[stream.rs](../../crates/yacrypt-core/src/stream.rs) 提供 `SCFv3` / `SGPGv3` STREAM 64 KiB 分块认证加密、32B CTX (CMT-4) 密钥与头部承诺及 `128 MiB` RAM/隐藏暂存文件双模先验后显引擎（支持经 [progress.rs](../../crates/yacrypt-core/src/progress.rs) 的 `OperationControl` 在每 64 KiB 分块边界上报 `ProgressStage` + 已处理/总字节并响应 `AtomicBool` 协作取消）；
 [pubkey.rs](../../crates/yacrypt-core/src/pubkey.rs) 提供 BIP-350 Bech32m 自描述公钥编解码（`ycxpub1...` / `ycedpub1...`）及遗留 32 字节 Base64 `.asc` 只读兼容层；
 [secret.rs](../../crates/yacrypt-core/src/secret.rs) 提供按对象页隔离内存锁定原语（`LockedBytes` / `LockedArray<N>`，`mmap` + `mlock` + Linux `MADV_DONTDUMP`，析构时先 `zeroize` 再 `munlock`/`munmap`）；
 [constants.rs](../../crates/yacrypt-core/src/constants.rs) 是格式及参数边界的来源。
-[file_ops.rs](../../crates/yacrypt-core/src/file_ops.rs) 处理流式文件加密、对称解密及两阶段预检句柄（`PreparedSymmetricEncrypt` / `PreparedSymmetricDecrypt`）；
-[workflow.rs](../../crates/yacrypt-core/src/workflow.rs) 组合密钥、信任锚、验签、结构化配置（`EncryptOptions` / `DecryptOptions`）与两阶段预检句柄（`PreparedPubencDecrypt`）。
-[error.rs](../../crates/yacrypt-core/src/error.rs) 提供结构化 `CryptError` 变体（含 `NotFound`、`AuthenticationFailed`、`PrivateKeyUnlockFailed`、`SignatureFailed`、`InvalidLabel`），消除调用方对英文错误文案的子串匹配。
+[file_ops.rs](../../crates/yacrypt-core/src/file_ops.rs) 处理流式文件加密、对称解密及两阶段预检句柄（`PreparedSymmetricEncrypt` / `PreparedSymmetricDecrypt`，支持 `_with_control` 进度/取消与单 fd 偏移复位重试）；
+[workflow.rs](../../crates/yacrypt-core/src/workflow.rs) 组合密钥、信任锚、验签、结构化配置（`EncryptOptions` / `DecryptOptions`）与两阶段预检句柄（`PreparedPubencDecrypt`，支持 `_with_control` 与单 fd 重试）。
+[error.rs](../../crates/yacrypt-core/src/error.rs) 提供结构化 `CryptError` 变体（含 `NotFound`、`AuthenticationFailed`、`PrivateKeyUnlockFailed`、`SignatureFailed`、`InvalidLabel`、`Cancelled`），消除调用方对英文错误文案的子串匹配。
 终端交互由 CLI/TUI 负责，core API 接收数据和路径。
 
 ## 运行路径与约束
@@ -32,7 +32,7 @@
 - `inspect_file` 与 `inspect_pubenc_file` 通过 `O_NONBLOCK` 仅打开普通文件，流式只读容器头部与 `aad_len`，
   支持 `SCFv3`（`.pubenc`）、`SGPGv3`（`type=file` `.enc`）与 `SGPGv1`（`type=ed25519|x25519` `.asc.enc` 私钥备份），明确拒绝已下线的 `SCFv1`、`SCFv2`、`SGPGv1 type=file` 与 `SGPGv2`：校验头部与 AAD 一致性（含 `SCFv3` `flags=0x00`/禁用外层签名字段检测）及最小末尾帧下界，不读取密文体亦不验证内容真实性。
 - 伴生 `.decrypt.txt` 默认**不生成**（`write_instructions = false`）；仅当显式开启 `write_instructions = true` 时才追加在密文输出路径后（`<output>.decrypt.txt`），且内容仅含 `file_name()`。
-- 错误密码、算法类型误传、同文件 `(dev, ino)` 冲突、CTX 承诺失败、分块篡改/重排/截断/尾随字节、签名/信任锚失败必须在目标文件可见之前返回错误并彻底清理任何暂存文件。
+- 错误密码、算法类型误传、同文件 `(dev, ino)` 冲突、CTX 承诺失败、分块篡改/重排/截断/尾随字节、签名/信任锚失败或用户协作取消（`CryptError::Cancelled`）必须在目标文件可见之前返回错误、保留既有 `--force` 目标完好并彻底清理任何暂存文件（新密钥加密步骤 2 被取消时同步回滚本轮新密钥与别名）。
 
 ## 兼容性与验证
 

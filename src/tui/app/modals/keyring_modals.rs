@@ -5,6 +5,7 @@ use super::super::{
         is_backspace_key, is_clear_line_key, plain_char, pop_secret_char, push_secret_char,
         reset_secret_buffer,
     },
+    worker::{BackgroundJobKind, BackgroundJobOutcome},
     FileBrowserTarget, ModalState, StatusKind, TuiApp,
 };
 use crate::tui::i18n::UiLang;
@@ -13,8 +14,10 @@ use std::path::PathBuf;
 use yacrypt_core::{
     error::CryptError,
     keystore::{
-        change_keypair_password, export_public_key_bundle, import_public_key_bundle, set_key_label,
+        change_keypair_password_with_control, export_public_key_bundle_with_control,
+        import_public_key_bundle, set_key_label,
     },
+    progress::ProgressStage,
 };
 
 impl TuiApp {
@@ -253,42 +256,29 @@ impl TuiApp {
             "⏳ Unlocking Ed25519 key (Argon2id 64 MiB) & exporting signed public key bundle...",
             "⏳ 正在解锁 Ed25519 私钥（Argon2id 64 MiB）并签发合并公钥包...",
         );
-        let res = self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| {
-            export_public_key_bundle(&ks_dir, &fingerprint, &pass, out_opt.as_deref(), force)
-        });
-        match res {
-            Ok((fp, written_path)) => {
-                let msg = match self.lang {
-                    UiLang::En => format!(
-                        "✅ Exported self-signed public key bundle ({}) -> {}",
-                        &fp[..12],
-                        written_path.display()
-                    ),
-                    UiLang::Zh => format!(
-                        "✅ 已导出自签名合并公钥包 ({}) -> {}",
-                        &fp[..12],
-                        written_path.display()
-                    ),
-                };
-                self.set_status(StatusKind::Success, msg);
-            }
-            Err(e) => {
-                let next_focus = match &e {
-                    CryptError::PrivateKeyUnlockFailed(_) => 1,
-                    _ => 0,
-                };
-                self.modal_error = Some(format!("❌ {}", e));
-                self.modal = ModalState::ExportKeyBundle {
+        self.dispatch_heavy_job(
+            BackgroundJobKind::KeyExport,
+            ProgressStage::DerivingKey,
+            busy_msg,
+            pre_heavy_op,
+            move |ctrl| {
+                let result = export_public_key_bundle_with_control(
+                    &ks_dir,
+                    &fingerprint,
+                    &pass,
+                    out_opt.as_deref(),
+                    force,
+                    ctrl,
+                );
+                BackgroundJobOutcome::ExportKeyBundle {
+                    result,
                     fingerprint,
                     display_name,
                     output_path,
                     force,
-                    focus_field: next_focus,
-                };
-                let prefix = self.lang.pick("❌ Key export failed", "❌ 公钥包导出失败");
-                self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
-            }
-        }
+                }
+            },
+        );
     }
 
     pub(super) fn handle_import_key_bundle_modal(
@@ -457,30 +447,16 @@ impl TuiApp {
             "⏳ 正在解锁并重新加密 Ed25519+X25519 私钥备份 (Argon2id)...",
         );
 
-        let res = self.run_with_busy_overlay(busy, pre_heavy_op, |_| {
-            change_keypair_password(&ks_dir, &fp_ref, &old_pw, &new_pw)
-        });
-
-        match res {
-            Ok(fp) => {
-                self.modal = ModalState::None;
-                let msg = match self.lang {
-                    UiLang::En => format!("✅ Rotated backup password for keypair {}", &fp[..16]),
-                    UiLang::Zh => format!("✅ 已轮换密钥 {} 的备份口令", &fp[..16]),
-                };
-                self.set_status(StatusKind::Success, msg);
-            }
-            Err(e) => {
-                self.clear_secret_buffers();
-                let err_modal = match self.lang {
-                    UiLang::En => format!("❌ {} — please try again", e),
-                    UiLang::Zh => format!("❌ {} — 请重试", e),
-                };
-                self.modal_error = Some(err_modal);
-                self.modal =
-                    ModalState::ChangeKeyPassword { fingerprint, display_name, focus_field: 0 };
-                self.set_status(StatusKind::Error, format!("❌ {}", e));
-            }
-        }
+        self.dispatch_heavy_job(
+            BackgroundJobKind::ChangeKeyPassword,
+            ProgressStage::DerivingKey,
+            busy,
+            pre_heavy_op,
+            move |ctrl| {
+                let result =
+                    change_keypair_password_with_control(&ks_dir, &fp_ref, &old_pw, &new_pw, ctrl);
+                BackgroundJobOutcome::ChangeKeyPassword { result, fingerprint, display_name }
+            },
+        );
     }
 }

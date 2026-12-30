@@ -1,6 +1,7 @@
 use super::{
     types::{is_backspace_key, is_clear_line_key, plain_char},
-    FileBrowserTarget, ModalState, PasswordAction, StatusKind, SummaryKind, TuiApp,
+    worker::{BackgroundJobKind, BackgroundJobOutcome},
+    FileBrowserTarget, ModalState, PasswordAction, StatusKind, TuiApp,
 };
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -8,6 +9,7 @@ use std::path::PathBuf;
 use yacrypt_core::{
     file_ops::preflight_validate_recipient_pubkey,
     keystore::ResolvedRecipientKey,
+    progress::ProgressStage,
     pubkey::{decode_x25519_pubkey_str, is_inline_bech32_pubkey},
     utils::{
         companion_instructions_path, default_pubenc_output_path, default_symmetric_output_path,
@@ -15,8 +17,8 @@ use yacrypt_core::{
         preflight_check_output_path_against,
     },
     workflow::{
-        encrypt_workflow_with_existing_key_in_dir, encrypt_workflow_with_inline_pubkey,
-        preflight_expect_key_backup_type,
+        encrypt_workflow_with_existing_key_in_dir_with_control,
+        encrypt_workflow_with_inline_pubkey_with_control, preflight_expect_key_backup_type,
     },
 };
 
@@ -341,82 +343,43 @@ impl TuiApp {
                     "⏳ Encrypting file with recipient X25519 public key (SCFv3 STREAM)...",
                     "⏳ 正在使用接收方 X25519 公钥流式加密文件（SCFv3）...",
                 );
-                let enc_res =
-                    self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| match &rec_target {
-                        ResolvedRecipientKey::File(x_pub) => {
-                            encrypt_workflow_with_existing_key_in_dir(
-                                Some(&ks_dir),
-                                &input_path,
-                                x_pub,
-                                Some(planned_out.as_path()),
-                                None,
-                                write_instr,
-                                force,
-                            )
-                        }
-                        ResolvedRecipientKey::Inline(pub_bytes) => {
-                            encrypt_workflow_with_inline_pubkey(
-                                &input_path,
-                                pub_bytes,
-                                Some(planned_out.as_path()),
-                                None,
-                                write_instr,
-                                force,
-                            )
-                        }
-                    });
-                match enc_res {
-                    Ok(outcome) => {
-                        if !outcome.instructions_skipped && !outcome.instructions_written {
-                            let reason = outcome.instructions_error.as_deref().unwrap_or(
-                                self.lang.pick("already exists; not overwritten", "已存在，未覆盖"),
-                            );
-                            let msg = match self.lang {
-                                UiLang::En => format!(
-                                    "✅ Encrypted (unsigned) -> {} (⚠️ companion {} not written: {})",
-                                    outcome.encrypted_file.display(),
-                                    outcome.instructions_file.display(),
-                                    reason
-                                ),
-                                UiLang::Zh => format!(
-                                    "✅ 已公钥加密（无签名）-> {}（⚠️ 伴生说明 {} 未写入：{}）",
-                                    outcome.encrypted_file.display(),
-                                    outcome.instructions_file.display(),
-                                    reason
-                                ),
-                            };
-                            self.set_status(StatusKind::Warning, msg);
-                        } else {
-                            let msg = match self.lang {
-                                UiLang::En => format!(
-                                    "✅ Encrypted (unsigned) -> {}",
-                                    outcome.encrypted_file.display()
-                                ),
-                                UiLang::Zh => format!(
-                                    "✅ 已公钥加密（无签名）-> {}",
-                                    outcome.encrypted_file.display()
-                                ),
-                            };
-                            self.set_status(StatusKind::Success, msg);
-                        }
-                        self.modal = ModalState::OperationSummary {
-                            kind: SummaryKind::EncryptExistingUnsigned,
-                            output_path: outcome.encrypted_file,
-                            key_fingerprint: rec_fp,
-                            verified_signer_fp: None,
-                            companion_instr: Self::companion_status(
-                                outcome.instructions_written,
-                                outcome.instructions_skipped,
-                                outcome.instructions_file,
-                                outcome.instructions_error,
-                            ),
+                self.dispatch_heavy_job(
+                    BackgroundJobKind::EncryptPubenc,
+                    ProgressStage::Encrypting,
+                    busy_msg,
+                    pre_heavy_op,
+                    move |ctrl| {
+                        let result = match &rec_target {
+                            ResolvedRecipientKey::File(x_pub) => {
+                                encrypt_workflow_with_existing_key_in_dir_with_control(
+                                    Some(&ks_dir),
+                                    &input_path,
+                                    x_pub,
+                                    Some(planned_out.as_path()),
+                                    None,
+                                    write_instr,
+                                    force,
+                                    ctrl,
+                                )
+                            }
+                            ResolvedRecipientKey::Inline(pub_bytes) => {
+                                encrypt_workflow_with_inline_pubkey_with_control(
+                                    &input_path,
+                                    pub_bytes,
+                                    Some(planned_out.as_path()),
+                                    None,
+                                    write_instr,
+                                    force,
+                                    ctrl,
+                                )
+                            }
                         };
-                    }
-                    Err(e) => {
-                        let prefix = self.lang.pick("❌ Encryption failed", "❌ 加密失败");
-                        self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
-                    }
-                }
+                        BackgroundJobOutcome::EncryptExistingUnsigned {
+                            result,
+                            recipient_fp: rec_fp,
+                        }
+                    },
+                );
             }
         }
     }

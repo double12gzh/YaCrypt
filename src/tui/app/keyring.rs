@@ -1,9 +1,9 @@
-use super::{types::plain_char, ActiveTab, ModalState, StatusKind, TuiApp};
+use super::{types::plain_char, ActiveTab, ModalState, PasswordAction, StatusKind, TuiApp};
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use yacrypt_core::{
     constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH},
-    keystore::scan_keystore,
+    keystore::{read_keyring_entry_public_keys, scan_keystore, PreparedKeyVerify},
     password::generate_strong_password,
     workflow::preflight_expect_key_backup_type,
 };
@@ -45,6 +45,15 @@ impl TuiApp {
 
         match scan_keystore(&self.keystore_dir) {
             Ok(list) => {
+                self.keyring_bech32.clear();
+                for entry in &list {
+                    if let Ok(disp) = read_keyring_entry_public_keys(entry) {
+                        self.keyring_bech32.insert(
+                            entry.fingerprint.clone(),
+                            (disp.x25519_bech32, disp.ed25519_bech32),
+                        );
+                    }
+                }
                 self.keyring = list;
                 if self.keyring.is_empty() {
                     self.selected_key_idx = 0;
@@ -181,6 +190,12 @@ impl TuiApp {
                 Some('e') => {
                     self.open_export_key_bundle_modal();
                 }
+                Some('y') => {
+                    self.open_public_key_copy_view();
+                }
+                Some('v') => {
+                    self.open_verify_keypair_prompt();
+                }
                 Some('i') => {
                     self.clear_secret_buffers();
                     self.pending_browser_return_modal = None;
@@ -261,6 +276,87 @@ impl TuiApp {
                 _ => {}
             },
         }
+    }
+
+    fn open_public_key_copy_view(&mut self) {
+        let Some(entry) = self.keyring.get(self.selected_key_idx).cloned() else {
+            let msg = self
+                .lang
+                .pick("No keypair selected to view/copy.", "当前未选中任何密钥对，无法查看公钥。");
+            self.set_status(StatusKind::Warning, msg);
+            return;
+        };
+        match read_keyring_entry_public_keys(&entry) {
+            Ok(disp) => {
+                if disp.x25519_bech32.is_none() && disp.ed25519_bech32.is_none() {
+                    let msg = self.lang.pick(
+                        "Selected keypair has no readable public key files (.asc).",
+                        "所选密钥对缺少可读的公钥文件（.asc）。",
+                    );
+                    self.set_status(StatusKind::Warning, msg);
+                    return;
+                }
+                self.keyring_bech32.insert(
+                    entry.fingerprint.clone(),
+                    (disp.x25519_bech32.clone(), disp.ed25519_bech32.clone()),
+                );
+                self.modal_error = None;
+                self.modal = ModalState::PublicKeyCopyView {
+                    fingerprint: disp.fingerprint,
+                    display_name: entry.display_name(),
+                    x25519_bech32: disp.x25519_bech32,
+                    ed25519_bech32: disp.ed25519_bech32,
+                };
+            }
+            Err(e) => {
+                self.set_status(StatusKind::Error, format!("❌ {}", e));
+            }
+        }
+    }
+
+    fn open_verify_keypair_prompt(&mut self) {
+        let Some(entry) = self.keyring.get(self.selected_key_idx).cloned() else {
+            let msg = self
+                .lang
+                .pick("No keypair selected to verify.", "当前未选中任何密钥对，无法执行自检。");
+            self.set_status(StatusKind::Warning, msg);
+            return;
+        };
+        if entry.ed25519_enc_path.is_none() || entry.x25519_enc_path.is_none() {
+            let ed_cand = self.keystore_dir.join(format!("private_{}.asc.enc", entry.fingerprint));
+            let x_cand =
+                self.keystore_dir.join(format!("x25519_private_{}.asc.enc", entry.fingerprint));
+            // 若私钥备份被替换为符号链接/非普通文件，交由 PreparedKeyVerify::prepare 报出精确拒绝原因
+            if std::fs::symlink_metadata(&ed_cand).is_err()
+                && std::fs::symlink_metadata(&x_cand).is_err()
+            {
+                let disp = entry.display_name();
+                let msg = match self.lang {
+                    UiLang::En => format!(
+                        "Key {} only has public key(s) — no local encrypted private keys to verify.",
+                        disp
+                    ),
+                    UiLang::Zh => format!("密钥 {} 仅包含对端公钥，无本机加密私钥可供自检。", disp),
+                };
+                self.set_status(StatusKind::Error, msg);
+                return;
+            }
+        }
+        if let Err(e) = PreparedKeyVerify::prepare(&self.keystore_dir, &entry.fingerprint) {
+            self.set_status(StatusKind::Error, format!("❌ {}", e));
+            return;
+        }
+        self.clear_secret_buffers();
+        self.pending_verify_fp = Some(entry.fingerprint.clone());
+        self.modal_error = None;
+        let prompt_title = match self.lang {
+            UiLang::En => format!("Verify backup password ({})", entry.display_name()),
+            UiLang::Zh => format!("请输入私钥备份口令以执行只读自检 ({})", entry.display_name()),
+        };
+        self.modal = ModalState::PasswordPrompt {
+            title: prompt_title,
+            action: PasswordAction::VerifyKeypair,
+        };
     }
 
     fn open_export_key_bundle_modal(&mut self) {

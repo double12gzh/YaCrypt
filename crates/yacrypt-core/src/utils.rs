@@ -243,14 +243,13 @@ where
         )
         .into());
     }
-    if overwriting_existing && (fd_meta.permissions().mode() & 0o077) != 0 {
+    if overwriting_existing {
+        // 覆盖既有普通文件时统一通过同目录 0600 临时文件原子替换：
+        // 既避免宽松旧权限 FD 窥探新密文，又保证流式加密中途取消或 I/O 失败时保留既有目标文件完好无损。
         drop(f);
         return write_file_slices_atomic_replace(path, write_fn);
     }
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
-    if overwriting_existing {
-        f.set_len(0)?;
-    }
     write_fn(&mut f)?;
     guard.armed = false;
     Ok(())

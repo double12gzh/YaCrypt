@@ -52,11 +52,12 @@ yacrypt
 yacrypt tui
 ```
 
-包含 4 个核心工作视图与全局快捷键（支持数字键 `1`-`4` 或 `Tab` / `Shift+Tab` 切换，按 `?` / `F1` 打开内置文件作用、受众、保密等级与跨电脑说明手册，按 `Shift+L` / `F2` 实时切换 **中文 / English** 并自动记住偏好，`q` / `Ctrl+C` 安全退出并擦除口令缓冲，`Esc` 关闭弹窗或退出编辑态）：
-- **`[1] Keyring`**：自动扫描 `keystore/` 目录，展示所有密钥对指纹、本地别名及 5 类关联文件的**用途与保密级别标注**（公钥可分享 / 私钥 `.asc.enc` 绝密需备份）；非空密钥环按 `Enter` 选中当前高亮密钥作为加密接收方并切换到 `[2] Encrypt`，按 `n` 可随时弹窗生成新密钥对（密钥环为空时按 `Enter` 亦可新建，支持可选本机 `0600` 别名），按 `e` 导出自签名合并公钥包（默认 `yacrypt_pubkey_<FP16>.asc`），按 `i` 验签并导入对端合并公钥包，按 `l` 设置/清除本地密钥别名，按 `p` 轮换本地私钥备份口令，按 `r` 刷新。
-- **`[2] Encrypt`**：支持 **自动生成新密钥对并签名加密**、**选择已有公钥加密（含内联 `ycxpub1...`，可选签名）** 以及 **纯口令对称加密（`.enc` / `SGPGv3`）** 三种模式；新生成的 `.pubenc` (`SCFv3`) 默认将 Ed25519 签名隐入末尾 AEAD 密文帧，且 `.pubenc` (`SCFv3`) 与 `.enc` (`SGPGv3`) 均采用 64 KiB STREAM 分块 + 32B CTX 密钥承诺并默认启用长度混淆填充；加密完成后弹出居中完成摘要弹窗（展示输出文件、签名/密钥指纹与保密及跨机携带提示）；在文件路径栏按 `f` / `Ctrl+O` 唤起内置文件浏览器弹窗，编辑路径时按 `Tab` 自动补全。
+包含 4 个核心工作视图与全局快捷键（支持数字键 `1`-`4` 或 `Tab` / `Shift+Tab` 切换，按 `?` / `F1` 打开内置文件作用、受众、保密等级与跨电脑说明手册，按 `Shift+L` / `F2` 实时切换 **中文 / English** 并自动记住偏好，`q` / `Ctrl+C` 安全退出并擦除口令缓冲，`Esc` 关闭弹窗、退出编辑态或安全取消进行中的后台运算）：
+- **`[1] Keyring`**：自动扫描 `keystore/` 目录，展示所有密钥对指纹、本地别名、规范 Bech32m 公钥（`ycxpub1...` / `ycedpub1...`）及 5 类关联文件的**用途与保密级别标注**（公钥可分享 / 私钥 `.asc.enc` 绝密需备份）；非空密钥环按 `Enter` 选中当前高亮密钥作为加密接收方并切换到 `[2] Encrypt`，按 `n` 随时弹窗生成新密钥对（密钥环为空时按 `Enter` 亦可新建，支持可选本机 `0600` 别名），按 `y` 打开**无边框纯文本公钥复制视图**（鼠标三击/划选完整复制 `ycxpub1...` / `ycedpub1...`），按 `v` 执行**只读备份完好性与口令演练自检**（核验 `0700`/`0600` 权限并在内存中解锁校验双私钥，零落盘），按 `e` 导出自签名合并公钥包（默认 `yacrypt_pubkey_<FP16>.asc`），按 `i` 验签并导入对端合并公钥包，按 `l` 设置/清除本地密钥别名，按 `p` 轮换本地私钥备份口令，按 `r` 刷新。
+- **`[2] Encrypt`**：支持 **自动生成新密钥对并签名加密**、**选择已有公钥加密（含内联 `ycxpub1...`，可选签名）** 以及 **纯口令对称加密（`.enc` / `SGPGv3`，口令弹窗支持按 `Ctrl+G` 或选第 4 项一键生成 64 字符高熵强口令并经确认锁展示）** 三种模式；新生成的 `.pubenc` (`SCFv3`) 默认将 Ed25519 签名隐入末尾 AEAD 密文帧，且 `.pubenc` (`SCFv3`) 与 `.enc` (`SGPGv3`) 均采用 64 KiB STREAM 分块 + 32B CTX 密钥承诺并默认启用长度混淆填充；加密完成后弹出居中完成摘要弹窗（展示输出文件、签名/密钥指纹与保密及跨机携带提示）；在文件路径栏按 `f` / `Ctrl+O` 唤起内置文件浏览器弹窗，编辑路径时按 `Tab` 自动补全。
 - **`[3] Decrypt & Verify`**：输入或通过 `f` / `Ctrl+O` 选择路径后实时调用免口令密文头透视（识别 `SCFv3` `.pubenc` 与 `SGPGv3` `.enc`，前置拒绝已退役的旧格式），比对本地密钥环并固定预期签名者信任锚（支持内联 `ycedpub1...`、64 位指纹、别名或 `.asc` 路径，绝不盲信未认证密文头自动篡改选钥），对 `.pubenc` 默认在发布目标文件前强制完成 CTX 与 Ed25519 验签，解密完成后同样弹出居中结果与验签摘要弹窗。
 - **`[4] Password Gen`**：实时调节口令长度（`12..=1024`，`←` / `→` 步进 1，`[` / `]` 或 `PgDn` / `PgUp` 步进 16），按 `Enter` / `g` 基于拒绝采样生成无模偏差的高熵随机口令（`v` 切换遮蔽/明文，`p` 打开无边框纯文本复制视图，`c` 擦除内存）。
+- **实时后台进度与安全取消**：耗时密码学与大文件加解密在后台工作线程执行，实时展示阶段流水线（Argon2id → 流式加解密 → 校验 CTX/签名 → 原子发布）、进度条与吞吐率；期间按 `Esc` 可安全触发协作取消（退栈清理暂存文件并擦除敏感内存）。
 
 ---
 
@@ -110,6 +111,7 @@ yacrypt decrypt 8f3a1c90e4b27d15.pubenc --private-key alice -o secret.txt
 ## 所有命令
 
 > 支持全局 `--keystore-dir <DIR>` 与环境变量 `YACRYPT_KEYSTORE`（默认使用 `0700` 权限的 `~/.yacrypt/keystore`，不会隐式读取当前工作目录下的 `./keystore` 以防不受信任目录劫持信任锚）。
+> 在交互式 TTY 下，大文件流式加解密与 Argon2id 耗时操作会自动在 `stderr` 绘制单行进度条与阶段提示，按 `Ctrl+C`（`SIGINT`）可触发安全协作取消（退栈清理暂存文件、擦除敏感内存并以状态码 `130` 退出）；交互式口令输入出错时支持最多 **3 次即刻重试**（非 TTY 或选错私钥/密文篡改立即失败不误导重输）。
 
 ### 1. `tui`（或无参数运行）— 启动交互式终端工作台
 
@@ -121,10 +123,10 @@ yacrypt tui
 
 ### 2. `encrypt` — 加密文件（推荐）
 
-一键完成：生成密钥对 → 加密密钥 → 签名 → 加密文件（默认输出匿名 `<16hex>.pubenc`，且默认不生成 `.decrypt.txt`）：
+一键加密（默认输出匿名 `<16hex>.pubenc`，且默认不生成 `.decrypt.txt`）；交互式 TTY 下若本地 `keystore/` 已有密钥且未指定 `--new-key` / `--label`，会主动提示选择「复用已有密钥 / 新建密钥对 / 纯口令对称加密」，避免重复建钥（传入 `--new-key` 或非 TTY 保持确定性新建密钥对）：
 
 ```bash
-yacrypt encrypt <file> [--label <alias>] [--output <out>] [--instructions] [--force]
+yacrypt encrypt <file> [--new-key] [--label <alias>] [--output <out>] [--instructions] [--force]
 ```
 
 使用已有接收方公钥/内联 `ycxpub1...`/本地别名加密（交互式 TTY 下省略 `--key` 或 `--sign-key` 的参数值时可列表选钥；可选传入自有 `--sign-key` 进行签名）：
@@ -133,10 +135,10 @@ yacrypt encrypt <file> [--label <alias>] [--output <out>] [--instructions] [--fo
 yacrypt encrypt <file> --key [ycxpub1... | x25519_public.asc | label | fp_prefix] [--sign-key [private.asc.enc | label | fp_prefix]] [--output <out>] [--instructions] [--force]
 ```
 
-使用纯口令对称加密（`-c` / `--symmetric`，`SGPGv3` STREAM + CTX 格式，带长度混淆填充，无需公私钥，默认输出匿名 `<16hex>.enc`）：
+使用纯口令对称加密（`-c` / `--symmetric`，`SGPGv3` STREAM + CTX 格式，带长度混淆填充，无需公私钥，默认输出匿名 `<16hex>.enc`；支持 `--auto-password` 或交互空回车确认一键生成 64 字符高熵强口令）：
 
 ```bash
-yacrypt encrypt <file> -c [--output <out.enc>] [--force]
+yacrypt encrypt <file> -c [--auto-password] [--output <out.enc>] [--force]
 ```
 
 ### 3. `decrypt` — 解密文件（推荐）
@@ -177,7 +179,27 @@ yacrypt key-list
 yacrypt keys
 ```
 
-### 6. `gen-keypair` — 生成密钥对
+### 6. `key-show`（别名 `show-key`）— 展示或管道输出 Bech32m 公钥
+
+展示指定密钥对的规范 Bech32m 公钥（`ycxpub1...` / `ycedpub1...`）与 SHA-256 指纹（本地仅存 1 组密钥时可省略 `[key]` 自动选中，多组密钥时在交互式 TTY 下可列表选钥）；支持 `--x25519-only` / `--ed25519-only` 仅向 `stdout` 输出单行原始公钥，便于管道复制到剪贴板（如 `| pbcopy`）：
+
+```bash
+yacrypt key-show [key] [--x25519-only | --ed25519-only]
+# 或
+yacrypt show-key [key] --x25519-only
+```
+
+### 7. `key-verify`（别名 `verify-key`）— 只读备份完好性与口令演练自检
+
+全程只读检查 `keystore/` 目录与私钥备份权限是否符合 `0700`/`0600` 最小权限基线，并在内存中演练解锁 Ed25519 与 X25519 双私钥核验公钥与指纹一致性（零明文落盘，用毕即 `zeroize`；仅存 1 组自有密钥时可省略 `[key]` 自动选中，支持交互式口令错误最多 3 次重试）：
+
+```bash
+yacrypt key-verify [key]
+# 或
+yacrypt verify-key [key]
+```
+
+### 8. `gen-keypair` — 生成密钥对
 
 ```bash
 yacrypt gen-keypair [--label <alias>]
@@ -194,7 +216,7 @@ yacrypt gen-keypair [--label <alias>]
 | `keystore/recovery_instructions_<fp>.txt` | 恢复说明（含解密命令） |
 | `keystore/labels.tsv` | 本地密钥别名索引（指定 `--label` 时写入，`0600` 权限，绝不写入密文） |
 
-### 7. `key-label` — 设置或清除本地密钥别名
+### 9. `key-label` — 设置或清除本地密钥别名
 
 设置或清除仅存于本地 `keystore/labels.tsv`（`0600` 权限，绝不写入密文或导出公钥包）的密钥别名（`<key>` 支持现有别名、`>=16` 位指纹前缀或密钥文件路径）：
 
@@ -202,17 +224,17 @@ yacrypt gen-keypair [--label <alias>]
 yacrypt key-label <key> [label] [--clear]
 ```
 
-### 8. `key-export`（别名 `export-key`）— 导出自签名合并公钥包
+### 10. `key-export`（别名 `export-key`）— 导出自签名合并公钥包
 
-使用本地 Ed25519 私钥对 Ed25519 + X25519 公钥生成自签名绑定包（默认输出 `yacrypt_pubkey_<FP16>.asc`；`[key]` 支持本地别名、`>=16` 位指纹前缀或密钥文件路径，交互式 TTY 下省略时可列表选钥）：
+使用本地 Ed25519 私钥对 Ed25519 + X25519 公钥生成自签名绑定包（默认输出 `yacrypt_pubkey_<FP16>.asc`；传入 `-o -` 可直接输出至 `stdout` 供管道复制分享且零落盘；`[key]` 支持本地别名、`>=16` 位指纹前缀或密钥文件路径，交互式 TTY 下省略时可列表选钥）：
 
 ```bash
-yacrypt key-export [key] [-o <bundle.asc>] [--force]
+yacrypt key-export [key] [-o <bundle.asc | ->] [--force]
 # 或
-yacrypt export-key [key] [-o <bundle.asc>] [--force]
+yacrypt export-key [key] -o -
 ```
 
-### 9. `key-import`（别名 `import-key`）— 验证并导入对端公钥包
+### 11. `key-import`（别名 `import-key`）— 验证并导入对端公钥包
 
 校验 Ed25519 自签名绑定与 X25519 低阶点后，将对端公钥导入本地 `keystore/`（可选通过 `--label` 绑定本地别名）：
 
@@ -222,15 +244,15 @@ yacrypt key-import <bundle.asc> [--label <alias>] [--force]
 yacrypt import-key <bundle.asc> [--label <alias>] [--force]
 ```
 
-### 10. `change-key-password` — 轮换本地私钥备份口令
+### 12. `change-key-password` — 轮换本地私钥备份口令
 
-使用全新随机 salt 与 nonce 同步轮换本地 Ed25519 与 X25519 加密私钥备份的保护口令（`[key]` 支持本地别名、`>=16` 位指纹前缀或密钥文件路径，交互式 TTY 下省略时可列表选钥）：
+先验证当前旧口令（交互式 TTY 支持最多 3 次重试），通过后再提示输入两遍新口令，并使用全新随机 salt 与 nonce 同步轮换本地 Ed25519 与 X25519 加密私钥备份的保护口令（`[key]` 支持本地别名、`>=16` 位指纹前缀或密钥文件路径，交互式 TTY 下省略时可列表选钥）：
 
 ```bash
 yacrypt change-key-password [key]
 ```
 
-### 11. `gen-password` — 生成强密码
+### 13. `gen-password` — 生成强密码
 
 ```bash
 yacrypt gen-password [--length 32]
@@ -238,7 +260,7 @@ yacrypt gen-password [--length 32]
 
 生成指定长度（`12..=1024`，默认 32 字符）的随机密码，使用拒绝采样消除模偏差。
 
-### 12. `encrypt-file-with-key` — 使用已有公钥直接加密
+### 14. `encrypt-file-with-key` — 使用已有公钥直接加密
 
 `--public-key` 支持传入内联 Bech32m 公钥 (`ycxpub1...`)、密钥文件路径、本地别名或 `>=16` 位指纹前缀；`--sign-key` 支持私钥路径、别名或指纹前缀；在交互式 TTY 下省略 `--public-key`（或省略 `--sign-key` 的参数值）均可从本地密钥环列表选钥（默认在输入文件同目录输出匿名随机 `<16hex>.pubenc`，采用 `SCFv3` STREAM + CTX 容器）：
 
@@ -251,7 +273,7 @@ yacrypt encrypt-file-with-key \
     [--force]
 ```
 
-### 13. `decrypt-private-key` — 导出原始 Ed25519 私钥
+### 15. `decrypt-private-key` — 导出原始 Ed25519 私钥
 
 解密本地 Ed25519 私钥备份并导出 PKCS#8 DER 文件（支持传入 `.asc.enc` 路径、本地别名或 `>=16` 位指纹前缀，交互式 TTY 下省略时可列表选钥；省略 `-o` 时默认在输入私钥备份所在目录生成 `<stem>.der`，通常位于 `0700` 权限的 keystore 目录而非当前工作目录）：
 
@@ -259,7 +281,7 @@ yacrypt encrypt-file-with-key \
 yacrypt decrypt-private-key [keystore/private_<fp>.asc.enc | label | fp_prefix] [-o output.der] [--force]
 ```
 
-### 14. `completions` — 生成 Shell 自动补全脚本
+### 16. `completions` — 生成 Shell 自动补全脚本
 
 向标准输出生成对应 Shell 的自动补全脚本（`powershell` 亦支持别名 `pwsh`）：
 

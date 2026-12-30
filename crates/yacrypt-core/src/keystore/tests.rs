@@ -447,3 +447,293 @@ fn scan_keystore_and_labels_reject_symlinks_and_recovery_note_hides_abs_path() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[allow(clippy::cognitive_complexity)] // 多步骤密钥自检与两阶段轮换回归复用单套 Argon2id 密钥夹具以控制测试耗时
+fn read_public_keys_key_verify_permissions_and_two_stage_password_rotation() {
+    use base64::{engine::general_purpose, Engine as _};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_ks_p0_verify_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ks = dir.join("ks");
+    let pw = "verify-strong-pass-1234";
+    let alice = generate_and_store_keys_with_label(&ks, Some(pw), Some("alice")).unwrap();
+
+    // 1. read_keyring_entry_public_keys returns canonical Bech32m for both native & legacy Base64 .asc
+    let entry = find_keyring_entry(&ks, "alice").unwrap();
+    let disp = read_keyring_entry_public_keys(&entry).unwrap();
+    let x_bech = disp.x25519_bech32.as_deref().unwrap();
+    let ed_bech = disp.ed25519_bech32.as_deref().unwrap();
+    assert!(x_bech.starts_with("ycxpub1"));
+    assert!(ed_bech.starts_with("ycedpub1"));
+
+    // Overwrite .asc files with legacy Base64 and verify canonical Bech32m normalization
+    let x_raw = crate::pubkey::decode_x25519_pubkey_str(x_bech).unwrap();
+    let ed_raw = crate::pubkey::decode_ed25519_pubkey_str(ed_bech).unwrap();
+    fs::write(&alice.x25519_pub_path, general_purpose::STANDARD.encode(x_raw)).unwrap();
+    fs::write(&alice.pub_path, general_purpose::STANDARD.encode(ed_raw)).unwrap();
+    let disp_legacy = read_keyring_entry_public_keys(&entry).unwrap();
+    assert_eq!(disp_legacy.x25519_bech32.as_deref(), Some(x_bech));
+    assert_eq!(disp_legacy.ed25519_bech32.as_deref(), Some(ed_bech));
+
+    // 2. PreparedKeyVerify passes cleanly on strict 0700/0600, retries after wrong password, writes zero files
+    let prepared_verify = PreparedKeyVerify::prepare(&ks, "alice").unwrap();
+    let wrong_err = prepared_verify.execute("wrong-verify-pass-123").unwrap_err();
+    assert!(matches!(wrong_err, CryptError::PrivateKeyUnlockFailed(_)));
+
+    let files_before: Vec<_> = fs::read_dir(&ks).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let report = prepared_verify.execute(pw).unwrap();
+    let files_after: Vec<_> = fs::read_dir(&ks).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(files_before, files_after, "key-verify must be strictly read-only");
+    assert_eq!(report.fingerprint, alice.fingerprint);
+    assert!(report.keystore_dir_strict);
+    assert!(report.ed25519_pub_verified);
+    assert!(report.x25519_pub_verified);
+    assert!(report.permission_warnings.is_empty());
+
+    // 3. Permissive 0755 dir & 0644 private key & 0644 labels.tsv trigger PermissionWarnings
+    fs::set_permissions(&ks, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&alice.x25519_enc_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(ks.join("labels.tsv"), fs::Permissions::from_mode(0o644)).unwrap();
+    let lax_report = PreparedKeyVerify::prepare(&ks, "alice").unwrap().execute(pw).unwrap();
+    assert!(!lax_report.keystore_dir_strict);
+    assert_eq!(lax_report.permission_warnings.len(), 3);
+    // Restore strict perms
+    fs::set_permissions(&ks, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&alice.x25519_enc_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(ks.join("labels.tsv"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 4. PreparedKeyBundleExport::prepare_to_stdout retries on wrong pw & renders importable bundle with zero files written
+    let exp_stdout = PreparedKeyBundleExport::prepare_to_stdout(&ks, "alice").unwrap();
+    assert!(matches!(
+        exp_stdout.execute_to_string_attempt("wrong-exp-pw"),
+        Err(CryptError::PrivateKeyUnlockFailed(_))
+    ));
+    let (exp_fp, bundle_text) = exp_stdout.execute_to_string_attempt(pw).unwrap();
+    assert_eq!(exp_fp, alice.fingerprint);
+    assert!(bundle_text.starts_with("-----BEGIN YACRYPT PUBLIC KEY BUNDLE V1-----"));
+    let bundle_file = dir.join("piped.asc");
+    fs::write(&bundle_file, &bundle_text).unwrap();
+    let bob_ks = dir.join("bob_ks");
+    let imported_fp =
+        import_public_key_bundle(&bob_ks, &bundle_file, Some("alice"), false).unwrap();
+    assert_eq!(imported_fp, alice.fingerprint);
+
+    // 5. PreparedKeyPasswordChange rejects wrong old password BEFORE rotation, retries cleanly, and rotates both keys
+    let prep_rot = PreparedKeyPasswordChange::prepare(&ks, "alice").unwrap();
+    assert!(matches!(
+        prep_rot.unlock_with_old_password("wrong-old-pass"),
+        Err(CryptError::PrivateKeyUnlockFailed(_))
+    ));
+    let unlocked = prep_rot.unlock_with_old_password(pw).unwrap();
+    let new_pw = "rotated-two-stage-pass-99";
+    let rot_fp = unlocked.finish_rotation(new_pw).unwrap();
+    assert_eq!(rot_fp, alice.fingerprint);
+    assert!(PreparedKeyVerify::prepare(&ks, "alice").unwrap().execute(pw).is_err());
+    assert!(PreparedKeyVerify::prepare(&ks, "alice").unwrap().execute(new_pw).is_ok());
+
+    // 6. Mismatched X25519 public key file fails key-verify closed
+    let bob = generate_and_store_keys_in_dir(&bob_ks, Some("bob-pass-123456")).unwrap();
+    fs::copy(&bob.x25519_pub_path, &alice.x25519_pub_path).unwrap();
+    let mismatch_err =
+        PreparedKeyVerify::prepare(&ks, "alice").unwrap().execute(new_pw).unwrap_err();
+    assert!(
+        mismatch_err.to_string().contains("does not match x25519_public_"),
+        "unexpected error: {}",
+        mismatch_err
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn key_verify_readonly_0500_symlink_parent_and_keystore_cancel_safety() {
+    use crate::progress::{OperationControl, ProgressStage, ProgressUpdate};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_ks_p0_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Mid-Argon2id cancel during generate_and_store_keys_with_label_with_control writes ZERO files
+    let cancel_ks = dir.join("cancel_gen_ks");
+    let cancel = AtomicBool::new(false);
+    {
+        let mut on_prog = |ev: ProgressUpdate| {
+            if ev.stage == ProgressStage::DerivingKey {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+        let err = match generate_and_store_keys_with_label_with_control(
+            &cancel_ks,
+            None,
+            Some("never-created"),
+            &mut ctrl,
+        ) {
+            Ok(_) => panic!("expected Cancelled during key generation"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, CryptError::Cancelled(_)));
+    }
+    assert!(
+        !cancel_ks.exists() || scan_keystore(&cancel_ks).unwrap().is_empty(),
+        "cancelled key generation must leave zero keypair files on disk"
+    );
+
+    // 2. Read-only 0500 keystore dir passes PreparedKeyVerify with strict=true & 0 warnings
+    let pw = "readonly-cancel-pass-1234";
+    let real_dot = dir.join("real_dot_yacrypt");
+    let ro_ks = real_dot.join("keystore");
+    let alice = generate_and_store_keys_with_label(&ro_ks, Some(pw), Some("alice")).unwrap();
+    fs::set_permissions(&ro_ks, fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_report = PreparedKeyVerify::prepare(&ro_ks, "alice").unwrap().execute(pw).unwrap();
+    fs::set_permissions(&ro_ks, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(ro_report.keystore_dir_strict, "0500 owner-only dir must not be flagged permissive");
+    assert!(
+        ro_report.permission_warnings.is_empty(),
+        "0500 owner-only dir must produce zero warnings: {:?}",
+        ro_report.permission_warnings
+    );
+
+    // 3. Symlink .yacrypt parent is rejected by PreparedKeyVerify::prepare
+    let sym_parent = dir.join(".yacrypt");
+    symlink(&real_dot, &sym_parent).unwrap();
+    let sym_err = match PreparedKeyVerify::prepare(&sym_parent.join("keystore"), "alice") {
+        Ok(_) => panic!("expected symlink .yacrypt parent to be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        sym_err.to_string().contains("symlink"),
+        "expected symlink parent error, got: {}",
+        sym_err
+    );
+
+    // 4. Mid-operation cancel during key-verify, key-export, and change-key-password leaves zero mutations
+    let prep_verify = PreparedKeyVerify::prepare(&ro_ks, "alice").unwrap();
+    cancel.store(false, Ordering::SeqCst);
+    {
+        let mut on_prog = |ev: ProgressUpdate| {
+            if ev.stage == ProgressStage::DerivingKey {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+        let err = prep_verify.execute_with_control(pw, &mut ctrl).unwrap_err();
+        assert!(matches!(err, CryptError::Cancelled(_)));
+    }
+
+    let bundle_out = dir.join("should_not_write.asc");
+    cancel.store(false, Ordering::SeqCst);
+    {
+        let mut on_prog = |ev: ProgressUpdate| {
+            if ev.stage == ProgressStage::DerivingKey {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+        let err = export_public_key_bundle_with_control(
+            &ro_ks,
+            "alice",
+            pw,
+            Some(&bundle_out),
+            false,
+            &mut ctrl,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CryptError::Cancelled(_)));
+    }
+    assert!(!bundle_out.exists(), "cancelled bundle export must not write file");
+
+    let new_pw = "never-applied-rotated-pw-5678";
+    cancel.store(false, Ordering::SeqCst);
+    {
+        let mut on_prog = |ev: ProgressUpdate| {
+            if ev.stage == ProgressStage::DerivingKey {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+        let err = change_keypair_password_with_control(&ro_ks, "alice", pw, new_pw, &mut ctrl)
+            .unwrap_err();
+        assert!(matches!(err, CryptError::Cancelled(_)));
+    }
+    // Original password must still unlock both keys after cancelled rotation!
+    assert!(PreparedKeyVerify::prepare(&ro_ks, "alice").unwrap().execute(pw).is_ok());
+    assert!(PreparedKeyVerify::prepare(&ro_ks, "alice").unwrap().execute(new_pw).is_err());
+
+    assert_signing_key_and_backup_control(&alice, pw, &dir);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assert_signing_key_and_backup_control(alice: &GeneratedKeys, pw: &str, dir: &Path) {
+    use crate::progress::{OperationControl, ProgressStage, ProgressUpdate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut stages = Vec::new();
+    {
+        let mut on_prog = |ev: ProgressUpdate| stages.push(ev.stage);
+        let mut ctrl = OperationControl::new(None, Some(&mut on_prog));
+        let sk =
+            load_signing_key_with_password_with_control(&alice.enc_path, pw, &mut ctrl).unwrap();
+        assert_eq!(sk.verifying_key().to_bytes(), alice.signing_key.verifying_key().to_bytes());
+    }
+    assert!(stages.contains(&ProgressStage::DerivingKey));
+
+    let cancel = AtomicBool::new(false);
+    {
+        let mut on_prog = |ev: ProgressUpdate| {
+            if ev.stage == ProgressStage::DerivingKey {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+        let err = load_signing_key_with_password_with_control(&alice.enc_path, pw, &mut ctrl)
+            .unwrap_err();
+        assert!(matches!(err, CryptError::Cancelled(_)));
+    }
+
+    let cancel_der = dir.join("cancelled_export.der");
+    cancel.store(false, Ordering::SeqCst);
+    {
+        let mut on_prog = |ev: ProgressUpdate| {
+            if ev.stage == ProgressStage::DerivingKey {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+        let err = decrypt_backup_with_password_with_control(
+            &alice.enc_path,
+            pw,
+            Some(&cancel_der),
+            false,
+            &mut ctrl,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CryptError::Cancelled(_)));
+    }
+    assert!(!cancel_der.exists(), "cancelled decrypt-private-key must write zero DER bytes");
+
+    let mut der_stages = Vec::new();
+    let ok_der = dir.join("ok_export.der");
+    {
+        let mut on_prog = |ev: ProgressUpdate| der_stages.push(ev.stage);
+        let mut ctrl = OperationControl::new(None, Some(&mut on_prog));
+        let written = decrypt_backup_with_password_with_control(
+            &alice.enc_path,
+            pw,
+            Some(&ok_der),
+            false,
+            &mut ctrl,
+        )
+        .unwrap();
+        assert_eq!(written, ok_der);
+    }
+    assert!(ok_der.exists());
+    assert!(der_stages.contains(&ProgressStage::DerivingKey));
+    assert!(der_stages.contains(&ProgressStage::Committing));
+}

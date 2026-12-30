@@ -17,6 +17,8 @@ pub enum CryptError {
     SignatureFailed(String),
     /// 本地密钥别名格式非法或与既有活跃密钥冲突
     InvalidLabel(String),
+    /// 操作被用户协作取消（如 SIGINT / TUI Esc，已安全退栈清理暂存文件与敏感内存）
+    Cancelled(String),
     /// 其他密码学操作错误
     Crypto(String),
     /// 文件格式解析错误（blob、pubenc、bundle 格式或上限不合规）
@@ -34,6 +36,7 @@ impl fmt::Display for CryptError {
             CryptError::PrivateKeyUnlockFailed(s) => write!(f, "Key error: {}", s),
             CryptError::SignatureFailed(s) => write!(f, "Crypto error: {}", s),
             CryptError::InvalidLabel(s) => write!(f, "Key error: {}", s),
+            CryptError::Cancelled(s) => write!(f, "Operation cancelled: {}", s),
             CryptError::Crypto(s) => write!(f, "Crypto error: {}", s),
             CryptError::Format(s) => write!(f, "Format error: {}", s),
             CryptError::Key(s) => write!(f, "Key error: {}", s),

@@ -1,6 +1,8 @@
 /// 密码生成模块
 use crate::constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH};
 use crate::error::CryptError;
+use crate::secret::LockedArray;
+use base64::{engine::general_purpose, Engine as _};
 use chacha20poly1305::aead::OsRng;
 use rand::RngCore;
 use zeroize::{Zeroize, Zeroizing};
@@ -44,6 +46,16 @@ pub fn generate_strong_password(length: usize) -> Result<Zeroizing<String>, Cryp
             Err(CryptError::Crypto("Internal error: invalid password bytes".into()))
         }
     }
+}
+
+/// 生成 48 字节 OS CSPRNG 高熵随机口令（384-bit 熵，URL-safe Base64 无填充编码，固定 64 字符），
+/// 供新建密钥备份口令与纯口令对称加密一键自动生成共享使用，原始随机字节存放于页隔离锁页内存中。
+pub fn generate_auto_password() -> Result<Zeroizing<String>, CryptError> {
+    let mut rnd = LockedArray::<48>::new_zeroed()?;
+    OsRng.fill_bytes(&mut *rnd);
+    let encoded = Zeroizing::new(general_purpose::URL_SAFE_NO_PAD.encode(*rnd));
+    drop(rnd);
+    Ok(encoded)
 }
 
 #[cfg(test)]

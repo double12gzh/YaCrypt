@@ -287,3 +287,99 @@ for g in "${COMPREPLY[@]}"; do printf 'GLOB_ITEM=%s\n' "$g"; done
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_p0_clap_flags_progress_formatting_and_completions() {
+    use super::progress::{format_progress_line, format_progress_line_with_sig};
+    use std::time::Duration;
+    use yacrypt_core::progress::{ProgressStage, ProgressUpdate};
+
+    // 1. New subcommands & flags parse cleanly and enforce conflicts
+    assert!(Cli::try_parse_from(["yacrypt", "key-show"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "key-show", "alice", "--x25519-only"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "show-key", "alice", "--ed25519-only"]).is_ok());
+    assert!(Cli::try_parse_from([
+        "yacrypt",
+        "key-show",
+        "alice",
+        "--x25519-only",
+        "--ed25519-only"
+    ])
+    .is_err());
+
+    assert!(Cli::try_parse_from(["yacrypt", "key-verify"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "verify-key", "alice"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "key-export", "alice", "-o", "-"]).is_ok());
+
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "doc.txt", "--new-key"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "doc.txt", "--new-key", "--key", "alice"])
+        .is_err());
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "doc.txt", "--new-key", "-c"]).is_err());
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "doc.txt", "-c", "--auto-password"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "doc.txt", "--auto-password"]).is_err());
+
+    // 2. Progress formatting handles all stages, zero-byte files, clamping, and throughput
+    let zero_line = format_progress_line(
+        ProgressUpdate { stage: ProgressStage::Encrypting, processed_bytes: 0, total_bytes: 0 },
+        Duration::from_millis(10),
+    );
+    assert!(zero_line.contains("Encrypting") && !zero_line.contains("NaN"));
+
+    let half_line = format_progress_line(
+        ProgressUpdate {
+            stage: ProgressStage::Decrypting,
+            processed_bytes: 64 * 1024 * 1024,
+            total_bytes: 128 * 1024 * 1024,
+        },
+        Duration::from_secs(1),
+    );
+    assert!(half_line.contains("50%"), "half_line: {}", half_line);
+    assert!(half_line.contains("64.0 MiB / 128.0 MiB"), "half_line: {}", half_line);
+    assert!(half_line.contains("64.0 MiB/s"), "half_line: {}", half_line);
+
+    // Worst-case MiB counters + rate must stay <= 80 columns so `\r\x1b[K` never leaves wrapped ghost lines
+    let wide_line = format_progress_line(
+        ProgressUpdate {
+            stage: ProgressStage::Decrypting,
+            processed_bytes: 1023 * 1024 * 1024 + 921 * 1024,
+            total_bytes: 1023 * 1024 * 1024 + 921 * 1024,
+        },
+        Duration::from_secs(1),
+    );
+    let wide_cols = ratatui::text::Line::from(wide_line.as_str()).width();
+    assert!(
+        wide_cols <= 80,
+        "CLI progress bar must fit in 80 cols (got {wide_cols}): {wide_line:?}"
+    );
+
+    assert!(format_progress_line(
+        ProgressUpdate { stage: ProgressStage::DerivingKey, processed_bytes: 0, total_bytes: 100 },
+        Duration::from_millis(5),
+    )
+    .contains("Argon2id"));
+    let verify_pub = format_progress_line_with_sig(
+        ProgressUpdate { stage: ProgressStage::Verifying, processed_bytes: 100, total_bytes: 100 },
+        Duration::from_millis(5),
+        true,
+    );
+    assert!(verify_pub.contains("CTX") && verify_pub.contains("Ed25519"));
+    let verify_sym = format_progress_line_with_sig(
+        ProgressUpdate { stage: ProgressStage::Verifying, processed_bytes: 100, total_bytes: 100 },
+        Duration::from_millis(5),
+        false,
+    );
+    assert!(verify_sym.contains("CTX") && !verify_sym.contains("Ed25519"));
+
+    // 3. All 4 shell completions include the new P0 commands & flags
+    for sh in [
+        CompletionShell::Bash,
+        CompletionShell::Zsh,
+        CompletionShell::Fish,
+        CompletionShell::PowerShell,
+    ] {
+        let script = render_completions_script(sh);
+        for token in ["key-show", "key-verify", "new-key", "auto-password"] {
+            assert!(script.contains(token), "shell {:?} missing '{}'", sh, token);
+        }
+    }
+}

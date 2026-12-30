@@ -1,27 +1,32 @@
 //! CLI 密钥管理、口令生成与免密透视子命令实现
 
-use super::helpers::{
-    is_interactive_tty, preflight_validate_new_label, print_generated_keys_notice,
-    prompt_backup_password_choice, prompt_password_confirm, safe_path,
-    select_keyring_entry_interactively,
+use super::{
+    helpers::{
+        is_interactive_tty, preflight_validate_new_label, print_generated_keys_notice,
+        prompt_backup_password_choice, prompt_password_confirm,
+        prompt_private_key_password_with_retries, safe_path, select_keyring_entry_interactively,
+    },
+    progress::run_with_cli_progress_symmetric,
 };
-use dialoguer::Password;
-use std::path::{Path, PathBuf};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 use yacrypt_core::{
     constants::MAX_KEY_BACKUP_BYTES,
     keystore::{
-        change_keypair_password, decrypt_backup_with_password, find_keyring_entry,
-        generate_and_store_keys_with_label, import_public_key_bundle, resolve_signing_key_arg,
-        scan_keystore, set_key_label, PreparedKeyBundleExport,
+        decrypt_backup_with_password_with_control, find_keyring_entry,
+        generate_and_store_keys_with_label_with_control, import_public_key_bundle,
+        read_keyring_entry_public_keys, resolve_signing_key_arg, scan_keystore, set_key_label,
+        PreparedKeyBundleExport, PreparedKeyPasswordChange, PreparedKeyVerify,
     },
     password::generate_strong_password,
     utils::{
         default_der_output_path, preflight_check_input_file_bounded, preflight_check_output_path,
         sanitize_for_terminal,
     },
-    workflow::{inspect_file, preflight_expect_key_backup_type, InspectedFile},
+    workflow::{inspect_file, InspectedFile},
 };
-use zeroize::Zeroizing;
 
 pub fn cmd_inspect_file(
     path: &Path,
@@ -159,6 +164,181 @@ pub fn cmd_key_list(keystore_dir: &Path) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+pub fn cmd_key_show(
+    keystore_dir: &Path,
+    selector: Option<&str>,
+    x25519_only: bool,
+    ed25519_only: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entry = match selector {
+        Some(sel) => find_keyring_entry(keystore_dir, sel)?,
+        None => {
+            let entries = scan_keystore(keystore_dir)?;
+            match entries.len() {
+                0 => {
+                    return Err(format!(
+                        "No keypairs found in {}; run 'yacrypt gen-keypair' first",
+                        safe_path(keystore_dir)
+                    )
+                    .into());
+                }
+                1 => entries.into_iter().next().unwrap(),
+                _ if is_interactive_tty() => select_keyring_entry_interactively(
+                    keystore_dir,
+                    "Select keypair to display Bech32m public keys",
+                    "No keypairs found in keystore",
+                    |_| true,
+                )?,
+                _ => {
+                    return Err(
+                        "Multiple keypairs found; specify <label|fingerprint> or run on an interactive TTY"
+                            .into(),
+                    );
+                }
+            }
+        }
+    };
+
+    let display = read_keyring_entry_public_keys(&entry)?;
+    if x25519_only {
+        let x_pub = display.x25519_bech32.ok_or_else(|| {
+            format!("Key {} is missing its X25519 public key", entry.display_name())
+        })?;
+        println!("{}", x_pub);
+        return Ok(());
+    }
+    if ed25519_only {
+        let ed_pub = display.ed25519_bech32.ok_or_else(|| {
+            format!("Key {} is missing its Ed25519 public key", entry.display_name())
+        })?;
+        println!("{}", ed_pub);
+        return Ok(());
+    }
+
+    println!("🔑 Public Key Details");
+    println!("========================================");
+    if let Some(ref lbl) = display.label {
+        println!("Label:             [{}]", sanitize_for_terminal(lbl));
+    }
+    println!("Fingerprint:       {}", display.fingerprint);
+    match display.x25519_bech32 {
+        Some(ref x) => println!("X25519  (Encrypt): {}", x),
+        None => println!("X25519  (Encrypt): ❌ Missing"),
+    }
+    match display.ed25519_bech32 {
+        Some(ref ed) => println!("Ed25519 (Verify):  {}", ed),
+        None => println!("Ed25519 (Verify):  ❌ Missing"),
+    }
+    Ok(())
+}
+
+pub fn cmd_key_verify(
+    keystore_dir: &Path,
+    selector: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let entry = match selector {
+        Some(sel) => find_keyring_entry(keystore_dir, sel)?,
+        None => {
+            let candidates: Vec<_> = scan_keystore(keystore_dir)?
+                .into_iter()
+                .filter(|e| e.ed25519_enc_path.is_some() && e.x25519_enc_path.is_some())
+                .collect();
+            match candidates.len() {
+                0 => {
+                    return Err(format!(
+                        "No local keypair with encrypted private keys found in {}",
+                        safe_path(keystore_dir)
+                    )
+                    .into());
+                }
+                1 => candidates.into_iter().next().unwrap(),
+                _ if is_interactive_tty() => select_keyring_entry_interactively(
+                    keystore_dir,
+                    "Select keypair to verify backup integrity and password",
+                    "No local keypair with encrypted private keys found in keystore",
+                    |e| e.ed25519_enc_path.is_some() && e.x25519_enc_path.is_some(),
+                )?,
+                _ => {
+                    return Err(
+                        "Multiple keypairs found; specify <label|fingerprint> or run on an interactive TTY"
+                            .into(),
+                    );
+                }
+            }
+        }
+    };
+
+    let prepared = PreparedKeyVerify::prepare(keystore_dir, &entry.fingerprint)?;
+    let safe_disp = sanitize_for_terminal(&prepared.display_name());
+    let prompt = format!("Enter backup password to verify {}", safe_disp);
+    let report = prompt_private_key_password_with_retries(&prompt, |pass| {
+        run_with_cli_progress_symmetric(|ctrl| prepared.execute_with_control(pass, ctrl))
+    })?;
+
+    println!("🔎 Keypair Backup Integrity Self-Check (Read-Only)");
+    println!("========================================");
+    if let Some(ref lbl) = report.label {
+        println!("Label:                [{}]", sanitize_for_terminal(lbl));
+    }
+    println!("Fingerprint:          {}", report.fingerprint);
+    println!(
+        "Ed25519 Private Key:  ✅ Unlocked & verified (m={} KiB, t={}, p={}) [mode {:04o}]",
+        report.ed25519_argon2.0,
+        report.ed25519_argon2.1,
+        report.ed25519_argon2.2,
+        report.ed25519_priv_mode
+    );
+    println!(
+        "Ed25519 Public Key:   {}",
+        if report.ed25519_pub_verified {
+            "✅ Matches public_<FP>.asc & SHA-256 fingerprint"
+        } else {
+            "⚠️  public_<FP>.asc not present (AAD fingerprint verified)"
+        }
+    );
+    println!(
+        "X25519  Private Key:  ✅ Unlocked & verified (m={} KiB, t={}, p={}) [mode {:04o}]",
+        report.x25519_argon2.0,
+        report.x25519_argon2.1,
+        report.x25519_argon2.2,
+        report.x25519_priv_mode
+    );
+    println!(
+        "X25519  Public Key:   {}",
+        if report.x25519_pub_verified {
+            "✅ Matches derived public key in x25519_public_<FP>.asc"
+        } else {
+            "⚠️  x25519_public_<FP>.asc not present (derived key valid)"
+        }
+    );
+    println!(
+        "Keystore Directory:   {} [mode {:04o}, expected 0700]",
+        if report.keystore_dir_strict { "✅ Strict" } else { "⚠️  Permissive" },
+        report.keystore_dir_mode
+    );
+
+    if report.permission_warnings.is_empty() {
+        println!("Permissions Audit:    ✅ All checked paths meet 0700/0600 baseline");
+    } else {
+        println!(
+            "Permissions Audit:    ⚠️  {} warning(s) detected:",
+            report.permission_warnings.len()
+        );
+        for warn in &report.permission_warnings {
+            println!(
+                "   - {} has mode {:04o} (expected {:04o}); fix: chmod {:04o} {}",
+                safe_path(&warn.path),
+                warn.actual_mode,
+                warn.expected_mode,
+                warn.expected_mode,
+                safe_path(&warn.path)
+            );
+        }
+    }
+    println!("🔒 Zero plaintext written to disk; all unlocked private keys zeroized in memory.");
+    Ok(())
+}
+
 pub fn cmd_key_label(
     keystore_dir: &Path,
     selector: &str,
@@ -209,20 +389,30 @@ pub fn cmd_key_export(
         }
     };
 
-    let prepared =
-        PreparedKeyBundleExport::prepare(keystore_dir, &entry.fingerprint, output, force)?;
+    let to_stdout = output.is_some_and(|p| p == Path::new("-"));
+    let prepared = if to_stdout {
+        PreparedKeyBundleExport::prepare_to_stdout(keystore_dir, &entry.fingerprint)?
+    } else {
+        PreparedKeyBundleExport::prepare(keystore_dir, &entry.fingerprint, output, force)?
+    };
     let safe_disp = sanitize_for_terminal(prepared.display_name());
+    let prompt = format!("Enter Ed25519 signing key password to sign bundle ({})", safe_disp);
 
-    let pass = Zeroizing::new(
-        Password::new()
-            .with_prompt(format!(
-                "Enter Ed25519 signing key password to sign bundle ({})",
-                safe_disp
-            ))
-            .interact()?,
-    );
+    if to_stdout {
+        let (_fp, bundle_text) = prompt_private_key_password_with_retries(&prompt, |pass| {
+            run_with_cli_progress_symmetric(|ctrl| {
+                prepared.execute_to_string_attempt_with_control(pass, ctrl)
+            })
+        })?;
+        let mut out = io::stdout().lock();
+        out.write_all(bundle_text.as_bytes())?;
+        out.flush()?;
+        return Ok(());
+    }
 
-    let (fp, out_path) = prepared.execute(&pass)?;
+    let (fp, out_path) = prompt_private_key_password_with_retries(&prompt, |pass| {
+        run_with_cli_progress_symmetric(|ctrl| prepared.execute_attempt_with_control(pass, ctrl))
+    })?;
     println!("✅ Signed Ed25519 + X25519 public key bundle exported: {}", safe_path(&out_path));
     println!("   Fingerprint: {}", fp);
     println!(
@@ -270,31 +460,24 @@ pub fn cmd_change_key_password(
         }
     };
 
-    let safe_disp = sanitize_for_terminal(&entry.display_name());
-    let (Some(ref ed_enc_path), Some(ref x_enc_path)) =
-        (&entry.ed25519_enc_path, &entry.x25519_enc_path)
-    else {
-        return Err(format!(
-            "Key {} does not have both encrypted private keys in {}",
-            safe_disp,
-            safe_path(keystore_dir)
-        )
-        .into());
-    };
-    preflight_expect_key_backup_type(ed_enc_path, "ed25519", "Ed25519 signing key")?;
-    preflight_expect_key_backup_type(x_enc_path, "x25519", "X25519 decryption key")?;
+    let prepared = PreparedKeyPasswordChange::prepare(keystore_dir, &entry.fingerprint)?;
+    let safe_disp = sanitize_for_terminal(&prepared.display_name());
+    let old_prompt = format!("Enter current password for {}", safe_disp);
+    // 先验证当前旧口令（支持交互式 TTY 最多 3 次重试），通过后再提示输入两遍新口令
+    let unlocked = prompt_private_key_password_with_retries(&old_prompt, |old_pass| {
+        run_with_cli_progress_symmetric(|ctrl| {
+            prepared.unlock_with_old_password_with_control(old_pass, ctrl)
+        })
+    })?;
 
-    let old_pass = Zeroizing::new(
-        Password::new()
-            .with_prompt(format!("Enter current password for {}", safe_disp))
-            .interact()?,
-    );
     let new_pass = match prompt_password_confirm("Enter new backup password") {
         Some(p) => p,
         None => return Err("Failed to read new password".into()),
     };
 
-    let fp = change_keypair_password(keystore_dir, &entry.fingerprint, &old_pass, &new_pass)?;
+    let fp = run_with_cli_progress_symmetric(|ctrl| {
+        unlocked.finish_rotation_with_control(&new_pass, ctrl)
+    })?;
     println!("✅ Rotated backup password for Ed25519 + X25519 private keys ({})", fp);
     Ok(())
 }
@@ -311,11 +494,14 @@ pub fn cmd_generate_protected_key(
 ) -> Result<(), Box<dyn std::error::Error>> {
     preflight_validate_new_label(keystore_dir, label)?;
     let user_pass = prompt_backup_password_choice()?;
-    let keys = generate_and_store_keys_with_label(
-        keystore_dir,
-        user_pass.as_deref().map(|s| s.as_str()),
-        label,
-    )?;
+    let keys = run_with_cli_progress_symmetric(|ctrl| {
+        generate_and_store_keys_with_label_with_control(
+            keystore_dir,
+            user_pass.as_deref().map(|s| s.as_str()),
+            label,
+            ctrl,
+        )
+    })?;
     print_generated_keys_notice(&keys, label);
 
     println!(
@@ -393,8 +579,11 @@ pub fn cmd_decrypt_backup(
     };
     preflight_check_output_path(Some(&enc_path), &planned_out, force)?;
 
-    let pass = Zeroizing::new(Password::new().with_prompt("Enter backup password").interact()?);
-    let out_path = decrypt_backup_with_password(&enc_path, &pass, out, force)?;
+    let out_path = prompt_private_key_password_with_retries("Enter backup password", |pass| {
+        run_with_cli_progress_symmetric(|ctrl| {
+            decrypt_backup_with_password_with_control(&enc_path, pass, out, force, ctrl)
+        })
+    })?;
 
     println!(
         "✅ Decrypted plaintext Ed25519 private key (PKCS#8 DER, mode 0600) written to: {}",

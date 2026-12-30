@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
-use yacrypt_core::constants::MAX_PASSWORD_LENGTH;
+use yacrypt_core::{constants::MAX_PASSWORD_LENGTH, keystore::KeyVerifyReport};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub enum PasswordAction {
     SignAndEncrypt,
     DecryptFile,
     DecryptSymmetricFile,
+    VerifyKeypair,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,9 +96,9 @@ pub enum ModalState {
         auto_generate: bool,
         focus_field: usize, // 0: auto_generate toggle, 1: password, 2: confirm, 3: optional label, 4: submit
     },
-    /// 纯口令对称加密双框确认弹窗（防止单次盲输错口令导致数据永久不可解）
+    /// 纯口令对称加密双框确认弹窗（含字段 3 / Ctrl+G 一键生成 64 字符高熵口令）
     SymmetricPassword {
-        focus_field: usize, // 0: password, 1: confirm, 2: submit
+        focus_field: usize, // 0: password, 1: confirm, 2: submit manual, 3: auto-generate strong password
     },
     /// 单次口令输入弹窗（用于解锁自有签名私钥、解密对称文件或解密 .pubenc 文件）
     PasswordPrompt {
@@ -143,6 +144,17 @@ pub enum ModalState {
         key_fingerprint: Option<String>,
         verified_signer_fp: Option<String>,
         companion_instr: CompanionInstrStatus,
+    },
+    /// `[1] Keyring` 无边框纯文本 Bech32m 公钥复制视图（`y` 键触发，支持鼠标三击/划选完整复制）
+    PublicKeyCopyView {
+        fingerprint: String,
+        display_name: String,
+        x25519_bech32: Option<String>,
+        ed25519_bech32: Option<String>,
+    },
+    /// `[1] Keyring` 只读备份完好性与口令演练自检结果弹窗（`v` 键触发）
+    KeyVerifyResult {
+        report: KeyVerifyReport,
     },
     /// `[?] / [F1]` 交互式文件说明、用途与保密级别参考手册弹窗
     HelpGuide {

@@ -12,7 +12,7 @@ use super::{
     ModalState, PasswordAction, StatusKind, TuiApp,
 };
 use crate::tui::i18n::UiLang;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use yacrypt_core::constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH};
 use zeroize::Zeroizing;
 
@@ -44,6 +44,34 @@ impl TuiApp {
             return;
         }
 
+        if matches!(self.modal, ModalState::PublicKeyCopyView { .. }) {
+            if key.code == KeyCode::F(2) || plain_char(key) == Some('L') {
+                self.toggle_lang();
+                return;
+            }
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                || matches!(plain_char(key), Some('y') | Some('Y') | Some('q'))
+            {
+                self.modal_error = None;
+                self.modal = ModalState::None;
+            }
+            return;
+        }
+
+        if matches!(self.modal, ModalState::KeyVerifyResult { .. }) {
+            if key.code == KeyCode::F(2) || plain_char(key) == Some('L') {
+                self.toggle_lang();
+                return;
+            }
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter)
+                || matches!(plain_char(key), Some(' ') | Some('q'))
+            {
+                self.modal_error = None;
+                self.modal = ModalState::None;
+            }
+            return;
+        }
+
         if let ModalState::HelpGuide { scroll } = self.modal {
             self.handle_help_guide_modal(key, scroll);
             return;
@@ -60,6 +88,7 @@ impl TuiApp {
             self.clear_secret_buffers();
             self.pending_encrypt_output = None;
             self.pending_browser_return_modal = None;
+            self.pending_verify_fp = None;
             self.label_input_buf.clear();
             self.modal_error = None;
             self.modal = ModalState::None;
@@ -76,6 +105,8 @@ impl TuiApp {
             ModalState::None
             | ModalState::GeneratedPasswordDisplay { .. }
             | ModalState::OperationSummary { .. }
+            | ModalState::PublicKeyCopyView { .. }
+            | ModalState::KeyVerifyResult { .. }
             | ModalState::HelpGuide { .. } => {}
             ModalState::PasswordPrompt { title, action } => {
                 self.handle_password_prompt_modal(key, title, action, pre_heavy_op);
@@ -183,6 +214,7 @@ impl TuiApp {
             return;
         }
         if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+            let is_symmetric = fingerprint.is_empty();
             if confirmed_saved {
                 let pending_summary = self.pending_post_backup_summary.take();
                 self.clear_secret_buffers();
@@ -195,30 +227,51 @@ impl TuiApp {
                         _ => String::new(),
                     };
                     self.modal = summary;
-                    let msg = match self.lang {
-                        UiLang::En => format!(
+                    let msg = match (is_symmetric, self.lang) {
+                        (true, UiLang::En) => format!(
+                            "Encryption password zeroized; showing encryption summary ({}).",
+                            out_desc
+                        ),
+                        (true, UiLang::Zh) => {
+                            format!("加密口令缓冲已清零；正在展示加密结果摘要（{}）。", out_desc)
+                        }
+                        (false, UiLang::En) => format!(
                             "Backup password zeroized; showing encryption summary ({}).",
                             out_desc
                         ),
-                        UiLang::Zh => {
+                        (false, UiLang::Zh) => {
                             format!("备份口令缓冲已清零；正在展示加密结果摘要（{}）。", out_desc)
                         }
                     };
                     self.set_status(StatusKind::Success, msg);
                 } else {
                     self.modal = ModalState::None;
-                    let msg = self.lang.pick(
-                        "Closed one-time backup password dialog (memory buffer zeroized).",
-                        "已关闭一次性备份口令弹窗（内存口令缓冲已立即清零）。",
-                    );
+                    let msg = if is_symmetric {
+                        self.lang.pick(
+                            "Closed one-time encryption password dialog (memory buffer zeroized).",
+                            "已关闭一次性加密口令弹窗（内存口令缓冲已立即清零）。",
+                        )
+                    } else {
+                        self.lang.pick(
+                            "Closed one-time backup password dialog (memory buffer zeroized).",
+                            "已关闭一次性备份口令弹窗（内存口令缓冲已立即清零）。",
+                        )
+                    };
                     self.set_status(StatusKind::Info, msg);
                 }
                 return;
             } else {
-                let warn = self.lang.pick(
-                    "Please press [Space] to confirm you have saved this backup password before closing.",
-                    "关闭前请先按 [Space] 勾选确认您已妥善保存此备份口令。",
-                );
+                let warn = if is_symmetric {
+                    self.lang.pick(
+                        "Please press [Space] to confirm you have saved this encryption password before closing.",
+                        "关闭前请先按 [Space] 勾选确认您已妥善保存此加密口令。",
+                    )
+                } else {
+                    self.lang.pick(
+                        "Please press [Space] to confirm you have saved this backup password before closing.",
+                        "关闭前请先按 [Space] 勾选确认您已妥善保存此备份口令。",
+                    )
+                };
                 self.modal_error = Some(warn.into());
                 self.set_status(StatusKind::Warning, warn);
             }
@@ -325,10 +378,19 @@ impl TuiApp {
     ) where
         F: FnMut(&Self),
     {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
+            && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G'))
+        {
+            self.submit_symmetric_encrypt_auto_password(pre_heavy_op);
+            return;
+        }
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
-            focus_field = (focus_field + 2) % 3;
+            focus_field = (focus_field + 3) % 4;
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
-            focus_field = (focus_field + 1) % 3;
+            focus_field = (focus_field + 1) % 4;
         } else if is_clear_line_key(key) {
             if focus_field == 0 {
                 reset_secret_buffer(&mut self.password_buf);
@@ -344,11 +406,17 @@ impl TuiApp {
             }
             self.modal_error = None;
         } else if key.code == KeyCode::Enter {
-            if focus_field == 0 {
-                focus_field = 1;
-            } else {
-                self.submit_symmetric_encrypt(pre_heavy_op);
-                return;
+            match focus_field {
+                0 => focus_field = 1,
+                1 | 2 => {
+                    self.submit_symmetric_encrypt(pre_heavy_op);
+                    return;
+                }
+                3 => {
+                    self.submit_symmetric_encrypt_auto_password(pre_heavy_op);
+                    return;
+                }
+                _ => {}
             }
         } else if let Some(c) = plain_char(key) {
             if focus_field == 0 {

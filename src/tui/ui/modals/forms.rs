@@ -46,14 +46,14 @@ pub(super) fn render_password_prompt_modal(frame: &mut Frame, app: &TuiApp, titl
 }
 
 pub(super) fn render_symmetric_password_modal(frame: &mut Frame, app: &TuiApp, focus_field: usize) {
-    let area = centered_rect(68, 56, frame.area());
+    let area = centered_rect_min(72, 60, 66, 15, frame.area());
     frame.render_widget(Clear, area);
     let pw_mask = "*".repeat(app.password_buf.chars().count());
     let cf_mask = "*".repeat(app.confirm_buf.chars().count());
     let mut lines = vec![
         Line::from(app.lang.pick(
-            "  Symmetric SGPGv3 Encryption (↑/↓/Tab to move, Ctrl+U to clear, Esc to cancel):",
-            "  纯口令对称加密 SGPGv3（↑/↓/Tab 切换，Ctrl+U 清空，Esc 取消）：",
+            "  Symmetric SGPGv3 (↑/↓/Tab: Move | Ctrl+G: Auto-Gen Strong Password | Esc: Cancel):",
+            "  纯口令对称加密 SGPGv3（↑/↓/Tab 切换 | Ctrl+G 一键生成高熵口令 | Esc 取消）：",
         )),
         Line::from(""),
         Line::from(Span::styled(
@@ -89,6 +89,17 @@ pub(super) fn render_symmetric_password_modal(frame: &mut Frame, app: &TuiApp, f
                 ),
             ),
             focus_style(focus_field, 2),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  {} {}",
+                if focus_field == 3 { "▶" } else { " " },
+                app.lang.pick(
+                    "[ 🎲 Auto-Generate 64-Char Strong Password & Encrypt (Ctrl+G) ]",
+                    "[ 🎲 一键生成 64 位高熵强口令并加密 (.enc) (Ctrl+G) ]",
+                ),
+            ),
+            focus_style(focus_field, 3),
         )),
     ];
     push_modal_error(&mut lines, &app.modal_error);
@@ -520,23 +531,44 @@ pub(super) fn render_generated_password_modal(
     let pw_area = centered_rect_min(82, 78, 68, 18, frame.area());
     frame.render_widget(Clear, pw_area);
     let pw_str = app.one_time_backup_pass.as_ref().map(|s| s.as_str()).unwrap_or("");
+    let is_symmetric = fingerprint.is_empty();
     let mut lines = vec![
         Line::from(Span::styled(
-            app.lang.pick(
-                "⚠️ SAVE THIS BACKUP PASSWORD NOW! It wipes on close:",
-                "⚠️ 请立即保存此备份口令！关闭弹窗后将立即清零：",
-            ),
+            if is_symmetric {
+                app.lang.pick(
+                    "⚠️ SAVE THIS ENCRYPTION PASSWORD NOW! It wipes on close:",
+                    "⚠️ 请立即保存此对称加密口令！关闭弹窗后将立即清零：",
+                )
+            } else {
+                app.lang.pick(
+                    "⚠️ SAVE THIS BACKUP PASSWORD NOW! It wipes on close:",
+                    "⚠️ 请立即保存此备份口令！关闭弹窗后将立即清零：",
+                )
+            },
             Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            app.lang.pick(
-                "Purpose: Unlocks your new .asc.enc private key to decrypt later",
-                "用途：用于解锁刚生成的 .asc.enc 私钥，日后解密文件必须凭此口令",
-            ),
+            if is_symmetric {
+                app.lang.pick(
+                    "Purpose: Decrypts this symmetric .enc file later (cannot be recovered if lost)",
+                    "用途：用于解密刚生成的 .enc 对称加密文件（遗失将永久无法解密）",
+                )
+            } else {
+                app.lang.pick(
+                    "Purpose: Unlocks your new .asc.enc private key to decrypt later",
+                    "用途：用于解锁刚生成的 .asc.enc 私钥，日后解密文件必须凭此口令",
+                )
+            },
             Style::default().fg(Color::Cyan),
         )),
-        Line::from(format!("{} {}", app.lang.pick("Key Fingerprint:", "密钥指纹:"), fingerprint)),
     ];
+    if !is_symmetric {
+        lines.push(Line::from(format!(
+            "{} {}",
+            app.lang.pick("Key Fingerprint:", "密钥指纹:"),
+            fingerprint
+        )));
+    }
     if let Some(ref enc_file) = app.backup_modal_encrypted_file {
         lines.push(Line::from(Span::styled(
             format!(
@@ -548,10 +580,17 @@ pub(super) fn render_generated_password_modal(
         )));
     }
     lines.extend([
-        Line::from(app.lang.pick(
-            "Backup Password (standalone line below):",
-            "私钥备份口令（下方独立整行，便于复制）：",
-        )),
+        Line::from(if is_symmetric {
+            app.lang.pick(
+                "Encryption Password (standalone line below):",
+                "对称加密口令（下方独立整行，便于复制）：",
+            )
+        } else {
+            app.lang.pick(
+                "Backup Password (standalone line below):",
+                "私钥备份口令（下方独立整行，便于复制）：",
+            )
+        }),
         Line::from(Span::styled(
             pw_str,
             Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
@@ -561,10 +600,17 @@ pub(super) fn render_generated_password_modal(
             format!(
                 "{} {}",
                 if confirmed_saved { "[x]" } else { "[ ]" },
-                app.lang.pick(
-                    "I have saved this backup password securely ([Space] to check)",
-                    "我已安全抄录/保存该备份口令（按 [空格] 勾选确认）",
-                ),
+                if is_symmetric {
+                    app.lang.pick(
+                        "I have saved this encryption password securely ([Space] to check)",
+                        "我已安全抄录/保存该加密口令（按 [空格] 勾选确认）",
+                    )
+                } else {
+                    app.lang.pick(
+                        "I have saved this backup password securely ([Space] to check)",
+                        "我已安全抄录/保存该备份口令（按 [空格] 勾选确认）",
+                    )
+                },
             ),
             Style::default()
                 .fg(if confirmed_saved { Color::Green } else { Color::Yellow })
@@ -586,10 +632,17 @@ pub(super) fn render_generated_password_modal(
     let block = Paragraph::new(lines)
         .block(
             Block::default().borders(Borders::ALL).style(Style::default().fg(Color::Yellow)).title(
-                app.lang.pick(
-                    " 🔐 One-Time Backup Password (Confirmation Lock Active) ",
-                    " 🔐 一次性私钥备份口令（防误关锁定中） ",
-                ),
+                if is_symmetric {
+                    app.lang.pick(
+                        " 🔐 One-Time Encryption Password (Confirmation Lock Active) ",
+                        " 🔐 一次性对称加密口令（防误关锁定中） ",
+                    )
+                } else {
+                    app.lang.pick(
+                        " 🔐 One-Time Backup Password (Confirmation Lock Active) ",
+                        " 🔐 一次性私钥备份口令（防误关锁定中） ",
+                    )
+                },
             ),
         )
         .wrap(Wrap { trim: false });

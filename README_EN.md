@@ -52,11 +52,12 @@ yacrypt
 yacrypt tui
 ```
 
-Includes 4 integrated views and global shortcuts (switch views with `1`-`4` or `Tab` / `Shift+Tab`, press `?` / `F1` to open the built-in File Guide explaining every file's role, audience, secrecy level, and cross-machine usage, press `Shift+L` / `F2` to toggle **English / 中文** live with preference persisted, quit safely and zeroize password buffers with `q` / `Ctrl+C`, close modals or exit edit mode with `Esc`):
-- **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty, with optional local `0600` alias), `e` to export a self-signed combined public key bundle (default `yacrypt_pubkey_<FP16>.asc`), `i` to verify & import a peer's public key bundle, `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
-- **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (including inline `ycxpub1...`, optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv3`)**; fresh `.pubenc` (`SCFv3`) ciphertexts conceal Ed25519 signatures inside the encrypted final trailer, and both `.pubenc` (`SCFv3`) and `.enc` (`SGPGv3`) use 64 KiB STREAM chunking + 32B CTX key commitment with length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
+Includes 4 integrated views and global shortcuts (switch views with `1`-`4` or `Tab` / `Shift+Tab`, press `?` / `F1` to open the built-in File Guide explaining every file's role, audience, secrecy level, and cross-machine usage, press `Shift+L` / `F2` to toggle **English / 中文** live with preference persisted, quit safely and zeroize password buffers with `q` / `Ctrl+C`, close modals, exit edit mode, or safely cancel an active background job with `Esc`):
+- **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, canonical Bech32m public keys (`ycxpub1...` / `ycedpub1...`), and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty, with optional local `0600` alias), `y` to open the **borderless plain-text public key copy view** (triple-click or drag to copy full `ycxpub1...` / `ycedpub1...`), `v` to run a **read-only backup integrity & password self-check** (audits `0700`/`0600` permissions and test-unlocks both private keys in memory with zero disk writes), `e` to export a self-signed combined public key bundle (default `yacrypt_pubkey_<FP16>.asc`), `i` to verify & import a peer's public key bundle, `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
+- **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (including inline `ycxpub1...`, optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv3`, whose password dialog supports `Ctrl+G` or field 4 for one-click 64-char high-entropy auto-password generation with confirmation lock)**; fresh `.pubenc` (`SCFv3`) ciphertexts conceal Ed25519 signatures inside the encrypted final trailer, and both `.pubenc` (`SCFv3`) and `.enc` (`SGPGv3`) use 64 KiB STREAM chunking + 32B CTX key commitment with length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
 - **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv3`) or `.enc` (`SGPGv3`) headers without a password as you type or select via `f` / `Ctrl+O` (rejecting retired legacy formats preflight), cross-references local `keystore/` and pins explicit signer trust anchors (supporting inline `ycedpub1...`, 64-char fingerprint, local label, or `.asc` path; never blindly trusting unauthenticated headers to alter key selection), enforces CTX & Ed25519 signature verification by default for `.pubenc` prior to publishing output, and displays a centered completion & verification summary dialog.
 - **`[4] Password Gen`**: Adjust password length in real time (`12..=1024`, `←` / `→` ±1, `[` / `]` or `PgDn` / `PgUp` ±16), press `Enter` / `g` to generate rejection-sampled high-entropy passwords without modulo bias (`v` to toggle mask, `p` for borderless plain-text copy view, `c` to wipe memory).
+- **Live Background Progress & Safe Cancel**: Heavy cryptographic & large-file streaming operations run in a background worker with a live stage pipeline (`Argon2id` → `Stream Encrypt/Decrypt` → `Verify CTX/Signature` → `Atomic Publish`), progress bar, and throughput rate; press `Esc` at any time to cooperatively cancel (unwinding cleanly, deleting temporary files, and zeroizing secrets).
 
 ---
 
@@ -110,6 +111,7 @@ Enter the backup password set during encryption to decrypt and automatically enf
 ## All Commands
 
 > Supports global `--keystore-dir <DIR>` and `YACRYPT_KEYSTORE` (defaults to `0700` `~/.yacrypt/keystore` and never implicitly loads an untrusted `./keystore` from the current working directory).
+> On an interactive TTY, streaming large-file operations and Argon2id KDF steps render a single-line progress bar on `stderr` and support safe `SIGINT` (`Ctrl+C`) cooperative cancellation (cleaning temp files, zeroizing secrets, and exiting with code `130`); interactive password prompts allow up to **3 immediate retries** on password mismatch (non-TTY or wrong decryption key / tampered ciphertext fail immediately without misleading retries).
 
 ### 1. `tui` (or run with no arguments) — Launch Interactive Terminal Workbench
 
@@ -121,10 +123,10 @@ yacrypt tui
 
 ### 2. `encrypt` — Encrypt a File (Recommended)
 
-One-click: Generate keypair → Encrypt keys → Sign → Encrypt file (outputs anonymous `<16hex>.pubenc` and skips `.decrypt.txt` by default):
+One-click encryption (outputs anonymous `<16hex>.pubenc` and skips `.decrypt.txt` by default); on an interactive TTY when keys already exist in `keystore/` and neither `--new-key` nor `--label` is given, prompts to choose between reusing an existing key, generating a fresh keypair, or symmetric encryption (passing `--new-key` or running non-interactively stays deterministic and generates a fresh keypair):
 
 ```bash
-yacrypt encrypt <file> [--label <alias>] [--output <out>] [--instructions] [--force]
+yacrypt encrypt <file> [--new-key] [--label <alias>] [--output <out>] [--instructions] [--force]
 ```
 
 Encrypt with an existing recipient key, inline `ycxpub1...`, or local label (on an interactive TTY, omitting the value after `--key` or `--sign-key` opens a keyring selector; optionally sign with your own `--sign-key`):
@@ -133,10 +135,10 @@ Encrypt with an existing recipient key, inline `ycxpub1...`, or local label (on 
 yacrypt encrypt <file> --key [ycxpub1... | x25519_public.asc | label | fp_prefix] [--sign-key [private.asc.enc | label | fp_prefix]] [--output <out>] [--instructions] [--force]
 ```
 
-Encrypt directly with a password in symmetric mode (`-c` / `--symmetric`, `SGPGv3` STREAM + CTX format, no public/private keys needed, outputs anonymous `<16hex>.enc` by default):
+Encrypt directly with a password in symmetric mode (`-c` / `--symmetric`, `SGPGv3` STREAM + CTX format, no public/private keys needed, outputs anonymous `<16hex>.enc` by default; pass `--auto-password` or press empty Enter interactively to auto-generate a 64-char high-entropy password printed once to stdout):
 
 ```bash
-yacrypt encrypt <file> -c [--output <out.enc>] [--force]
+yacrypt encrypt <file> -c [--auto-password] [--output <out.enc>] [--force]
 ```
 
 ### 3. `decrypt` — Decrypt a File (Recommended)
@@ -177,7 +179,27 @@ yacrypt key-list
 yacrypt keys
 ```
 
-### 6. `gen-keypair` — Generate Keypair
+### 6. `key-show` (alias `show-key`) — Display or Pipe Bech32m Public Keys
+
+Display a keypair's canonical Bech32m public keys (`ycxpub1...` / `ycedpub1...`) and SHA-256 fingerprint (auto-selects when only one key exists, or prompts interactively on TTY); pass `--x25519-only` or `--ed25519-only` to print only the raw single-line Bech32m key to `stdout` for clipboard piping (e.g. `| pbcopy`):
+
+```bash
+yacrypt key-show [key] [--x25519-only | --ed25519-only]
+# or
+yacrypt show-key [key] --x25519-only
+```
+
+### 7. `key-verify` (alias `verify-key`) — Read-Only Backup Integrity & Password Self-Check
+
+Audit `keystore/` directory and private key backup permissions against the `0700`/`0600` baseline and test-unlock both Ed25519 and X25519 encrypted private keys in memory, verifying public-key and fingerprint consistency with zero plaintext written to disk and immediate `zeroize` cleanup (auto-selects when only one local keypair exists; supports up to 3 password retries on TTY):
+
+```bash
+yacrypt key-verify [key]
+# or
+yacrypt verify-key [key]
+```
+
+### 8. `gen-keypair` — Generate Keypair
 
 ```bash
 yacrypt gen-keypair [--label <alias>]
@@ -194,7 +216,7 @@ Generated files:
 | `keystore/recovery_instructions_<fp>.txt` | Recovery instructions (with decryption commands) |
 | `keystore/labels.tsv` | Local key label index (written when `--label` is set, `0600` permissions, never in ciphertexts) |
 
-### 7. `key-label` — Set or Clear Local Key Label
+### 9. `key-label` — Set or Clear Local Key Label
 
 Set or clear a local key alias stored only in `keystore/labels.tsv` (`0600` permissions, never written into ciphertexts or exported key bundles; `<key>` accepts an existing label, `>=16`-char fingerprint prefix, or key file path):
 
@@ -202,17 +224,17 @@ Set or clear a local key alias stored only in `keystore/labels.tsv` (`0600` perm
 yacrypt key-label <key> [label] [--clear]
 ```
 
-### 8. `key-export` (alias `export-key`) — Export Self-Signed Public Key Bundle
+### 10. `key-export` (alias `export-key`) — Export Self-Signed Public Key Bundle
 
-Sign and export a combined Ed25519 + X25519 public key bundle using your local Ed25519 private key (outputs `yacrypt_pubkey_<FP16>.asc` by default; `[key]` accepts a local label, `>=16`-char fingerprint prefix, or key file path, and may be omitted on an interactive TTY to select from your keyring):
+Sign and export a combined Ed25519 + X25519 public key bundle using your local Ed25519 private key (outputs `yacrypt_pubkey_<FP16>.asc` by default; pass `-o -` to stream the signed bundle directly to `stdout` for piping with zero files written; `[key]` accepts a local label, `>=16`-char fingerprint prefix, or key file path, and may be omitted on an interactive TTY to select from your keyring):
 
 ```bash
-yacrypt key-export [key] [-o <bundle.asc>] [--force]
+yacrypt key-export [key] [-o <bundle.asc | ->] [--force]
 # or
-yacrypt export-key [key] [-o <bundle.asc>] [--force]
+yacrypt export-key [key] -o -
 ```
 
-### 9. `key-import` (alias `import-key`) — Verify and Import Peer Public Key Bundle
+### 11. `key-import` (alias `import-key`) — Verify and Import Peer Public Key Bundle
 
 Verify the Ed25519 self-signature binding and X25519 low-order point check, then import a peer's public keys into `keystore/` (optionally assigning a local `--label`):
 
@@ -222,15 +244,15 @@ yacrypt key-import <bundle.asc> [--label <alias>] [--force]
 yacrypt import-key <bundle.asc> [--label <alias>] [--force]
 ```
 
-### 10. `change-key-password` — Rotate Local Private Keypair Password
+### 12. `change-key-password` — Rotate Local Private Keypair Password
 
-Synchronously rotate the backup encryption password for both local Ed25519 and X25519 encrypted private keys with fresh random salts and nonces (`[key]` accepts a local label, `>=16`-char fingerprint prefix, or key file path, and may be omitted on an interactive TTY to select from your keyring):
+Verify the current password first (up to 3 retries on interactive TTY) before prompting twice for the new password, then synchronously rotate the backup encryption password for both local Ed25519 and X25519 encrypted private keys with fresh random salts and nonces (`[key]` accepts a local label, `>=16`-char fingerprint prefix, or key file path, and may be omitted on an interactive TTY to select from your keyring):
 
 ```bash
 yacrypt change-key-password [key]
 ```
 
-### 11. `gen-password` — Generate Strong Password
+### 13. `gen-password` — Generate Strong Password
 
 ```bash
 yacrypt gen-password [--length 32]
@@ -238,7 +260,7 @@ yacrypt gen-password [--length 32]
 
 Generate a random password of specified length (`12..=1024`, default 32 characters) using rejection sampling to eliminate modulo bias.
 
-### 12. `encrypt-file-with-key` — Encrypt with Existing Public Key
+### 14. `encrypt-file-with-key` — Encrypt with Existing Public Key
 
 `--public-key` accepts inline Bech32m keys (`ycxpub1...`), key file paths, local labels, or `>=16`-char fingerprint prefixes; `--sign-key` accepts private key paths, labels, or fingerprint prefixes; on an interactive TTY, `--public-key` (and the value after `--sign-key`) can be omitted to select from your local keyring (outputs an anonymous random `<16hex>.pubenc` in the input file's directory by default using the `SCFv3` STREAM + CTX container):
 
@@ -251,7 +273,7 @@ yacrypt encrypt-file-with-key \
     [--force]
 ```
 
-### 13. `decrypt-private-key` — Export Raw Ed25519 Private Key
+### 15. `decrypt-private-key` — Export Raw Ed25519 Private Key
 
 Decrypt a local Ed25519 private key backup and export its PKCS#8 DER file (accepts `.asc.enc` path, local label, or `>=16`-char fingerprint prefix; omit on an interactive TTY to select from your keyring; omitting `-o` writes `<stem>.der` into the input key's directory — typically the `0700` keystore — rather than the current working directory):
 
@@ -259,7 +281,7 @@ Decrypt a local Ed25519 private key backup and export its PKCS#8 DER file (accep
 yacrypt decrypt-private-key [keystore/private_<fp>.asc.enc | label | fp_prefix] [-o output.der] [--force]
 ```
 
-### 14. `completions` — Generate Shell Auto-Completion Script
+### 16. `completions` — Generate Shell Auto-Completion Script
 
 Print the auto-completion script for your target shell to stdout (`powershell` also accepts alias `pwsh`):
 

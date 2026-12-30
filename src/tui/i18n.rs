@@ -202,6 +202,8 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             Line::from("  • 公钥模式跨电脑解密：带走 .pubenc + 整个 ~/.yacrypt/keystore（或 x25519_private）+ 口令；他人签名需另带发送方 public_<FP>.asc 并传 --signer。"),
             Line::from("  • 对称模式跨电脑解密：只带一个 .enc 文件 + 口令即可。"),
             Line::from("  • 交换公钥给他人：在 [1] 密钥环按 `e` 导出 / 按 `i` 导入，或 CLI 运行 `yacrypt key-export <别名>` / `yacrypt key-import <包> --label <名>`。"),
+            Line::from("  • 复制 Bech32m 公钥：在 [1] 密钥环按 `y` 打开无边框复制视图，或 CLI 运行 `yacrypt key-show [别名] [--x25519-only|--ed25519-only]`。"),
+            Line::from("  • 只读备份完好性自检：在 [1] 密钥环按 `v` 演练解锁双私钥并核验 0700/0600 权限（零落盘），或 CLI 运行 `yacrypt key-verify [别名]`。"),
             Line::from(Span::styled("  • 临时电脑用完提醒：拷贝走私钥备份后，记得清理该机 keystore 与明文文件。", dim_style)),
         ],
         UiLang::En => vec![
@@ -280,6 +282,8 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             Line::from("  • Pubkey mode (.pubenc): Copy .pubenc + keystore (or x25519_private) + password; for peer-signed files also bring sender's public_<FP>.asc (--signer)."),
             Line::from("  • Symmetric mode (.enc): Copy the single .enc file + remember password (no keystore needed)."),
             Line::from("  • Exchange keys with peers: Press `e` (export) / `i` (import) in [1] Keyring, or CLI `yacrypt key-export <label>` / `yacrypt key-import <file>`."),
+            Line::from("  • Copy Bech32m public keys: Press `y` in [1] Keyring for borderless copy view, or CLI `yacrypt key-show [label] [--x25519-only|--ed25519-only]`."),
+            Line::from("  • Read-only backup self-check: Press `v` in [1] Keyring to test-unlock both keys & audit 0700/0600 perms (zero writes), or CLI `yacrypt key-verify [label]`."),
             Line::from(Span::styled("  • Shared machines: After copying keys out, wipe plaintext & local keystore.", dim_style)),
         ],
     }
@@ -379,5 +383,20 @@ mod tests {
             UiLang::Zh
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn help_guide_documents_p0_copy_and_verify_shortcuts() {
+        let ks = Path::new("/tmp/yacrypt_help_ks");
+        for lang in [UiLang::En, UiLang::Zh] {
+            let text: String = help_guide_lines(lang, ks)
+                .into_iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for token in ["`y`", "`v`", "key-show", "key-verify"] {
+                assert!(text.contains(token), "HelpGuide ({lang:?}) missing {token:?}:\n{text}");
+            }
+        }
     }
 }

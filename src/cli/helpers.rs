@@ -1,5 +1,6 @@
 //! CLI 终端交互、密钥选择、口令提示与输出转义辅助函数
 
+use super::progress::run_with_cli_progress_symmetric;
 use dialoguer::{Confirm, Password, Select};
 use std::{
     io::{self, IsTerminal},
@@ -7,13 +8,19 @@ use std::{
 };
 use yacrypt_core::{
     constants::{MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH},
+    error::CryptError,
     keystore::{
-        resolve_signing_key_arg, scan_keystore, validate_key_label, GeneratedKeys, KeyringEntry,
+        load_signing_key_with_password_with_control, resolve_signing_key_arg, scan_keystore,
+        validate_key_label, GeneratedKeys, KeyringEntry,
     },
+    password::generate_auto_password,
     utils::sanitize_for_terminal,
     workflow::preflight_expect_key_backup_type,
+    SigningKey,
 };
 use zeroize::Zeroizing;
+
+pub(super) const MAX_PASSWORD_ATTEMPTS: usize = 3;
 
 pub(super) fn is_interactive_tty() -> bool {
     io::stdin().is_terminal() && io::stderr().is_terminal()
@@ -85,6 +92,124 @@ pub fn prompt_password_confirm(prompt: &str) -> Option<Zeroizing<String>> {
         }
         return Some(p);
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasswordRetryPolicy {
+    /// 仅在私钥备份解锁失败（`PrivateKeyUnlockFailed`）时重试；
+    /// 若私钥已解锁成功但外层 `.pubenc` 密文 AEAD/CTX 失败（选错解密私钥或密文篡改），严禁误导性重输口令。
+    PrivateKeyUnlock,
+    /// 仅在对称口令文件 AEAD/CTX 认证失败（`AuthenticationFailed`）时重试。
+    SymmetricAuth,
+}
+
+fn prompt_password_with_policy<T, F>(
+    prompt: &str,
+    policy: PasswordRetryPolicy,
+    mut attempt_fn: F,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnMut(&str) -> Result<T, CryptError>,
+{
+    let max_attempts = if is_interactive_tty() { MAX_PASSWORD_ATTEMPTS } else { 1 };
+    for attempt in 1..=max_attempts {
+        let pass = Zeroizing::new(Password::new().with_prompt(prompt).interact()?);
+        match attempt_fn(&pass) {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if attempt < max_attempts
+                    && matches!(
+                        (policy, &err),
+                        (
+                            PasswordRetryPolicy::PrivateKeyUnlock,
+                            CryptError::PrivateKeyUnlockFailed(_)
+                        ) | (
+                            PasswordRetryPolicy::SymmetricAuth,
+                            CryptError::AuthenticationFailed(_)
+                        )
+                    ) =>
+            {
+                eprintln!(
+                    "❌ {} ({} attempt(s) remaining)",
+                    sanitize_for_terminal(&err.to_string()),
+                    max_attempts - attempt
+                );
+            }
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    unreachable!("loop always returns on attempt == max_attempts")
+}
+
+/// 在交互式 TTY 下针对私钥解锁口令错误（`PrivateKeyUnlockFailed`）提供最多 3 次即刻重试；
+/// 对选错解密私钥/密文被篡改（`AuthenticationFailed`）或非 TTY 立即报错不误导重试。
+pub(super) fn prompt_private_key_password_with_retries<T, F>(
+    prompt: &str,
+    attempt_fn: F,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnMut(&str) -> Result<T, CryptError>,
+{
+    prompt_password_with_policy(prompt, PasswordRetryPolicy::PrivateKeyUnlock, attempt_fn)
+}
+
+/// 在交互式 TTY 下针对纯口令对称解密认证失败（`AuthenticationFailed`）提供最多 3 次即刻重试；非 TTY 严格单次尝试
+pub(super) fn prompt_symmetric_password_with_retries<T, F>(
+    prompt: &str,
+    attempt_fn: F,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnMut(&str) -> Result<T, CryptError>,
+{
+    prompt_password_with_policy(prompt, PasswordRetryPolicy::SymmetricAuth, attempt_fn)
+}
+
+/// 提示用户输入纯口令对称加密口令（直接回车可确认自动生成 64 字符高熵强口令），返回 `(口令, 是否自动生成)`
+pub(super) fn prompt_symmetric_password_or_auto(
+) -> Result<(Zeroizing<String>, bool), Box<dyn std::error::Error>> {
+    loop {
+        let p = Zeroizing::new(
+            Password::new()
+                .with_prompt("Enter encryption password (leave empty to auto-generate)")
+                .allow_empty_password(true)
+                .interact()?,
+        );
+        if p.is_empty() && is_interactive_tty() {
+            let auto_gen = Confirm::new()
+                .with_prompt("Auto-generate a 64-char high-entropy encryption password?")
+                .default(true)
+                .interact()?;
+            if auto_gen {
+                return Ok((generate_auto_password()?, true));
+            }
+            continue;
+        }
+        if p.chars().count() < MIN_PASSWORD_LENGTH {
+            eprintln!("Password too short; must be >= {} chars", MIN_PASSWORD_LENGTH);
+            continue;
+        }
+        if p.len() > MAX_PASSWORD_LENGTH {
+            eprintln!("Password too long; must be <= {} bytes", MAX_PASSWORD_LENGTH);
+            continue;
+        }
+        let confirm = Zeroizing::new(Password::new().with_prompt("Confirm password").interact()?);
+        if *p != *confirm {
+            eprintln!("Passwords mismatched");
+            continue;
+        }
+        return Ok((p, false));
+    }
+}
+
+/// 提示口令并解锁 Ed25519 签名私钥（交互式 TTY 遇到口令错误允许最多 3 次重试，带 Argon2id 进度条与 SIGINT 取消）
+pub(super) fn prompt_and_load_signing_key(
+    sk_path: &Path,
+) -> Result<SigningKey, Box<dyn std::error::Error>> {
+    prompt_private_key_password_with_retries("Enter signing private key password", |pass| {
+        run_with_cli_progress_symmetric(|ctrl| {
+            load_signing_key_with_password_with_control(sk_path, pass, ctrl)
+        })
+    })
 }
 
 /// 交互式询问是否自动生成备份口令（默认高熵自动生成），否则读取用户确认口令

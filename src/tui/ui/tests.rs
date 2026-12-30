@@ -599,3 +599,513 @@ fn bundle_default_placeholders_match_backend_and_ui_sanitizes_bidi_and_zero_widt
     assert!(single.contains("👩🏽‍💻"), "emoji ZWJ must remain intact: {}", single);
     assert!(single.ends_with(" next"));
 }
+
+#[test]
+fn p0_renders_pubkey_copy_view_verify_result_sym_autogen_and_live_progress_overlay() {
+    use crate::tui::app::BackgroundJobKind;
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+    use std::time::Instant;
+    use yacrypt_core::{
+        keystore::{KeyVerifyReport, PermissionWarning},
+        progress::{ProgressStage, ProgressUpdate},
+        pubkey::{encode_ed25519_pubkey, encode_x25519_pubkey},
+    };
+
+    let mut terminal = Terminal::new(TestBackend::new(90, 26)).unwrap();
+    let mut app = TuiApp::new(PathBuf::from("non_existent_keystore_for_test"));
+
+    let x_bech = encode_x25519_pubkey(&[0x11u8; 32]);
+    let ed_bech = encode_ed25519_pubkey(&[0x22u8; 32]);
+    let fp = "A".repeat(64);
+
+    // 1. Borderless PublicKeyCopyView renders both Bech32m keys cleanly with zero '│' borders
+    app.modal = ModalState::PublicKeyCopyView {
+        fingerprint: fp.clone(),
+        display_name: "[alice] AAAA…AAAA".into(),
+        x25519_bech32: Some(x_bech.clone()),
+        ed25519_bech32: Some(ed_bech.clone()),
+    };
+    let copy_rendered = render_logical_text(&mut terminal, &app);
+    assert!(copy_rendered.contains(&x_bech), "missing ycxpub1 in copy view:\n{}", copy_rendered);
+    assert!(copy_rendered.contains(&ed_bech), "missing ycedpub1 in copy view:\n{}", copy_rendered);
+    assert!(!copy_rendered.contains('│'), "copy view must be borderless:\n{}", copy_rendered);
+
+    // 2. KeyVerifyResult renders both strict & warning reports in En and Zh
+    let warn_report = KeyVerifyReport {
+        fingerprint: fp.clone(),
+        label: Some("alice".into()),
+        keystore_dir_mode: 0o755,
+        keystore_dir_strict: false,
+        ed25519_priv_mode: 0o600,
+        x25519_priv_mode: 0o644,
+        ed25519_pub_verified: true,
+        x25519_pub_verified: true,
+        ed25519_argon2: (65536, 3, 4),
+        x25519_argon2: (65536, 3, 4),
+        permission_warnings: vec![PermissionWarning {
+            path: PathBuf::from("/tmp/ks/x25519_private.asc.enc"),
+            actual_mode: 0o644,
+            expected_mode: 0o600,
+        }],
+    };
+    app.modal = ModalState::KeyVerifyResult { report: warn_report };
+    let verify_en = render_logical_text(&mut terminal, &app);
+    assert!(verify_en.contains("0644 -> chmod 0600"), "verify_en:\n{}", verify_en);
+    assert!(verify_en.contains("zero plaintext written"), "verify_en:\n{}", verify_en);
+    app.lang = UiLang::Zh;
+    let verify_zh = render_logical_text(&mut terminal, &app);
+    assert!(verify_zh.contains("零明文落盘"), "verify_zh:\n{}", verify_zh);
+
+    // 3. SymmetricPassword modal displays field 3 auto-generate & Ctrl+G; symmetric GeneratedPasswordDisplay omits Key Fingerprint
+    app.modal = ModalState::SymmetricPassword { focus_field: 3 };
+    let sym_zh = render_logical_text(&mut terminal, &app);
+    assert!(sym_zh.contains("Ctrl+G"), "sym_zh:\n{}", sym_zh);
+
+    app.one_time_backup_pass = Some(Zeroizing::new("X".repeat(64)));
+    app.modal = ModalState::GeneratedPasswordDisplay {
+        fingerprint: String::new(),
+        confirmed_saved: false,
+        plain_copy_mode: false,
+    };
+    let gen_sym_zh = render_logical_text(&mut terminal, &app);
+    assert!(gen_sym_zh.contains("对称加密口令"), "gen_sym_zh:\n{}", gen_sym_zh);
+    assert!(
+        !gen_sym_zh.contains("密钥指纹:"),
+        "symmetric modal should omit fingerprint:\n{}",
+        gen_sym_zh
+    );
+
+    // 4. Live progress overlay renders stage pipeline, progress bar, MiB, and Esc cancel hint in Zh & En
+    app.modal = ModalState::None;
+    let (_tx, rx) = mpsc::channel();
+    let progress = Arc::new(crate::tui::app::worker_test_progress(ProgressUpdate {
+        stage: ProgressStage::Decrypting,
+        processed_bytes: 64 * 1024 * 1024,
+        total_bytes: 128 * 1024 * 1024,
+    }));
+    app.install_test_active_job(
+        BackgroundJobKind::DecryptPubenc,
+        "Decrypting archive.pubenc...",
+        Instant::now(),
+        Arc::new(AtomicBool::new(false)),
+        progress,
+        rx,
+    );
+    let prog_zh = render_logical_text(&mut terminal, &app);
+    assert!(
+        prog_zh.contains("Argon2id 解锁")
+            && prog_zh.contains("流式解密")
+            && prog_zh.contains("校验 CTX 与 Ed25519 签名")
+            && prog_zh.contains("原子发布"),
+        "prog_zh missing stage pipeline:\n{}",
+        prog_zh
+    );
+    assert!(prog_zh.contains("50%"), "prog_zh missing 50%:\n{}", prog_zh);
+    assert!(prog_zh.contains("Esc"), "prog_zh missing Esc cancel hint:\n{}", prog_zh);
+
+    app.lang = UiLang::En;
+    let prog_en = render_logical_text(&mut terminal, &app);
+    assert!(
+        prog_en.contains("Argon2id Unlock") && prog_en.contains("Atomic Publish"),
+        "prog_en missing En stage pipeline:\n{}",
+        prog_en
+    );
+}
+
+#[test]
+fn p0_80x24_live_progress_overlay_key_verify_and_symmetric_copy_do_not_clip() {
+    use crate::tui::app::BackgroundJobKind;
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+    use std::time::{Duration, Instant};
+    use yacrypt_core::{
+        keystore::{KeyVerifyReport, PermissionWarning},
+        progress::{ProgressStage, ProgressUpdate},
+    };
+
+    assert_eq!(super::format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app = TuiApp::new(PathBuf::from("non_existent_keystore_for_test"));
+
+    // 1. Live progress overlay on standard 80x24 with long real Zh message + throughput rate + Esc hint
+    app.lang = UiLang::Zh;
+    let (_tx1, rx1) = mpsc::channel();
+    let progress = Arc::new(crate::tui::app::worker_test_progress(ProgressUpdate {
+        stage: ProgressStage::Decrypting,
+        processed_bytes: 64 * 1024 * 1024,
+        total_bytes: 128 * 1024 * 1024,
+    }));
+    app.install_test_active_job(
+        BackgroundJobKind::DecryptPubenc,
+        "⏳ 正在解锁 X25519 私钥（Argon2id 64 MiB）、验签并解密...",
+        Instant::now() - Duration::from_secs(1),
+        Arc::new(AtomicBool::new(false)),
+        progress,
+        rx1,
+    );
+    let zh_80x24 = render_logical_text(&mut terminal, &app);
+    assert!(zh_80x24.contains("Argon2id 解锁"), "zh_80x24:\n{}", zh_80x24);
+    assert!(zh_80x24.contains("原子发布"), "zh_80x24:\n{}", zh_80x24);
+    assert!(zh_80x24.contains("50%"), "zh_80x24:\n{}", zh_80x24);
+    assert!(
+        zh_80x24.contains("[Esc]") && zh_80x24.contains("安全取消"),
+        "80x24 Zh progress overlay must NOT clip Esc cancel hint:\n{}",
+        zh_80x24
+    );
+
+    // Trigger cancel_requested -> red Cancelling line must also stay visible on 80x24!
+    app.request_cancel_active_job();
+    let zh_cancelling = render_logical_text(&mut terminal, &app);
+    assert!(
+        zh_cancelling.contains("正在安全取消"),
+        "80x24 Zh cancelling notice must NOT be clipped:\n{}",
+        zh_cancelling
+    );
+
+    app.lang = UiLang::En;
+    let (_tx2, rx2) = mpsc::channel();
+    let gen_prog = Arc::new(crate::tui::app::worker_test_progress(ProgressUpdate {
+        stage: ProgressStage::DerivingKey,
+        processed_bytes: 0,
+        total_bytes: 0,
+    }));
+    app.install_test_active_job(
+        BackgroundJobKind::GenerateKeypair,
+        "⏳ Generating Ed25519+X25519 keypair & encrypting backups (Argon2id 2×64 MiB)...",
+        Instant::now() - Duration::from_secs(1),
+        Arc::new(AtomicBool::new(false)),
+        gen_prog,
+        rx2,
+    );
+    app.request_cancel_active_job();
+    let en_cancelling = render_logical_text(&mut terminal, &app);
+    assert!(
+        en_cancelling.contains("Cancelling safely"),
+        "80x24 En GenerateKeypair cancelling notice must NOT be clipped:\n{}",
+        en_cancelling
+    );
+    app.active_job = None;
+
+    // 2. KeyVerifyResult with 3 permission warnings on 80x24 must keep warnings, read-only note & Close visible
+    let multi_warn_report = KeyVerifyReport {
+        fingerprint: "A".repeat(64),
+        label: Some("alice".into()),
+        keystore_dir_mode: 0o755,
+        keystore_dir_strict: false,
+        ed25519_priv_mode: 0o644,
+        x25519_priv_mode: 0o644,
+        ed25519_pub_verified: true,
+        x25519_pub_verified: true,
+        ed25519_argon2: (65536, 3, 4),
+        x25519_argon2: (65536, 3, 4),
+        permission_warnings: vec![
+            PermissionWarning {
+                path: PathBuf::from("/Users/test/.yacrypt"),
+                actual_mode: 0o755,
+                expected_mode: 0o700,
+            },
+            PermissionWarning {
+                path: PathBuf::from("/Users/test/.yacrypt/keystore"),
+                actual_mode: 0o755,
+                expected_mode: 0o700,
+            },
+            PermissionWarning {
+                path: PathBuf::from("/Users/test/.yacrypt/keystore/x25519_private_AAAA.asc.enc"),
+                actual_mode: 0o644,
+                expected_mode: 0o600,
+            },
+        ],
+    };
+    app.modal = ModalState::KeyVerifyResult { report: multi_warn_report };
+    let ver_en_80x24 = render_logical_text(&mut terminal, &app);
+    assert!(ver_en_80x24.contains("0644 -> chmod 0600"), "ver_en_80x24:\n{}", ver_en_80x24);
+    assert!(ver_en_80x24.contains("zero plaintext written"), "ver_en_80x24:\n{}", ver_en_80x24);
+    assert!(
+        ver_en_80x24.contains("[Enter / Esc] Close"),
+        "80x24 KeyVerifyResult clipped Close hint:\n{}",
+        ver_en_80x24
+    );
+
+    app.lang = UiLang::Zh;
+    let ver_zh_80x24 = render_logical_text(&mut terminal, &app);
+    assert!(ver_zh_80x24.contains("零明文落盘"), "ver_zh_80x24:\n{}", ver_zh_80x24);
+    assert!(
+        ver_zh_80x24.contains("[Enter / Esc] 关闭"),
+        "80x24 Zh KeyVerifyResult clipped Close hint:\n{}",
+        ver_zh_80x24
+    );
+
+    // 3. Symmetric GeneratedPasswordDisplay checkbox uses encryption password copy (never backup password)
+    app.one_time_backup_pass = Some(Zeroizing::new("Y".repeat(64)));
+    app.modal = ModalState::GeneratedPasswordDisplay {
+        fingerprint: String::new(),
+        confirmed_saved: false,
+        plain_copy_mode: false,
+    };
+    let sym_zh_box = render_logical_text(&mut terminal, &app);
+    assert!(sym_zh_box.contains("该加密口令"), "sym_zh_box:\n{}", sym_zh_box);
+    assert!(!sym_zh_box.contains("备份口令"), "symmetric modal leaked 备份口令:\n{}", sym_zh_box);
+
+    app.lang = UiLang::En;
+    let sym_en_box = render_logical_text(&mut terminal, &app);
+    assert!(sym_en_box.contains("this encryption password"), "sym_en_box:\n{}", sym_en_box);
+    assert!(
+        !sym_en_box.contains("backup password"),
+        "symmetric modal leaked backup password:\n{}",
+        sym_en_box
+    );
+}
+
+#[test]
+fn keyring_tab_80x24_displays_shortcuts_bech32m_pubkeys_and_file_roles_without_clipping() {
+    use yacrypt_core::pubkey::{encode_ed25519_pubkey, encode_x25519_pubkey};
+
+    let ks_dir = PathBuf::from("/Users/test/.yacrypt/keystore");
+    let fp = "A1B2C3D4E5F60718293A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90".to_string();
+    let x_bech = encode_x25519_pubkey(&[0x33u8; 32]);
+    let ed_bech = encode_ed25519_pubkey(&[0x44u8; 32]);
+
+    let mut app = TuiApp::new(ks_dir.clone());
+    app.keyring = vec![KeyringEntry {
+        fingerprint: fp.clone(),
+        label: Some("alice".into()),
+        ed25519_pub_path: Some(ks_dir.join(format!("public_{fp}.asc"))),
+        ed25519_enc_path: Some(ks_dir.join(format!("private_{fp}.asc.enc"))),
+        x25519_pub_path: Some(ks_dir.join(format!("x25519_public_{fp}.asc"))),
+        x25519_enc_path: Some(ks_dir.join(format!("x25519_private_{fp}.asc.enc"))),
+        instr_path: Some(ks_dir.join(format!("recovery_instructions_{fp}.txt"))),
+    }];
+    app.keyring_bech32.insert(fp, (Some(x_bech.clone()), Some(ed_bech.clone())));
+
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+    // 1. English 80x24: left pane title & footer shortcuts + right pane full Bech32m keys, file roles, Cross-Machine & Keystore dir
+    let en_80 = render_logical_text(&mut term80, &app);
+    assert!(en_80.contains("Keyring (1)"), "missing concise left title:\n{}", en_80);
+    for shortcut in
+        ["Enter:Use", "n:New", "y:Copy", "v:Verify", "e:Exp", "i:Imp", "l:Lbl", "p:Pw", "r:Ref"]
+    {
+        assert!(
+            en_80.contains(shortcut),
+            "80x24 En Keyring left footer missing shortcut {shortcut:?}:\n{}",
+            en_80
+        );
+    }
+    assert!(
+        en_80.contains(&x_bech[..34]) && en_80.contains(&x_bech[34..]),
+        "80x24 En Keyring clipped X25519 Bech32m key {x_bech}:\n{}",
+        en_80
+    );
+    assert!(
+        en_80.contains(&ed_bech[..34]) && en_80.contains(&ed_bech[34..]),
+        "80x24 En Keyring clipped Ed25519 Bech32m key {ed_bech}:\n{}",
+        en_80
+    );
+    for expected in [
+        "Keystore Files (Role & Secrecy):",
+        "Ed25519 Pub",
+        "Ed25519 Priv",
+        "X25519  Pub",
+        "X25519  Priv",
+        "Recovery Note",
+        "Cross-Machine:",
+        "Keystore: /Users/test/.yacrypt/keystore",
+    ] {
+        assert!(
+            en_80.contains(expected),
+            "80x24 En Keyring right pane clipped {expected:?}:\n{}",
+            en_80
+        );
+    }
+
+    // 2. Chinese 80x24: left pane shortcuts + right pane full Bech32m keys, file roles, Cross-Machine & Keystore dir
+    app.lang = UiLang::Zh;
+    let zh_80 = render_logical_text(&mut term80, &app);
+    assert!(zh_80.contains("密钥环 (1)"), "missing Zh left title:\n{}", zh_80);
+    for shortcut in
+        ["Enter:用", "n:新建", "y:复制", "v:自检", "e:导出", "i:导入", "l:别名", "p:改密", "r:刷"]
+    {
+        assert!(
+            zh_80.contains(shortcut),
+            "80x24 Zh Keyring left footer missing shortcut {shortcut:?}:\n{}",
+            zh_80
+        );
+    }
+    assert!(
+        zh_80.contains(&x_bech[..34]) && zh_80.contains(&x_bech[34..]),
+        "80x24 Zh Keyring clipped X25519 Bech32m key {x_bech}:\n{}",
+        zh_80
+    );
+    assert!(
+        zh_80.contains(&ed_bech[..34]) && zh_80.contains(&ed_bech[34..]),
+        "80x24 Zh Keyring clipped Ed25519 Bech32m key {ed_bech}:\n{}",
+        zh_80
+    );
+    for expected in [
+        "关联密钥文件",
+        "Ed25519 公钥",
+        "Ed25519 私钥",
+        "X25519  公钥",
+        "绝密核心",
+        "恢复说明卡",
+        "跨机解密:",
+        "密钥库: /Users/test/.yacrypt/keystore",
+    ] {
+        assert!(
+            zh_80.contains(expected),
+            "80x24 Zh Keyring right pane clipped {expected:?}:\n{}",
+            zh_80
+        );
+    }
+
+    // 3. Wide & tall 140x36 renders full verbose layout with complete 64-hex fingerprint & full file paths
+    let mut term_wide = Terminal::new(TestBackend::new(140, 36)).unwrap();
+    app.lang = UiLang::En;
+    let en_wide = render_logical_text(&mut term_wide, &app);
+    assert!(en_wide.contains(&x_bech), "wide viewport missing full X25519 key:\n{}", en_wide);
+    assert!(en_wide.contains(&ed_bech), "wide viewport missing full Ed25519 key:\n{}", en_wide);
+    assert!(
+        en_wide.contains("Associated Keystore Files (Role & Secrecy):"),
+        "wide viewport missing verbose files header:\n{}",
+        en_wide
+    );
+    assert!(
+        en_wide.contains("Keystore Directory: /Users/test/.yacrypt/keystore"),
+        "wide viewport missing verbose keystore directory:\n{}",
+        en_wide
+    );
+
+    // 4. Long alias & narrow/short viewports (60x24, 72x12, 30x10) and missing Bech32m keys render cleanly
+    app.keyring[0].label = Some("very-long-local-petname-alias-for-testing-truncation".into());
+    let long_alias_80 = render_logical_text(&mut term80, &app);
+    assert!(
+        long_alias_80.contains("Keystore: /Users/test/.yacrypt/keystore"),
+        "long alias must not wrap row 1 and push Keystore off 80x24:\n{}",
+        long_alias_80
+    );
+
+    app.keyring_bech32.clear();
+    for (w, h) in [(80, 24), (60, 24), (72, 12), (30, 10)] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let out = render_logical_text(&mut t, &app);
+        if (w, h) == (80, 24) {
+            assert!(out.contains("Missing"), "missing Bech32m fallback not shown:\n{}", out);
+        }
+    }
+}
+
+#[test]
+fn keyring_80x24_empty_peer_scroll_and_ctrl_c_race_warning_do_not_clip() {
+    use yacrypt_core::pubkey::{encode_ed25519_pubkey, encode_x25519_pubkey};
+
+    let ks_dir = PathBuf::from("/Users/test/.yacrypt/keystore");
+    let x_bech = encode_x25519_pubkey(&[0x33u8; 32]);
+    let ed_bech = encode_ed25519_pubkey(&[0x44u8; 32]);
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+    // 1. Empty keyring on 80x24 shows complete two-line creation prompt without mid-word clipping in En & Zh
+    let mut empty_app = TuiApp::new(ks_dir.clone());
+    empty_app.keyring.clear();
+    empty_app.keyring_bech32.clear();
+    let empty_en = render_logical_text(&mut term80, &empty_app);
+    assert!(
+        empty_en.contains("(No keypairs in keystore)")
+            && empty_en.contains("Press 'n' or Enter to create"),
+        "80x24 En empty keyring clipped creation hint:\n{}",
+        empty_en
+    );
+    empty_app.lang = UiLang::Zh;
+    let empty_zh = render_logical_text(&mut term80, &empty_app);
+    assert!(
+        empty_zh.contains("(本地密钥库暂无密钥)")
+            && empty_zh.contains("按 'n' 或 Enter 生成新密钥对"),
+        "80x24 Zh empty keyring clipped creation hint:\n{}",
+        empty_zh
+    );
+
+    // 2. Peer-only keypair (missing private keys + recovery note) and 20-key bottom scroll fit cleanly at 80x24
+    let peer_fp = "B".repeat(64);
+    let mut peer_app = TuiApp::new(ks_dir.clone());
+    peer_app.keyring = (0..20)
+        .map(|idx| KeyringEntry {
+            fingerprint: if idx == 19 { peer_fp.clone() } else { format!("{:064X}", idx + 1) },
+            label: Some(format!("peer-{idx:02}")),
+            ed25519_pub_path: Some(ks_dir.join("public.asc")),
+            ed25519_enc_path: None,
+            x25519_pub_path: Some(ks_dir.join("x25519_public.asc")),
+            x25519_enc_path: None,
+            instr_path: None,
+        })
+        .collect();
+    peer_app.selected_key_idx = 19;
+    peer_app.keyring_bech32.insert(peer_fp, (Some(x_bech), Some(ed_bech)));
+    for lang in [UiLang::En, UiLang::Zh] {
+        peer_app.lang = lang;
+        let out = render_logical_text(&mut term80, &peer_app);
+        assert!(
+            out.contains("peer-19"),
+            "80x24 {:?} scrolled keyring must show bottom entry peer-19:\n{}",
+            lang,
+            out
+        );
+        let expect_footer = if lang == UiLang::En { "v:Verify" } else { "v:自检" };
+        let expect_dir = if lang == UiLang::En {
+            "Keystore: /Users/test/.yacrypt/keystore"
+        } else {
+            "密钥库: /Users/test/.yacrypt/keystore"
+        };
+        assert!(out.contains(expect_footer), "80x24 {:?} clipped footer:\n{}", lang, out);
+        assert!(
+            out.contains(expect_dir),
+            "80x24 {:?} peer-only clipped keystore dir:\n{}",
+            lang,
+            out
+        );
+    }
+
+    // 3. Ctrl+C race deferred warning fits inside 80x24 footer AND modal/plain-copy view without clipping (En & Zh)
+    for lang in [UiLang::En, UiLang::Zh] {
+        let mut race_app = TuiApp::new_with_lang(ks_dir.clone(), lang);
+        let warn = lang.pick(
+            "⚠️ Committed before Ctrl+C — save password first (Ctrl+C again to quit)",
+            "⚠️ 已在 Ctrl+C 前落盘 — 请先保存一次性口令（再按 Ctrl+C 强制退出）",
+        );
+        race_app.one_time_backup_pass = Some(Zeroizing::new("P".repeat(64)));
+        race_app.backup_modal_encrypted_file = Some(PathBuf::from("/tmp/out.pubenc"));
+        race_app.modal_error = Some(warn.into());
+        race_app.set_status(crate::tui::app::StatusKind::Warning, warn);
+        race_app.modal = ModalState::GeneratedPasswordDisplay {
+            fingerprint: "C".repeat(64),
+            confirmed_saved: false,
+            plain_copy_mode: false,
+        };
+        let bordered = render_logical_text(&mut term80, &race_app);
+        let tail_token = if lang == UiLang::En {
+            "(Ctrl+C again to quit)"
+        } else {
+            "再按 Ctrl+C 强制退出）"
+        };
+        // Footer is row 22 (inside rows 21..24) and must NOT clip the warning tail!
+        let footer_row = bordered.lines().nth(22).unwrap_or("");
+        assert!(
+            footer_row.contains(tail_token),
+            "80x24 {:?} footer clipped Ctrl+C race warning:\nfooter={:?}\nfull:\n{}",
+            lang,
+            footer_row,
+            bordered
+        );
+        // Plain copy mode hides footer, so modal_error must still display the warning!
+        race_app.modal = ModalState::GeneratedPasswordDisplay {
+            fingerprint: "C".repeat(64),
+            confirmed_saved: false,
+            plain_copy_mode: true,
+        };
+        let plain_out = render_logical_text(&mut term80, &race_app);
+        assert!(
+            plain_out.contains(tail_token),
+            "80x24 {:?} plain-copy mode missing Ctrl+C race warning:\n{}",
+            lang,
+            plain_out
+        );
+    }
+}

@@ -14,12 +14,16 @@ use std::{
     process::ExitCode,
 };
 use yacrypt::{cli, tui};
-use yacrypt_core::keystore::resolve_keystore_dir;
+use yacrypt_core::{error::CryptError, keystore::resolve_keystore_dir};
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if let Some(CryptError::Cancelled(msg)) = err.downcast_ref::<CryptError>() {
+                eprintln!("⚠️  {}", yacrypt_core::utils::sanitize_for_terminal(msg));
+                return ExitCode::from(130);
+            }
             eprintln!("Error: {}", yacrypt_core::utils::sanitize_for_terminal(&err.to_string()));
             ExitCode::FAILURE
         }
@@ -65,6 +69,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Commands::Inspect { file }) => cli::cmd_inspect_file(file, &keystore_dir),
         Some(Commands::KeyList) => cli::cmd_key_list(&keystore_dir),
+        Some(Commands::KeyShow { key, x25519_only, ed25519_only }) => {
+            cli::cmd_key_show(&keystore_dir, key.as_deref(), *x25519_only, *ed25519_only)
+        }
+        Some(Commands::KeyVerify { key }) => cli::cmd_key_verify(&keystore_dir, key.as_deref()),
         Some(Commands::GenPassword { length }) => cli::cmd_generate_strong_password(*length),
         Some(Commands::GenKeypair { label }) => {
             cli::cmd_generate_protected_key(&keystore_dir, label.as_deref())
@@ -100,21 +108,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             key,
             sign_key,
             label,
+            new_key,
             symmetric,
+            auto_password,
             instructions,
             no_instructions: _,
             force,
-        }) => cli::cmd_encrypt_workflow(
-            &keystore_dir,
-            input,
-            output.as_deref(),
-            key.as_deref(),
-            sign_key.as_deref(),
-            label.as_deref(),
-            *symmetric,
-            *instructions,
-            *force,
-        ),
+        }) => {
+            let mode = if *symmetric {
+                cli::EncryptCliMode::Symmetric { auto_password: *auto_password }
+            } else if let Some(key_arg) = key.as_deref() {
+                cli::EncryptCliMode::ExistingKey { key: key_arg, sign_key: sign_key.as_deref() }
+            } else {
+                cli::EncryptCliMode::AutoOrNewKey { new_key: *new_key, label: label.as_deref() }
+            };
+            cli::cmd_encrypt_workflow(
+                &keystore_dir,
+                &cli::EncryptCliArgs {
+                    input,
+                    output: output.as_deref(),
+                    mode,
+                    write_instructions: *instructions,
+                    force: *force,
+                },
+            )
+        }
         Some(Commands::Decrypt {
             input,
             private_key,

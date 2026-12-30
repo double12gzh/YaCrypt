@@ -8,18 +8,21 @@ use crate::crypto::{
     unpack_encrypted_blob_ref, validate_argon2_params, PubencSignature,
 };
 use crate::error::CryptError;
-use crate::file_ops::{encrypt_file_with_pubkey_bytes, preflight_validate_recipient_pubkey};
-use crate::keystore::{
-    generate_and_store_keys_with_label, is_explicit_key_path_syntax, resolve_keystore_dir,
-    scan_keystore, set_key_label, validate_key_backup_aad, GeneratedKeys,
+use crate::file_ops::{
+    encrypt_file_with_pubkey_bytes_with_control, preflight_validate_recipient_pubkey,
 };
+use crate::keystore::{
+    generate_and_store_keys_with_label_with_control, is_explicit_key_path_syntax,
+    resolve_keystore_dir, scan_keystore, set_key_label, validate_key_backup_aad, GeneratedKeys,
+};
+use crate::progress::{OperationControl, ProgressStage, ProgressUpdate};
 use crate::pubkey::{
     decode_ed25519_pubkey_str, decode_x25519_pubkey_str, encode_x25519_pubkey,
     is_inline_bech32_pubkey,
 };
 use crate::secret::LockedArray;
 use crate::stream::{
-    build_scfv3_sig_transcript, decrypt_stream_to_sink, derive_scfv3_stream_keys,
+    build_scfv3_sig_transcript, decrypt_stream_to_sink_with_control, derive_scfv3_stream_keys,
     read_scfv3_header_after_magic, read_sgpgv3_header_after_magic, DecryptSink, Scfv3Header,
 };
 use crate::utils::{
@@ -32,7 +35,7 @@ use crate::utils::{
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use std::{
     fs::File,
-    io::{BufReader, ErrorKind, Read},
+    io::{BufReader, ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
@@ -390,15 +393,43 @@ pub fn encrypt_workflow_with_pubkey_bytes(
     write_instructions: bool,
     force: bool,
 ) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    let mut ctrl = OperationControl::none();
+    encrypt_workflow_with_pubkey_bytes_with_control(
+        input,
+        recipient_pub,
+        key_display_name,
+        extra_protected_paths,
+        output,
+        signing_key,
+        write_instructions,
+        force,
+        &mut ctrl,
+    )
+}
+
+/// 使用已校验的 32 字节接收方 X25519 公钥执行文件加密工作流（支持进度回调与协作取消）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_workflow_with_pubkey_bytes_with_control(
+    input: &Path,
+    recipient_pub: &[u8; 32],
+    key_display_name: &str,
+    extra_protected_paths: &[&Path],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
     preflight_check_input_file(input, "Input file not found")?;
 
-    let out_path = encrypt_file_with_pubkey_bytes(
+    let out_path = encrypt_file_with_pubkey_bytes_with_control(
         input,
         recipient_pub,
         extra_protected_paths,
         output,
         signing_key,
         force,
+        ctrl,
     )?;
 
     let signed_fingerprint =
@@ -460,10 +491,35 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
     write_instructions: bool,
     force: bool,
 ) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    let mut ctrl = OperationControl::none();
+    encrypt_workflow_with_existing_key_in_dir_with_control(
+        keystore_dir,
+        input,
+        key_path,
+        output,
+        signing_key,
+        write_instructions,
+        force,
+        &mut ctrl,
+    )
+}
+
+/// 在指定密钥环目录上下文中使用已有公钥执行文件加密（支持进度回调与协作取消）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_workflow_with_existing_key_in_dir_with_control(
+    keystore_dir: Option<&Path>,
+    input: &Path,
+    key_path: &Path,
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
     preflight_check_input_file(input, "Input file not found")?;
     let pub_bytes = preflight_validate_recipient_pubkey(key_path, keystore_dir)?;
     let key_name = display_file_name_only(key_path, "x25519_public.asc");
-    encrypt_workflow_with_pubkey_bytes(
+    encrypt_workflow_with_pubkey_bytes_with_control(
         input,
         &pub_bytes,
         &key_name,
@@ -472,6 +528,7 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
         signing_key,
         write_instructions,
         force,
+        ctrl,
     )
 }
 
@@ -484,8 +541,30 @@ pub fn encrypt_workflow_with_inline_pubkey(
     write_instructions: bool,
     force: bool,
 ) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    let mut ctrl = OperationControl::none();
+    encrypt_workflow_with_inline_pubkey_with_control(
+        input,
+        recipient_pub,
+        output,
+        signing_key,
+        write_instructions,
+        force,
+        &mut ctrl,
+    )
+}
+
+/// 使用内联 Bech32m X25519 公钥 (`ycxpub1...`) 执行文件加密工作流（支持进度回调与协作取消）
+pub fn encrypt_workflow_with_inline_pubkey_with_control(
+    input: &Path,
+    recipient_pub: &[u8; 32],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
     let encoded = encode_x25519_pubkey(recipient_pub);
-    encrypt_workflow_with_pubkey_bytes(
+    encrypt_workflow_with_pubkey_bytes_with_control(
         input,
         recipient_pub,
         &encoded,
@@ -494,6 +573,7 @@ pub fn encrypt_workflow_with_inline_pubkey(
         signing_key,
         write_instructions,
         force,
+        ctrl,
     )
 }
 
@@ -555,6 +635,47 @@ pub fn encrypt_workflow_with_new_keys_opts(
     write_instructions: bool,
     force: bool,
 ) -> Result<NewKeyEncryptOutcome, CryptError> {
+    let mut ctrl = OperationControl::none();
+    encrypt_workflow_with_new_keys_opts_with_control(
+        keystore_dir,
+        input,
+        password,
+        output,
+        label,
+        write_instructions,
+        force,
+        &mut ctrl,
+    )
+}
+
+fn rollback_generated_keys(keystore_dir: &Path, keys: &GeneratedKeys, label: Option<&str>) {
+    for p in [
+        &keys.pub_path,
+        &keys.x25519_pub_path,
+        &keys.enc_path,
+        &keys.x25519_enc_path,
+        &keys.instr_path,
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+    if label.is_some() {
+        let _ = set_key_label(keystore_dir, &keys.fingerprint, None);
+    }
+}
+
+/// 生成全新密钥对（含可选本地别名）、签名并加密文件（支持进度回调与协作取消；步骤 2 失败或取消自动回滚密钥与别名）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_workflow_with_new_keys_opts_with_control(
+    keystore_dir: &Path,
+    input: &Path,
+    password: Option<&str>,
+    output: Option<&Path>,
+    label: Option<&str>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<NewKeyEncryptOutcome, CryptError> {
+    ctrl.check_cancelled()?;
     preflight_check_input_file(input, "Input file not found")?;
 
     let planned_out = match output {
@@ -563,34 +684,57 @@ pub fn encrypt_workflow_with_new_keys_opts(
     };
     preflight_check_output_path(Some(input), &planned_out, force)?;
 
-    let keys = generate_and_store_keys_with_label(keystore_dir, password, label)?;
+    let input_len = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    ctrl.report(ProgressStage::DerivingKey, 0, input_len);
+    // 抑制步骤 1 密钥生成自身的 `Committing` 事件，避免 CLI 进度条与 TUI 流水线在进入步骤 2 流式加密前提前跳到终态再倒退
+    let keys = {
+        let cancel = ctrl.cancel;
+        let mut forward = |ev: ProgressUpdate| {
+            if ev.stage != ProgressStage::Committing {
+                if let Some(cb) = ctrl.on_progress.as_deref_mut() {
+                    cb(ev);
+                }
+            }
+        };
+        let mut keygen_ctrl = OperationControl::new(cancel, Some(&mut forward));
+        generate_and_store_keys_with_label_with_control(
+            keystore_dir,
+            password,
+            label,
+            &mut keygen_ctrl,
+        )?
+    };
 
-    let out_path = match crate::file_ops::encrypt_file_with_key_in_dir(
+    if let Err(cancel_err) = ctrl.check_cancelled() {
+        rollback_generated_keys(keystore_dir, &keys, label);
+        return Err(CryptError::Cancelled(format!(
+            "{} (the keypair generated by this run was rolled back)",
+            cancel_err
+        )));
+    }
+
+    let out_path = match crate::file_ops::encrypt_file_with_key_in_dir_with_control(
         input,
         &keys.x25519_pub_path,
         Some(planned_out.as_path()),
         Some(&keys.signing_key),
         force,
         Some(keystore_dir),
+        ctrl,
     ) {
         Ok(p) => p,
         Err(e) => {
-            for p in [
-                &keys.pub_path,
-                &keys.x25519_pub_path,
-                &keys.enc_path,
-                &keys.x25519_enc_path,
-                &keys.instr_path,
-            ] {
-                let _ = std::fs::remove_file(p);
-            }
-            if label.is_some() {
-                let _ = set_key_label(keystore_dir, &keys.fingerprint, None);
-            }
-            return Err(CryptError::Crypto(format!(
-                "{} (the keypair generated by this run was rolled back)",
-                e
-            )));
+            rollback_generated_keys(keystore_dir, &keys, label);
+            return Err(match e {
+                CryptError::Cancelled(msg) => CryptError::Cancelled(format!(
+                    "{} (the keypair generated by this run was rolled back)",
+                    msg
+                )),
+                other => CryptError::Crypto(format!(
+                    "{} (the keypair generated by this run was rolled back)",
+                    other
+                )),
+            });
         }
     };
 
@@ -1048,19 +1192,65 @@ impl PreparedPubencDecrypt {
     }
 
     /// 消费已预检句柄执行 `SCFv3` 解密与先验签后发布（默认使用 `128 MiB` 内存/暂存文件双模阈值）
-    pub fn execute(self, password: &str) -> Result<DecryptOutcome, CryptError> {
-        self.execute_with_threshold(password, DECRYPT_IN_MEMORY_THRESHOLD_BYTES)
+    pub fn execute(mut self, password: &str) -> Result<DecryptOutcome, CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            &mut ctrl,
+        )
     }
 
+    /// 消费已预检句柄执行 `SCFv3` 解密与先验签后发布（支持进度上报与协作取消）
+    pub fn execute_with_control(
+        mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<DecryptOutcome, CryptError> {
+        self.execute_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
+    /// 可重试单次 `SCFv3` 解密尝试（口令解锁失败或分块认证失败后自动复位密文偏移，复用同一已打开 fd 杜绝 TOCTOU）
+    pub fn execute_attempt_with_control(
+        &mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<DecryptOutcome, CryptError> {
+        self.execute_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn execute_with_threshold(
-        self,
+        mut self,
         password: &str,
         in_memory_threshold: u64,
     ) -> Result<DecryptOutcome, CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_attempt_with_threshold_and_control(password, in_memory_threshold, &mut ctrl)
+    }
+
+    pub(crate) fn execute_attempt_with_threshold_and_control(
+        &mut self,
+        password: &str,
+        in_memory_threshold: u64,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<DecryptOutcome, CryptError> {
+        ctrl.check_cancelled()?;
+        ctrl.report(ProgressStage::DerivingKey, 0, self.pubenc_hdr.payload_len);
+
         let blob = unpack_encrypted_blob_ref(&self.key_data)
             .map_err(|s| CryptError::Format(format!("Invalid private key blob format: {}", s)))?;
 
         let key = derive_key_locked(password, blob.salt, blob.mem_kib, blob.t_cost, blob.p_cost)?;
+        ctrl.check_cancelled()?;
 
         let x25519_secret_bytes =
             crate::crypto::decrypt_with_aad(&key, blob.nonce, blob.ciphertext, blob.aad).map_err(
@@ -1082,7 +1272,6 @@ impl PreparedPubencDecrypt {
         let static_secret = StaticSecret::from(*x25519_secret_locked);
         drop(x25519_secret_locked);
         drop(x25519_secret_bytes);
-        drop(self.key_data);
 
         let ephemeral_pub_bytes = self.pubenc_hdr.ephemeral_pub;
         let ephemeral_public = X25519PublicKey::from(ephemeral_pub_bytes);
@@ -1103,18 +1292,28 @@ impl PreparedPubencDecrypt {
         )?;
         drop(shared_secret_bytes);
 
-        let mut reader = BufReader::with_capacity(128 * 1024, self.in_file);
+        self.in_file.seek(SeekFrom::Start(self.pubenc_hdr.header_len))?;
+        let mut reader = BufReader::with_capacity(128 * 1024, &mut self.in_file);
         let mut sink =
             DecryptSink::open_for_size(self.in_len, in_memory_threshold, &self.out_path)?;
-        let trailer = decrypt_stream_to_sink(
+        let trailer = decrypt_stream_to_sink_with_control(
             &mut reader,
             &stream_keys,
             &self.pubenc_hdr.nonce_prefix,
             &self.pubenc_hdr.header_hash,
             true,
+            self.pubenc_hdr.payload_len,
             &mut sink,
+            ctrl,
         )?;
         drop(stream_keys);
+
+        ctrl.check_cancelled()?;
+        ctrl.report(
+            ProgressStage::Verifying,
+            self.pubenc_hdr.payload_len,
+            self.pubenc_hdr.payload_len,
+        );
 
         let trusted_fp = self.explicit_signer_fp.as_deref().or(Some(self.key_owner_fp.as_str()));
         let must_have_sig = self.require_signature || self.explicit_signer_fp.is_some();
@@ -1130,6 +1329,12 @@ impl PreparedPubencDecrypt {
             must_have_sig,
         ) {
             Ok(fp_opt) => {
+                ctrl.check_cancelled()?;
+                ctrl.report(
+                    ProgressStage::Committing,
+                    self.pubenc_hdr.payload_len,
+                    self.pubenc_hdr.payload_len,
+                );
                 // 仅在全部 STREAM 分块、CTX 承诺、EOF 及签名/信任锚验证通过后才将明文发布到目标路径
                 sink.commit(&self.out_path, self.force)?;
                 fp_opt
@@ -1140,7 +1345,7 @@ impl PreparedPubencDecrypt {
             }
         };
 
-        Ok(DecryptOutcome { decrypted_file: self.out_path, verified_signer_fingerprint })
+        Ok(DecryptOutcome { decrypted_file: self.out_path.clone(), verified_signer_fingerprint })
     }
 }
 
@@ -1156,13 +1361,41 @@ pub fn decrypt_workflow_with_password_in_dir(
     require_signature: bool,
     force: bool,
 ) -> Result<DecryptOutcome, CryptError> {
+    let mut ctrl = OperationControl::none();
+    decrypt_workflow_with_password_in_dir_with_control(
+        keystore_dir,
+        input,
+        private_key_path,
+        password,
+        output,
+        signer,
+        require_signature,
+        force,
+        &mut ctrl,
+    )
+}
+
+/// 完整的解密与验签流程（支持进度回调与 `AtomicBool` 协作取消）
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_workflow_with_password_in_dir_with_control(
+    keystore_dir: &Path,
+    input: &Path,
+    private_key_path: &Path,
+    password: &str,
+    output: Option<&Path>,
+    signer: Option<&str>,
+    require_signature: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<DecryptOutcome, CryptError> {
     let opts = DecryptOptions {
         output: output.map(Path::to_path_buf),
         signer: signer.map(str::to_string),
         require_signature,
         force,
     };
-    PreparedPubencDecrypt::prepare(keystore_dir, input, private_key_path, opts)?.execute(password)
+    PreparedPubencDecrypt::prepare(keystore_dir, input, private_key_path, opts)?
+        .execute_with_control(password, ctrl)
 }
 
 #[cfg(test)]
@@ -2047,7 +2280,9 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&sym_dec).unwrap(), b"two-phase symmetric payload");
 
-        let keys = generate_and_store_keys_with_label(&ks, Some(pw), Some("alice")).unwrap();
+        let keys =
+            crate::keystore::generate_and_store_keys_with_label(&ks, Some(pw), Some("alice"))
+                .unwrap();
         let bundle_out = dir.join("alice_bundle.asc");
         let prep_exp_bad =
             PreparedKeyBundleExport::prepare(&ks, "alice", Some(&bundle_out), false).unwrap();
@@ -2067,6 +2302,57 @@ mod tests {
             import_public_key_bundle(&ks, &bundle_out, Some("bad/label"), true),
             Err(CryptError::InvalidLabel(_))
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_key_encrypt_workflow_reports_monotonic_progress_stages() {
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_newkey_stages_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ks = dir.join("ks");
+        let plain = dir.join("input.bin");
+        std::fs::write(&plain, vec![0x5Au8; 128 * 1024]).unwrap();
+        let out = dir.join("out.pubenc");
+
+        let mut stages = Vec::new();
+        {
+            let mut on_prog = |ev: ProgressUpdate| {
+                if stages.last().copied() != Some(ev.stage) {
+                    stages.push(ev.stage);
+                }
+            };
+            let mut ctrl = OperationControl::new(None, Some(&mut on_prog));
+            encrypt_workflow_with_new_keys_opts_with_control(
+                &ks,
+                &plain,
+                Some("stage-monotonic-pw-1234"),
+                Some(&out),
+                Some("mono"),
+                false,
+                false,
+                &mut ctrl,
+            )
+            .unwrap();
+        }
+
+        assert!(
+            stages == vec![
+                ProgressStage::DerivingKey,
+                ProgressStage::Encrypting,
+                ProgressStage::Committing,
+            ] || stages
+                == vec![
+                    ProgressStage::DerivingKey,
+                    ProgressStage::Encrypting,
+                    ProgressStage::Padding,
+                    ProgressStage::Committing,
+                ],
+            "new-key encrypt must advance monotonically without an intermediate Committing jump: {:?}",
+            stages
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

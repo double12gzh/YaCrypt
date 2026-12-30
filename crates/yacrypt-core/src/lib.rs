@@ -11,6 +11,7 @@ pub mod error;
 pub mod file_ops;
 pub mod keystore;
 pub mod password;
+pub mod progress;
 pub mod pubkey;
 pub mod secret;
 pub mod stream;

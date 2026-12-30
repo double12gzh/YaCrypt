@@ -2,11 +2,12 @@
 
 ## 来源与边界
 
-[keystore/](../../crates/yacrypt-core/src/keystore/mod.rs)（按 `labels`/`ops`/`bundle` 拆分子模块）的 `generate_and_store_keys_in_dir` /
-`generate_and_store_keys_with_label` 生成 Ed25519 / X25519 密钥（新生成与导入落盘的 `public_<FP>.asc` / `x25519_public_<FP>.asc` 统一采用 [pubkey.rs](../../crates/yacrypt-core/src/pubkey.rs) 的 BIP-350 Bech32m 自描述编码 `ycedpub1...` / `ycxpub1...`，同时兼容只读解析存量 32 字节 Base64 `.asc`），`scan_keystore` 列出配对、完备状态与本地别名；
-`PreparedKeyBundleExport` / `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
+[keystore/](../../crates/yacrypt-core/src/keystore/mod.rs)（按 `labels`/`ops`/`bundle`/`verify` 拆分子模块）的 `generate_and_store_keys_in_dir` /
+`generate_and_store_keys_with_label` 生成 Ed25519 / X25519 密钥（新生成与导入落盘的 `public_<FP>.asc` / `x25519_public_<FP>.asc` 统一采用 [pubkey.rs](../../crates/yacrypt-core/src/pubkey.rs) 的 BIP-350 Bech32m 自描述编码 `ycedpub1...` / `ycxpub1...`，同时兼容只读解析存量 32 字节 Base64 `.asc`），`scan_keystore` 列出配对、完备状态与本地别名，`read_keyring_entry_public_keys` 统一读取并规范化展示 `ycxpub1...`/`ycedpub1...`；
+`PreparedKeyBundleExport`（支持文件写入与 `prepare_to_stdout` 面向 `-o -` 的内存签发及口令失败重试） / `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
 （`--force` 导入时若本地存在任一私钥备份，强制以非阻塞有界方式读取并校验既有 `x25519_public_<FP>.asc`，若缺失、不可读、编码损坏或公钥字节不一致均 Fail-Closed 拒绝覆盖）；
-`change_keypair_password` 在 4 次 Argon2id 派生前先经 `symlink_metadata` 拒绝符号链接与非普通私钥备份文件，随后使用新随机 salt/nonce、RFC 9106 默认成本 (`m=64 MiB, t=3, p=4`) 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
+`PreparedKeyVerify` 提供全程只读的备份完好性与口令演练自检（审计目录 `mode & !0o700 == 0` 含只读 `0500` 与私钥 `mode & !0o600 == 0` 权限基线、拒绝 `.yacrypt`/密钥目录与备份符号链接，并在锁页内存中解锁验证 Ed25519 + X25519 双私钥与公钥/指纹一致性，零明文落盘、支持协作取消与用毕立即 `zeroize`）；
+`PreparedKeyPasswordChange` / `change_keypair_password` / `generate_and_store_keys_*` / `PreparedKeyBundleExport` 在验证旧口令与落盘前先经 `symlink_metadata` 拒绝符号链接与非普通私钥备份文件，支持 `_with_control` 在各次 Argon2id 之间与落盘前响应协作取消（避免取消后仍落盘或留下无口令孤儿密钥对），支持先验证旧口令再提示输入新口令（免除旧口令重复 Argon2id），随后使用新随机 salt/nonce、RFC 9106 默认成本 (`m=64 MiB, t=3, p=4`) 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
 `scan_keystore` 仅索引普通文件条目（经 `DirEntry::file_type().is_file()` 绝不跟随 keystore 目录内符号链接），`load_key_labels` 经 `O_NONBLOCK | O_NOFOLLOW` 拒绝符号链接 `labels.tsv`；`recovery_instructions_<FP>.txt` 仅记录相对文件名而非宿主绝对路径，避免泄露本机用户名与目录结构。
 `resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` >
 `$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录（仅无 `HOME` 时兜底 `keystore`，绝不隐式优先读取当前工作目录 `./keystore` 防信任锚投毒）；`ensure_keystore_dir` 拒绝符号链接目录并以 `0700` 创建/收紧 `.yacrypt` 与 `keystore`。
@@ -20,7 +21,7 @@
 `preflight_check_output_path` / `preflight_check_output_path_against` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录（区分 `NotFound` 与权限/访问错误）、拒绝符号链接/非普通文件、无条件拒绝
 全部只读输入/密钥路径（源明文、密文、接收方公钥、签名私钥、`--signer` 公钥、公钥包导出源密钥及伴生 `.decrypt.txt` 目标）与输出相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝）、在 `force=true` 遇多硬链接目标（`nlink > 1`）时拒绝原地覆盖以防连带篡改其他硬链接路径，并在 `!force`
 时提前拦截既有目标文件。
-普通流式加密输出通过 `write_file_strict_stream`（以及单次小写入通过 `write_file_slices_strict_with_options`）优先以 `create_new` 独占创建（对本轮新建文件绑定 RAII 清理守卫，权限设置/写入/`sync_all` 中途失败自动删除半截文件；`force=true` 覆盖既有普通文件时打开 fd 后复核普通文件与 `nlink <= 1`：若原文件包含组/其他权限位 `mode & 0o077 != 0`，则改用同目录全新 `0600` 临时文件写入、`sync_all` 后原子 `rename` 替换，阻断已打开旧 FD 窥探新落盘内容；若原文件已为 `0600`，再经 `fchmod(0600)`、截断并流式写入后 `sync_all`）；
+普通流式加密输出通过 `write_file_strict_stream`（以及单次小写入通过 `write_file_slices_strict_with_options`）优先以 `create_new` 独占创建（对本轮新建文件绑定 RAII 清理守卫，权限设置/写入/`sync_all` 中途失败或协作取消自动删除半截文件；`force=true` 覆盖既有普通文件时打开 fd 后复核普通文件与 `nlink <= 1`，统一经同目录全新 `0600` 临时文件写入、`sync_all` 后原子 `rename` 替换，既阻断宽松权限旧 FD 窥探新密文，又确保流式加密中途取消或出错时完整保留既有目标文件）；
 大文件解密（`> 128 MiB`，详见 [密码学与工作流](crypto-workflows.md)）经 `StagedTempFile` 在目标同目录创建隐藏 `0600` `.yacrypt_dec_<16hex>`（绑定 RAII 清理守卫），仅在全部 STREAM 分块、32B CTX 承诺、EOF 及 Ed25519 `verify_strict()` + 信任锚全部通过后，经 `sync_all` + `rename`（`force=true`）或 `hard_link` + 删临时链接（`force=false`，不支持硬链接的文件系统流式回退 `O_CREAT|O_EXCL|O_NOFOLLOW`）原子发布并同步父目录；`<= 128 MiB` 解密全程驻留 `Zeroizing<Vec<u8>>`，零未验证字节触盘；
 密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件并 `sync_all`，随后按 `force=true` 原子 `rename` 或 `force=false` 内核级原子 `hard_link` + 删除临时链接并同步父目录（若底层文件系统如 exFAT/FAT32/部分 FUSE 或 SMB 不支持硬链接，则回退至 `O_CREAT|O_EXCL|O_NOFOLLOW` 独占创建），异常路径由 RAII 守卫清理临时文件，防止中断损坏或并发覆写既有密钥环文件。
 

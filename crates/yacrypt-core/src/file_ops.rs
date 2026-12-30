@@ -9,13 +9,14 @@ use crate::crypto::{
 };
 use crate::error::CryptError;
 use crate::keystore::{is_contributory_x25519_pubkey, resolve_keystore_dir, scan_keystore};
+use crate::progress::{OperationControl, ProgressStage};
 use crate::pubkey::decode_x25519_pubkey_str;
 use crate::secret::LockedArray;
 use crate::stream::{
-    build_scfv3_sig_transcript, decrypt_stream_to_sink, derive_scfv3_stream_keys,
-    derive_sgpgv3_stream_keys, encode_scfv3_header, encode_sgpgv3_header, encrypt_stream_chunks,
-    pack_scfv3_trailer, pack_sgpgv3_trailer, read_sgpgv3_header_after_magic, DecryptSink,
-    Sgpgv3Header,
+    build_scfv3_sig_transcript, decrypt_stream_to_sink_with_control, derive_scfv3_stream_keys,
+    derive_sgpgv3_stream_keys, encode_scfv3_header, encode_sgpgv3_header,
+    encrypt_stream_chunks_with_control, pack_scfv3_trailer, pack_sgpgv3_trailer,
+    read_sgpgv3_header_after_magic, DecryptSink, Sgpgv3Header,
 };
 use crate::utils::{
     compute_fingerprint, default_decrypt_output_path, default_pubenc_output_path,
@@ -28,7 +29,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
 use std::{
     fs::File,
-    io::{BufReader, BufWriter, ErrorKind, Read, Write},
+    io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
@@ -166,13 +167,36 @@ pub fn encrypt_file_with_pubkey_bytes(
     signing_key: Option<&SigningKey>,
     force: bool,
 ) -> Result<PathBuf, CryptError> {
+    let mut ctrl = OperationControl::none();
+    encrypt_file_with_pubkey_bytes_with_control(
+        input,
+        recipient_pub_bytes,
+        extra_protected_paths,
+        output,
+        signing_key,
+        force,
+        &mut ctrl,
+    )
+}
+
+/// 直接使用已校验的 32 字节接收方 X25519 公钥流式加密文件（支持进度上报与 `AtomicBool` 协作取消）
+pub fn encrypt_file_with_pubkey_bytes_with_control(
+    input: &Path,
+    recipient_pub_bytes: &[u8; 32],
+    extra_protected_paths: &[&Path],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    ctrl.check_cancelled()?;
     if !is_contributory_x25519_pubkey(recipient_pub_bytes) {
         return Err(CryptError::Key(
             "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
         ));
     }
 
-    let (in_file, _file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
+    let (in_file, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
 
     // 确定输出路径并执行前置冲突与输入/关联密钥同文件自覆盖预检
     let out_path = match output {
@@ -218,13 +242,15 @@ pub fn encrypt_file_with_pubkey_bytes(
     write_file_strict_stream::<CryptError, _>(&out_path, force, |out_file| {
         let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
         writer.write_all(&header_bytes)?;
-        encrypt_stream_chunks(
+        encrypt_stream_chunks_with_control(
             &mut reader,
             &mut writer,
             &stream_keys,
             &nonce_prefix,
             &header_hash,
             trailer_base_len,
+            file_len,
+            ctrl,
             |total_pt_len, data_chunks, pt_sha256, tail_pad| {
                 let sig_opt = signing_key.map(|sk| {
                     let transcript = build_scfv3_sig_transcript(
@@ -243,6 +269,8 @@ pub fn encrypt_file_with_pubkey_bytes(
                 pack_scfv3_trailer(total_pt_len, data_chunks, sig_opt.as_ref(), tail_pad)
             },
         )?;
+        ctrl.check_cancelled()?;
+        ctrl.report(ProgressStage::Committing, file_len, file_len);
         writer.flush()?;
         let inner_file = writer.into_inner().map_err(|e| CryptError::Io(e.into_error()))?;
         inner_file.sync_all()?;
@@ -262,14 +290,37 @@ pub fn encrypt_file_with_key_in_dir(
     force: bool,
     keystore_dir: Option<&Path>,
 ) -> Result<PathBuf, CryptError> {
+    let mut ctrl = OperationControl::none();
+    encrypt_file_with_key_in_dir_with_control(
+        input,
+        public_key_path,
+        output,
+        signing_key,
+        force,
+        keystore_dir,
+        &mut ctrl,
+    )
+}
+
+/// 在指定密钥环目录上下文中使用 X25519 公钥流式加密文件（支持进度上报与协作取消）
+pub fn encrypt_file_with_key_in_dir_with_control(
+    input: &Path,
+    public_key_path: &Path,
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    force: bool,
+    keystore_dir: Option<&Path>,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
     let pub_bytes_array = preflight_validate_recipient_pubkey(public_key_path, keystore_dir)?;
-    encrypt_file_with_pubkey_bytes(
+    encrypt_file_with_pubkey_bytes_with_control(
         input,
         &pub_bytes_array,
         &[public_key_path],
         output,
         signing_key,
         force,
+        ctrl,
     )
 }
 
@@ -278,13 +329,14 @@ pub fn encrypt_file_with_key_in_dir(
 /// - 阶段 2 (`execute`) 消费句柄，在校验口令长度并派生锁页流密钥后按 64 KiB 分块流式加密落盘。
 pub struct PreparedSymmetricEncrypt {
     input_file: File,
+    file_len: u64,
     out_path: PathBuf,
     force: bool,
 }
 
 impl PreparedSymmetricEncrypt {
     pub fn prepare(input: &Path, output: Option<&Path>, force: bool) -> Result<Self, CryptError> {
-        let (input_file, _file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
+        let (input_file, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
 
         let out_path = match output {
             Some(p) => p.to_path_buf(),
@@ -292,7 +344,7 @@ impl PreparedSymmetricEncrypt {
         };
         preflight_check_output_path(Some(input), &out_path, force)?;
 
-        Ok(Self { input_file, out_path, force })
+        Ok(Self { input_file, file_len, out_path, force })
     }
 
     pub fn output_path(&self) -> &Path {
@@ -300,6 +352,16 @@ impl PreparedSymmetricEncrypt {
     }
 
     pub fn execute(self, password: &str) -> Result<PathBuf, CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_with_control(password, &mut ctrl)
+    }
+
+    pub fn execute_with_control(
+        self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<PathBuf, CryptError> {
+        ctrl.check_cancelled()?;
         validate_password_length(password)?;
 
         let mem_kib = DEFAULT_ARGON_M_COST_KIB;
@@ -311,8 +373,10 @@ impl PreparedSymmetricEncrypt {
         let mut nonce_prefix = [0u8; STREAM_NONCE_PREFIX_LEN];
         OsRng.fill_bytes(&mut nonce_prefix);
 
+        ctrl.report(ProgressStage::DerivingKey, 0, self.file_len);
         // 先完成 Argon2id 派生并立即释放 64 MiB 工作内存，再扩展 64B 页隔离流密钥
         let argon_key = derive_key_locked(password, &salt, mem_kib, t_cost, p_cost)?;
+        ctrl.check_cancelled()?;
         let stream_keys = derive_sgpgv3_stream_keys(&argon_key, &salt)?;
         drop(argon_key);
 
@@ -321,21 +385,26 @@ impl PreparedSymmetricEncrypt {
         let (header_bytes, header_hash) =
             encode_sgpgv3_header(mem_kib, t_cost, p_cost, &salt, &nonce_prefix, aad_bytes)?;
 
+        let file_len = self.file_len;
         let mut reader = BufReader::with_capacity(128 * 1024, self.input_file);
         write_file_strict_stream::<CryptError, _>(&self.out_path, self.force, |out_file| {
             let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
             writer.write_all(&header_bytes)?;
-            encrypt_stream_chunks(
+            encrypt_stream_chunks_with_control(
                 &mut reader,
                 &mut writer,
                 &stream_keys,
                 &nonce_prefix,
                 &header_hash,
                 1 + 8 + 8,
+                file_len,
+                ctrl,
                 |total_pt_len, data_chunks, _sha, tail_pad| {
                     pack_sgpgv3_trailer(total_pt_len, data_chunks, tail_pad)
                 },
             )?;
+            ctrl.check_cancelled()?;
+            ctrl.report(ProgressStage::Committing, file_len, file_len);
             writer.flush()?;
             let inner_file = writer.into_inner().map_err(|e| CryptError::Io(e.into_error()))?;
             inner_file.sync_all()?;
@@ -356,6 +425,18 @@ pub fn encrypt_file_symmetric(
 ) -> Result<PathBuf, CryptError> {
     let prepared = PreparedSymmetricEncrypt::prepare(input, output, force)?;
     prepared.execute(password)
+}
+
+/// 使用口令直接对称加密文件（支持进度上报与 `AtomicBool` 协作取消）
+pub fn encrypt_file_symmetric_with_control(
+    input: &Path,
+    password: &str,
+    output: Option<&Path>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    let prepared = PreparedSymmetricEncrypt::prepare(input, output, force)?;
+    prepared.execute_with_control(password, ctrl)
 }
 
 /// 两阶段纯口令对称解密事务句柄（`SGPGv3` STREAM + CTX + `128 MiB` 双模先验后显）：
@@ -426,15 +507,59 @@ impl PreparedSymmetricDecrypt {
     }
 
     /// 消费已预检句柄执行 `SGPGv3` 解密（默认使用 `128 MiB` 内存/暂存文件双模阈值）
-    pub fn execute(self, password: &str) -> Result<PathBuf, CryptError> {
-        self.execute_with_threshold(password, DECRYPT_IN_MEMORY_THRESHOLD_BYTES)
+    pub fn execute(mut self, password: &str) -> Result<PathBuf, CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            &mut ctrl,
+        )
     }
 
+    /// 消费已预检句柄执行 `SGPGv3` 解密（支持进度上报与协作取消）
+    pub fn execute_with_control(
+        mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<PathBuf, CryptError> {
+        self.execute_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
+    /// 可重试单次 `SGPGv3` 解密尝试（复用同一已打开 fd，起始自动复位偏移至载荷起点，防口令重试引入 TOCTOU）
+    pub fn execute_attempt_with_control(
+        &mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<PathBuf, CryptError> {
+        self.execute_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn execute_with_threshold(
-        self,
+        mut self,
         password: &str,
         in_memory_threshold: u64,
     ) -> Result<PathBuf, CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_attempt_with_threshold_and_control(password, in_memory_threshold, &mut ctrl)
+    }
+
+    pub(crate) fn execute_attempt_with_threshold_and_control(
+        &mut self,
+        password: &str,
+        in_memory_threshold: u64,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<PathBuf, CryptError> {
+        ctrl.check_cancelled()?;
+        ctrl.report(ProgressStage::DerivingKey, 0, self.header.payload_len);
         let argon_key = derive_key_locked(
             password,
             &self.header.salt,
@@ -442,24 +567,30 @@ impl PreparedSymmetricDecrypt {
             self.header.t_cost,
             self.header.p_cost,
         )?;
+        ctrl.check_cancelled()?;
         let stream_keys = derive_sgpgv3_stream_keys(&argon_key, &self.header.salt)?;
         drop(argon_key);
 
-        let mut reader = BufReader::with_capacity(128 * 1024, self.input_file);
+        self.input_file.seek(SeekFrom::Start(self.header.header_len))?;
+        let mut reader = BufReader::with_capacity(128 * 1024, &mut self.input_file);
         let mut sink =
             DecryptSink::open_for_size(self.file_len, in_memory_threshold, &self.out_path)?;
-        let _trailer = decrypt_stream_to_sink(
+        let _trailer = decrypt_stream_to_sink_with_control(
             &mut reader,
             &stream_keys,
             &self.header.nonce_prefix,
             &self.header.header_hash,
             false,
+            self.header.payload_len,
             &mut sink,
+            ctrl,
         )?;
         drop(stream_keys);
 
+        ctrl.check_cancelled()?;
+        ctrl.report(ProgressStage::Committing, self.header.payload_len, self.header.payload_len);
         sink.commit(&self.out_path, self.force)?;
-        Ok(self.out_path)
+        Ok(self.out_path.clone())
     }
 }
 
@@ -471,6 +602,17 @@ pub fn decrypt_file_symmetric(
     force: bool,
 ) -> Result<PathBuf, CryptError> {
     PreparedSymmetricDecrypt::prepare(input, output, force)?.execute(password)
+}
+
+/// 解密 `SGPGv3` 对称文件（支持进度上报与 `AtomicBool` 协作取消）
+pub fn decrypt_file_symmetric_with_control(
+    input: &Path,
+    password: &str,
+    output: Option<&Path>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    PreparedSymmetricDecrypt::prepare(input, output, force)?.execute_with_control(password, ctrl)
 }
 
 #[cfg(test)]

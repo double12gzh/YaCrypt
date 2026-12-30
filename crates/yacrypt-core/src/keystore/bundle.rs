@@ -2,12 +2,13 @@
 
 use super::{
     ensure_keystore_dir, find_keyring_entry, is_contributory_x25519_pubkey,
-    load_signing_key_with_password, scan_keystore, set_key_label, validate_key_backup_aad,
-    validate_key_label,
+    load_signing_key_with_password_with_control, scan_keystore, set_key_label,
+    validate_key_backup_aad, validate_key_label,
 };
 use crate::constants::{MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES};
 use crate::crypto::{unpack_encrypted_blob_ref, validate_argon2_params};
 use crate::error::CryptError;
+use crate::progress::{OperationControl, ProgressStage};
 use crate::pubkey::{
     decode_ed25519_pubkey_str, decode_x25519_pubkey_str, encode_ed25519_pubkey,
     encode_x25519_pubkey,
@@ -48,24 +49,23 @@ pub fn default_bundle_output_path(fingerprint: &str) -> PathBuf {
 }
 
 /// 两阶段自签名合并公钥包导出事务句柄：
-/// - 阶段 1 (`prepare`) 在提示口令前一次性完成密钥环解析、双公钥校验、L-1 低阶点检查、Ed25519 私钥备份头校验及全量防自覆盖预检；
-/// - 阶段 2 (`execute`) 仅接收口令解锁 Ed25519 私钥并签发导出文件。
+/// - 阶段 1 (`prepare` / `prepare_to_stdout`) 在提示口令前一次性完成密钥环解析、双公钥校验、L-1 低阶点检查、Ed25519 私钥备份头校验及全量防自覆盖预检；
+/// - 阶段 2 (`execute` / `execute_attempt` / `execute_to_string_attempt`) 仅接收口令解锁 Ed25519 私钥并签发导出内容（支持失败重试）。
 pub struct PreparedKeyBundleExport {
     fingerprint: String,
     display_name: String,
     ed_enc_path: PathBuf,
     ed_pub: [u8; 32],
     x_pub: [u8; 32],
-    out_path: PathBuf,
+    out_path: Option<PathBuf>,
     force: bool,
 }
 
 impl PreparedKeyBundleExport {
-    /// 执行免口令前置校验并返回待签发导出句柄。
-    pub fn prepare(
+    fn prepare_inner(
         keystore_dir: &Path,
         selector: &str,
-        out: Option<&Path>,
+        out_spec: Option<Option<&Path>>,
         force: bool,
     ) -> Result<Self, CryptError> {
         let entry = find_keyring_entry(keystore_dir, selector)?;
@@ -82,19 +82,25 @@ impl PreparedKeyBundleExport {
             ))
         })?;
 
-        let out_path = match out {
-            Some(p) => p.to_path_buf(),
-            None => default_bundle_output_path(&entry.fingerprint),
+        let out_path = match out_spec {
+            Some(explicit) => {
+                let target = match explicit {
+                    Some(p) => p.to_path_buf(),
+                    None => default_bundle_output_path(&entry.fingerprint),
+                };
+                let mut protected: Vec<&Path> =
+                    vec![ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()];
+                if let Some(ref x_enc_path) = entry.x25519_enc_path {
+                    protected.push(x_enc_path.as_path());
+                }
+                if let Some(ref instr_path) = entry.instr_path {
+                    protected.push(instr_path.as_path());
+                }
+                preflight_check_output_path_against(&protected, &target, force)?;
+                Some(target)
+            }
+            None => None,
         };
-        let mut protected: Vec<&Path> =
-            vec![ed_pub_path.as_path(), x_pub_path.as_path(), ed_enc_path.as_path()];
-        if let Some(ref x_enc_path) = entry.x25519_enc_path {
-            protected.push(x_enc_path.as_path());
-        }
-        if let Some(ref instr_path) = entry.instr_path {
-            protected.push(instr_path.as_path());
-        }
-        preflight_check_output_path_against(&protected, &out_path, force)?;
 
         // 前置校验 Ed25519 签名私钥备份格式、Argon2 参数与封闭 AAD
         let ed_enc_bytes = read_regular_bytes_bounded(
@@ -155,6 +161,21 @@ impl PreparedKeyBundleExport {
         })
     }
 
+    /// 执行免口令前置校验并返回待签发文件导出句柄。
+    pub fn prepare(
+        keystore_dir: &Path,
+        selector: &str,
+        out: Option<&Path>,
+        force: bool,
+    ) -> Result<Self, CryptError> {
+        Self::prepare_inner(keystore_dir, selector, Some(out), force)
+    }
+
+    /// 执行免口令前置校验并返回面向标准输出 (`-o -`) 的内存签发导出句柄（零文件落盘）。
+    pub fn prepare_to_stdout(keystore_dir: &Path, selector: &str) -> Result<Self, CryptError> {
+        Self::prepare_inner(keystore_dir, selector, None, false)
+    }
+
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -163,13 +184,27 @@ impl PreparedKeyBundleExport {
         &self.display_name
     }
 
-    pub fn output_path(&self) -> &Path {
-        &self.out_path
+    pub fn output_path(&self) -> Option<&Path> {
+        self.out_path.as_deref()
     }
 
-    /// 消费预检句柄，使用口令解锁 Ed25519 私钥并写入自签名合并公钥包。
-    pub fn execute(self, password: &str) -> Result<(String, PathBuf), CryptError> {
-        let signing_key = load_signing_key_with_password(&self.ed_enc_path, password)?;
+    /// 使用口令解锁 Ed25519 私钥并生成自签名合并公钥包文本（可安全重试，不落盘）。
+    pub fn execute_to_string_attempt(
+        &self,
+        password: &str,
+    ) -> Result<(String, String), CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_to_string_attempt_with_control(password, &mut ctrl)
+    }
+
+    /// 使用口令解锁 Ed25519 私钥并生成自签名合并公钥包文本（支持 Argon2id 后协作取消）。
+    pub fn execute_to_string_attempt_with_control(
+        &self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<(String, String), CryptError> {
+        let signing_key =
+            load_signing_key_with_password_with_control(&self.ed_enc_path, password, ctrl)?;
         if signing_key.verifying_key().to_bytes() != self.ed_pub {
             return Err(CryptError::Key(
                 "Ed25519 private key does not match public key file in keystore".into(),
@@ -193,9 +228,34 @@ impl PreparedKeyBundleExport {
             sig = general_purpose::STANDARD.encode(sig.to_bytes()),
             ftr = BUNDLE_FOOTER,
         );
+        Ok((self.fingerprint.clone(), bundle_text))
+    }
 
-        write_file_strict_with_options(&self.out_path, bundle_text.as_bytes(), self.force)?;
-        Ok((self.fingerprint, self.out_path))
+    /// 使用口令解锁 Ed25519 私钥并写入自签名合并公钥包文件（借用 `&self`，支持口令失败重试）。
+    pub fn execute_attempt(&self, password: &str) -> Result<(String, PathBuf), CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_attempt_with_control(password, &mut ctrl)
+    }
+
+    /// 使用口令解锁 Ed25519 私钥并写入自签名合并公钥包文件（支持 Argon2id 后及落盘前协作取消）。
+    pub fn execute_attempt_with_control(
+        &self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<(String, PathBuf), CryptError> {
+        let out_path = self.out_path.as_ref().ok_or_else(|| {
+            CryptError::Format("Stdout export handle has no target output file path".into())
+        })?;
+        let (fp, bundle_text) = self.execute_to_string_attempt_with_control(password, ctrl)?;
+        ctrl.check_cancelled()?;
+        ctrl.report(ProgressStage::Committing, 0, 0);
+        write_file_strict_with_options(out_path, bundle_text.as_bytes(), self.force)?;
+        Ok((fp, out_path.clone()))
+    }
+
+    /// 消费预检句柄，使用口令解锁 Ed25519 私钥并写入自签名合并公钥包。
+    pub fn execute(self, password: &str) -> Result<(String, PathBuf), CryptError> {
+        self.execute_attempt(password)
     }
 }
 
@@ -208,6 +268,20 @@ pub fn export_public_key_bundle(
     force: bool,
 ) -> Result<(String, PathBuf), CryptError> {
     PreparedKeyBundleExport::prepare(keystore_dir, selector, out, force)?.execute(password)
+}
+
+/// 合并导出自签名公钥包（支持 Argon2id 后与落盘前协作取消）
+pub fn export_public_key_bundle_with_control(
+    keystore_dir: &Path,
+    selector: &str,
+    password: &str,
+    out: Option<&Path>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<(String, PathBuf), CryptError> {
+    ctrl.check_cancelled()?;
+    PreparedKeyBundleExport::prepare(keystore_dir, selector, out, force)?
+        .execute_attempt_with_control(password, ctrl)
 }
 
 /// 验证并导入合并公钥包（强制验证 Ed25519 对 X25519 公钥的自签名绑定与 L-1 低阶点检查）

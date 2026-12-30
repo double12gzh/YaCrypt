@@ -114,6 +114,7 @@ pub fn run(keystore_dir: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 
     let lang = i18n::UiLang::detect_initial(&keystore_dir);
     let mut app = TuiApp::new_with_lang(keystore_dir, lang);
+    app.enable_background_worker();
     let loop_res = run_event_loop(&mut terminal, &mut app);
 
     // 显式擦除口令缓冲（TuiApp::drop 亦提供兜底清零）
@@ -152,12 +153,31 @@ fn run_event_loop(
     }
     let mut needs_redraw = true;
     loop {
+        if app.poll_background_job() {
+            needs_redraw = true;
+            if app.take_drain_events_flag() {
+                while event::poll(Duration::ZERO)? {
+                    let mut ev = event::read()?;
+                    zeroize_discarded_event(&mut ev);
+                }
+            }
+        }
+
+        if app.should_quit {
+            break;
+        }
+
         if needs_redraw {
             terminal.draw(|f| ui::render(f, app))?;
             needs_redraw = false;
         }
 
-        if event::poll(Duration::from_millis(200))? {
+        let poll_wait = if app.has_active_job() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(200)
+        };
+        if event::poll(poll_wait)? {
             match event::read()? {
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>

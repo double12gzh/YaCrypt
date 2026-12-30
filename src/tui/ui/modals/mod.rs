@@ -74,6 +74,10 @@ pub(super) fn render_modal(frame: &mut Frame, app: &TuiApp) {
             verified_signer_fp.as_deref(),
             companion_instr,
         ),
+        ModalState::PublicKeyCopyView { .. } => {}
+        ModalState::KeyVerifyResult { report } => {
+            summary::render_key_verify_result_modal(frame, app, report)
+        }
         ModalState::HelpGuide { scroll } => help::render_help_guide_modal(frame, app, *scroll),
         ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden } => {
             browser::render_file_browser_modal(

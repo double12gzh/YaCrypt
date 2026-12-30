@@ -10,7 +10,7 @@ use ratatui::{
     Frame,
 };
 use std::path::Path;
-use yacrypt_core::utils::sanitize_for_terminal;
+use yacrypt_core::{keystore::KeyVerifyReport, utils::sanitize_for_terminal};
 
 fn summary_title_and_mode(kind: &SummaryKind, lang: UiLang) -> (&'static str, &'static str) {
     match (kind, lang) {
@@ -267,4 +267,140 @@ pub(super) fn render_operation_summary_modal(
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(block, sum_area);
+}
+
+pub(super) fn render_key_verify_result_modal(
+    frame: &mut Frame,
+    app: &TuiApp,
+    report: &KeyVerifyReport,
+) {
+    let area = centered_rect_min(90, 90, 74, 21, frame.area());
+    frame.render_widget(Clear, area);
+
+    let has_warnings = !report.permission_warnings.is_empty();
+    let border_color = if has_warnings { Color::Yellow } else { Color::Green };
+    let title = if has_warnings {
+        app.lang.pick(
+            " ⚠️ Key Backup Self-Check (Permission Warnings) ",
+            " ⚠️ 密钥备份自检完成（发现权限告警） ",
+        )
+    } else {
+        app.lang.pick(
+            " ✅ Key Backup Integrity & Password Self-Check Passed ",
+            " ✅ 密钥备份完好性与口令演练自检通过 ",
+        )
+    };
+
+    let mut lines = vec![
+        Line::from(format!("  {} {}", app.lang.pick("FP:", "指纹:"), report.fingerprint)),
+        Line::from(Span::styled(
+            format!(
+                "  {} ✅ (m={} KiB, t={}, p={}, mode {:04o})",
+                app.lang.pick("Ed25519 Private Key:", "Ed25519 私钥解锁："),
+                report.ed25519_argon2.0,
+                report.ed25519_argon2.1,
+                report.ed25519_argon2.2,
+                report.ed25519_priv_mode
+            ),
+            Style::default().fg(Color::Green),
+        )),
+        Line::from(format!(
+            "  {} {}",
+            app.lang.pick("Ed25519 Public Key: ", "Ed25519 公钥核验："),
+            if report.ed25519_pub_verified {
+                app.lang.pick("✅ Matches public_<FP>.asc", "✅ 与 public_<FP>.asc 一致")
+            } else {
+                app.lang
+                    .pick("⚠️ public_<FP>.asc missing", "⚠️ 缺少 public_<FP>.asc（AAD 指纹已验证）")
+            }
+        )),
+        Line::from(Span::styled(
+            format!(
+                "  {} ✅ (m={} KiB, t={}, p={}, mode {:04o})",
+                app.lang.pick("X25519 Private Key: ", "X25519 私钥解锁： "),
+                report.x25519_argon2.0,
+                report.x25519_argon2.1,
+                report.x25519_argon2.2,
+                report.x25519_priv_mode
+            ),
+            Style::default().fg(Color::Green),
+        )),
+        Line::from(format!(
+            "  {} {}",
+            app.lang.pick("X25519 Public Key:  ", "X25519 公钥核验： "),
+            if report.x25519_pub_verified {
+                app.lang
+                    .pick("✅ Matches x25519_public_<FP>.asc", "✅ 与 x25519_public_<FP>.asc 一致")
+            } else {
+                app.lang.pick("⚠️ x25519_public_<FP>.asc missing", "⚠️ 缺少 x25519_public_<FP>.asc")
+            }
+        )),
+        Line::from(format!(
+            "  {} {} (mode {:04o}, expected 0700)",
+            app.lang.pick("Keystore Directory: ", "密钥库目录权限：  "),
+            if report.keystore_dir_strict {
+                app.lang.pick("✅ Strict", "✅ 合规")
+            } else {
+                app.lang.pick("⚠️ Permissive", "⚠️ 偏宽")
+            },
+            report.keystore_dir_mode
+        )),
+    ];
+
+    if report.permission_warnings.is_empty() {
+        lines.push(Line::from(Span::styled(
+            app.lang.pick(
+                "  Permissions Audit:   ✅ All checked paths meet 0700/0600 baseline",
+                "  权限基线审计：       ✅ 目录与私钥备份均符合 0700/0600 最小权限",
+            ),
+            Style::default().fg(Color::Green),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            app.lang.pick("  ⚠️ Permission Warnings:", "  ⚠️ 权限基线告警（请收紧权限）："),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )));
+        for warn in &report.permission_warnings {
+            let short_name = warn
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| warn.path.display().to_string());
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "    • {} ({:04o} -> chmod {:04o})",
+                    sanitize_for_terminal(&short_name),
+                    warn.actual_mode,
+                    warn.expected_mode
+                ),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        app.lang.pick(
+            "  🔒 Read-only: zero plaintext written; keys zeroized in memory.",
+            "  🔒 全程只读演练：零明文落盘，私钥材料已在内存中立即清零。",
+        ),
+        Style::default().fg(Color::Cyan),
+    )));
+    lines.push(Line::from(Span::styled(
+        app.lang.pick(
+            "  [Enter / Esc] Close  |  [Shift+L] 中文",
+            "  [Enter / Esc] 关闭  |  [Shift+L] EN",
+        ),
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    )));
+
+    let block = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().fg(border_color))
+                .title(title),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(block, area);
 }

@@ -19,6 +19,7 @@ use crate::crypto::{
     compute_padded_target_len_u64, read_exact_or_format, validate_argon2_params, PubencSignature,
 };
 use crate::error::CryptError;
+use crate::progress::{OperationControl, ProgressStage};
 use crate::secret::LockedArray;
 use crate::utils::{parse_aad_map, write_file_strict_with_options, StagedTempFile};
 use chacha20poly1305::{
@@ -387,15 +388,46 @@ pub fn read_sgpgv3_header_after_magic<R: Read>(
     })
 }
 
-/// 读取一个完整分块（最多 `dst.len()` 字节，自动合并底层短读直至填满或 EOF）
-fn read_full_chunk<R: Read>(reader: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+/// 精确读取 `dst.len()` 字节（在 `EINTR` 时立即检查协作取消，遇 EOF 返回 `CryptError::Format`）
+fn read_exact_or_format_with_cancel<R: Read>(
+    reader: &mut R,
+    dst: &mut [u8],
+    eof_msg: &str,
+    ctrl: &OperationControl<'_>,
+) -> Result<(), CryptError> {
     let mut filled = 0usize;
     while filled < dst.len() {
+        ctrl.check_cancelled()?;
+        match reader.read(&mut dst[filled..]) {
+            Ok(0) => return Err(CryptError::Format(eof_msg.into())),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                ctrl.check_cancelled()?;
+                continue;
+            }
+            Err(e) => return Err(CryptError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// 读取一个完整分块（最多 `dst.len()` 字节，自动合并底层短读直至填满或 EOF，支持在 `EINTR` 时响应协作取消）
+fn read_full_chunk_with_cancel<R: Read>(
+    reader: &mut R,
+    dst: &mut [u8],
+    ctrl: &OperationControl<'_>,
+) -> Result<usize, CryptError> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        ctrl.check_cancelled()?;
         match reader.read(&mut dst[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(e) if e.kind() == ErrorKind::Interrupted => {
+                ctrl.check_cancelled()?;
+                continue;
+            }
+            Err(e) => return Err(CryptError::Io(e)),
         }
     }
     Ok(filled)
@@ -422,16 +454,19 @@ fn write_non_final_frame<W: Write>(
     Ok(())
 }
 
-/// O(1) 内存流式加密引擎：
+/// O(1) 内存流式加密引擎（支持每 64 KiB 分块协作取消与字节进度上报）：
 /// 按 64 KiB 分块读取明文、增量计算 `SHA256(plaintext)`、按 Padmé + 随机抖动追加 `0x02` 填充块，
 /// 最后写出带 32B CTX 密钥承诺标签的 `0x03` 加密末尾帧。
-pub(crate) fn encrypt_stream_chunks<R, W, F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encrypt_stream_chunks_with_control<R, W, F>(
     reader: &mut R,
     writer: &mut W,
     keys: &StreamKeys,
     nonce_prefix: &[u8; STREAM_NONCE_PREFIX_LEN],
     header_hash: &[u8; 32],
     trailer_base_len: usize,
+    total_input_bytes: u64,
+    ctrl: &mut OperationControl<'_>,
     build_trailer: F,
 ) -> Result<u64, CryptError>
 where
@@ -439,6 +474,9 @@ where
     W: Write,
     F: FnOnce(u64, u64, &[u8; 32], usize) -> Result<Zeroizing<Vec<u8>>, CryptError>,
 {
+    ctrl.check_cancelled()?;
+    ctrl.report(ProgressStage::Encrypting, 0, total_input_bytes);
+
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&*keys.enc_key));
     let mut chunk_buf = Zeroizing::new(vec![0u8; 1 + STREAM_CHUNK_PLAINTEXT_BYTES]);
     let mut hasher = Sha256::new();
@@ -447,7 +485,8 @@ where
     let mut chunk_index = 0u64;
 
     loop {
-        let n = read_full_chunk(reader, &mut chunk_buf[1..])?;
+        ctrl.check_cancelled()?;
+        let n = read_full_chunk_with_cancel(reader, &mut chunk_buf[1..], ctrl)?;
         if n == 0 {
             break;
         }
@@ -471,8 +510,10 @@ where
         chunk_index = chunk_index
             .checked_add(1)
             .ok_or_else(|| CryptError::Format("STREAM chunk index overflow".into()))?;
+        ctrl.report(ProgressStage::Encrypting, total_pt_len, total_input_bytes.max(total_pt_len));
     }
 
+    ctrl.check_cancelled()?;
     let mut pt_sha256 = Zeroizing::new([0u8; 32]);
     pt_sha256.copy_from_slice(hasher.finalize().as_slice());
 
@@ -483,7 +524,11 @@ where
     let target_len = compute_padded_target_len_u64(core_len)?;
     let mut pad_remaining = target_len.saturating_sub(core_len);
 
+    if pad_remaining > STREAM_CHUNK_PLAINTEXT_BYTES as u64 {
+        ctrl.report(ProgressStage::Padding, total_pt_len, total_input_bytes.max(total_pt_len));
+    }
     while pad_remaining > STREAM_CHUNK_PLAINTEXT_BYTES as u64 {
+        ctrl.check_cancelled()?;
         chunk_buf[0] = STREAM_FRAME_TYPE_PADDING;
         OsRng.fill_bytes(&mut chunk_buf[1..]);
         write_non_final_frame(
@@ -501,6 +546,7 @@ where
     }
     chunk_buf.zeroize();
 
+    ctrl.check_cancelled()?;
     let mut trailer = build_trailer(total_pt_len, data_chunks, &pt_sha256, pad_remaining as usize)?;
     let final_nonce = make_stream_nonce(nonce_prefix, chunk_index, true);
     let poly_tag = cipher
@@ -518,6 +564,35 @@ where
     writer.write_all(&poly_tag_bytes)?;
     writer.write_all(&ctx_tag)?;
     Ok(total_pt_len)
+}
+
+#[cfg(test)]
+pub(crate) fn encrypt_stream_chunks<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    keys: &StreamKeys,
+    nonce_prefix: &[u8; STREAM_NONCE_PREFIX_LEN],
+    header_hash: &[u8; 32],
+    trailer_base_len: usize,
+    build_trailer: F,
+) -> Result<u64, CryptError>
+where
+    R: Read,
+    W: Write,
+    F: FnOnce(u64, u64, &[u8; 32], usize) -> Result<Zeroizing<Vec<u8>>, CryptError>,
+{
+    let mut ctrl = OperationControl::none();
+    encrypt_stream_chunks_with_control(
+        reader,
+        writer,
+        keys,
+        nonce_prefix,
+        header_hash,
+        trailer_base_len,
+        0,
+        &mut ctrl,
+        build_trailer,
+    )
 }
 
 /// 打包 `SGPGv3` 末尾帧明文：`0x03 || total_pt_len(8) || data_chunks(8) || random_tail_pad`
@@ -692,21 +767,28 @@ fn parse_decrypted_trailer(
 }
 
 /// 流式解密并验证所有 STREAM 分块、32B CTX 密钥承诺、长度/块数与 EOF，将明文写入 `DecryptSink`
-/// （调用方须在签名与信任锚验证通过后再调用 `sink.commit(...)`）
-pub(crate) fn decrypt_stream_to_sink<R: Read>(
+/// （支持每 64 KiB 分块协作取消与字节进度上报；调用方须在签名与信任锚验证通过后再调用 `sink.commit(...)`）
+#[allow(clippy::too_many_arguments, clippy::cognitive_complexity)]
+pub(crate) fn decrypt_stream_to_sink_with_control<R: Read>(
     reader: &mut R,
     keys: &StreamKeys,
     nonce_prefix: &[u8; STREAM_NONCE_PREFIX_LEN],
     header_hash: &[u8; 32],
     expect_scfv3: bool,
+    total_payload_bytes: u64,
     sink: &mut DecryptSink,
+    ctrl: &mut OperationControl<'_>,
 ) -> Result<DecryptedStreamTrailer, CryptError> {
+    ctrl.check_cancelled()?;
+    ctrl.report(ProgressStage::Decrypting, 0, total_payload_bytes);
+
     let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&*keys.enc_key));
     let mut frame_buf = Zeroizing::new(Vec::with_capacity(NON_FINAL_MAX_WIRE_PAYLOAD));
     let mut hasher = Sha256::new();
     let mut chunk_index = 0u64;
     let mut actual_pt_len = 0u64;
     let mut actual_data_chunks = 0u64;
+    let mut consumed_wire_bytes = 0u64;
     let mut seen_padding = false;
 
     let min_trailer_wire =
@@ -716,18 +798,21 @@ pub(crate) fn decrypt_stream_to_sink<R: Read>(
     let max_trailer_wire = MAX_TRAILER_PLAINTEXT_LEN + POLY1305_TAG_LEN + STREAM_CTX_TAG_LEN;
 
     loop {
+        ctrl.check_cancelled()?;
         let mut flag_buf = [0u8; 1];
-        match reader.read_exact(&mut flag_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                return Err(CryptError::Format(
-                    "Truncated STREAM ciphertext: missing final trailer chunk".into(),
-                ));
-            }
-            Err(e) => return Err(CryptError::Io(e)),
-        }
+        read_exact_or_format_with_cancel(
+            reader,
+            &mut flag_buf,
+            "Truncated STREAM ciphertext: missing final trailer chunk",
+            ctrl,
+        )?;
         let mut len_buf = [0u8; 4];
-        read_exact_or_format(reader, &mut len_buf, "Truncated STREAM frame length")?;
+        read_exact_or_format_with_cancel(
+            reader,
+            &mut len_buf,
+            "Truncated STREAM frame length",
+            ctrl,
+        )?;
         let frame_len = u32::from_be_bytes(len_buf) as usize;
 
         match flag_buf[0] {
@@ -739,7 +824,12 @@ pub(crate) fn decrypt_stream_to_sink<R: Read>(
                     )));
                 }
                 frame_buf.resize(frame_len, 0u8);
-                read_exact_or_format(reader, &mut frame_buf, "Truncated STREAM chunk payload")?;
+                read_exact_or_format_with_cancel(
+                    reader,
+                    &mut frame_buf,
+                    "Truncated STREAM chunk payload",
+                    ctrl,
+                )?;
 
                 let body_len = frame_len - POLY1305_TAG_LEN;
                 let mut tag_bytes = [0u8; POLY1305_TAG_LEN];
@@ -802,8 +892,16 @@ pub(crate) fn decrypt_stream_to_sink<R: Read>(
                 chunk_index = chunk_index
                     .checked_add(1)
                     .ok_or_else(|| CryptError::Format("STREAM chunk index overflow".into()))?;
+                consumed_wire_bytes = consumed_wire_bytes.saturating_add(5 + frame_len as u64);
+                ctrl.report(
+                    ProgressStage::Decrypting,
+                    consumed_wire_bytes.min(total_payload_bytes),
+                    total_payload_bytes,
+                );
             }
             FRAME_FLAG_FINAL => {
+                ctrl.check_cancelled()?;
+                ctrl.report(ProgressStage::Verifying, total_payload_bytes, total_payload_bytes);
                 if !(min_trailer_wire..=max_trailer_wire).contains(&frame_len) {
                     return Err(CryptError::Format(format!(
                         "Invalid STREAM final trailer length: {}",
@@ -811,7 +909,12 @@ pub(crate) fn decrypt_stream_to_sink<R: Read>(
                     )));
                 }
                 frame_buf.resize(frame_len, 0u8);
-                read_exact_or_format(reader, &mut frame_buf, "Truncated STREAM final trailer")?;
+                read_exact_or_format_with_cancel(
+                    reader,
+                    &mut frame_buf,
+                    "Truncated STREAM final trailer",
+                    ctrl,
+                )?;
 
                 // 强制验证末尾帧后严禁存在任何尾随字节
                 let mut trailing = [0u8; 1];
@@ -879,6 +982,28 @@ pub(crate) fn decrypt_stream_to_sink<R: Read>(
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn decrypt_stream_to_sink<R: Read>(
+    reader: &mut R,
+    keys: &StreamKeys,
+    nonce_prefix: &[u8; STREAM_NONCE_PREFIX_LEN],
+    header_hash: &[u8; 32],
+    expect_scfv3: bool,
+    sink: &mut DecryptSink,
+) -> Result<DecryptedStreamTrailer, CryptError> {
+    let mut ctrl = OperationControl::none();
+    decrypt_stream_to_sink_with_control(
+        reader,
+        keys,
+        nonce_prefix,
+        header_hash,
+        expect_scfv3,
+        0,
+        sink,
+        &mut ctrl,
+    )
 }
 
 #[cfg(test)]
@@ -1043,6 +1168,273 @@ mod tests {
         let entries_after: Vec<_> =
             std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
         assert_eq!(entries_after, vec![out_path]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)] // 多步骤流式进度、取消清理与重试回归复用单套 Argon2id 密钥夹具
+    fn stream_progress_reporting_cancellation_cleanup_and_prepared_retries() {
+        use crate::file_ops::{
+            encrypt_file_symmetric_with_control, encrypt_file_with_key_in_dir_with_control,
+            PreparedSymmetricDecrypt,
+        };
+        use crate::keystore::{generate_and_store_keys_in_dir, scan_keystore};
+        use crate::progress::{OperationControl, ProgressStage, ProgressUpdate};
+        use crate::workflow::{
+            encrypt_workflow_with_new_keys_opts_with_control, DecryptOptions, PreparedPubencDecrypt,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("yacrypt_stream_cancel_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ks = dir.join("ks");
+        let pw = "stream-cancel-pass-1234";
+        let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+        let src = dir.join("multi_chunk.bin");
+        let payload: Vec<u8> =
+            (0..(STREAM_CHUNK_PLAINTEXT_BYTES * 4 + 321)).map(|i| ((i * 19) % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+
+        // 1. Successful SCFv3 encrypt emits monotonic Encrypting progress + Committing
+        let pubenc = dir.join("ok.pubenc");
+        let mut enc_events = Vec::new();
+        {
+            let mut on_prog = |ev: ProgressUpdate| enc_events.push(ev);
+            let mut ctrl = OperationControl::new(None, Some(&mut on_prog));
+            encrypt_file_with_key_in_dir_with_control(
+                &src,
+                &keys.x25519_pub_path,
+                Some(&pubenc),
+                Some(&keys.signing_key),
+                false,
+                Some(&ks),
+                &mut ctrl,
+            )
+            .unwrap();
+        }
+        assert!(enc_events.iter().any(|e| e.stage == ProgressStage::Encrypting));
+        assert!(enc_events.iter().any(|e| e.stage == ProgressStage::Committing));
+        let enc_bytes: Vec<u64> = enc_events
+            .iter()
+            .filter(|e| e.stage == ProgressStage::Encrypting)
+            .map(|e| e.processed_bytes)
+            .collect();
+        assert!(enc_bytes.windows(2).all(|w| w[0] <= w[1]), "progress must be monotonic");
+        assert_eq!(enc_bytes.last().copied(), Some(payload.len() as u64));
+
+        // 2. Mid-stream cancel during encrypt (force=false removes partial file; force=true preserves pre-existing target!)
+        let partial_out = dir.join("partial_should_vanish.pubenc");
+        let cancel = AtomicBool::new(false);
+        let mut seen_chunks = 0usize;
+        {
+            let mut on_prog = |ev: ProgressUpdate| {
+                if ev.stage == ProgressStage::Encrypting && ev.processed_bytes > 0 {
+                    seen_chunks += 1;
+                    if seen_chunks >= 2 {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+            let err = encrypt_file_with_key_in_dir_with_control(
+                &src,
+                &keys.x25519_pub_path,
+                Some(&partial_out),
+                None,
+                false,
+                Some(&ks),
+                &mut ctrl,
+            )
+            .unwrap_err();
+            assert!(matches!(err, CryptError::Cancelled(_)), "expected Cancelled, got {:?}", err);
+        }
+        assert!(!partial_out.exists(), "cancelled new encrypt output must be deleted");
+
+        let precious = dir.join("precious_force_target.pubenc");
+        std::fs::write(&precious, b"DO_NOT_TRUNCATE_ON_CANCEL").unwrap();
+        cancel.store(false, Ordering::SeqCst);
+        seen_chunks = 0;
+        {
+            let mut on_prog = |ev: ProgressUpdate| {
+                if ev.stage == ProgressStage::Encrypting && ev.processed_bytes > 0 {
+                    seen_chunks += 1;
+                    if seen_chunks >= 2 {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+            let err = encrypt_file_with_key_in_dir_with_control(
+                &src,
+                &keys.x25519_pub_path,
+                Some(&precious),
+                None,
+                true,
+                Some(&ks),
+                &mut ctrl,
+            )
+            .unwrap_err();
+            assert!(matches!(err, CryptError::Cancelled(_)));
+        }
+        assert_eq!(
+            std::fs::read(&precious).unwrap(),
+            b"DO_NOT_TRUNCATE_ON_CANCEL",
+            "cancelled --force encrypt must preserve existing target atomically"
+        );
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".yacrypt_")),
+            "no leftover temp files allowed after encrypt cancel"
+        );
+
+        // 3. Mid-stream cancel during TempFile-mode SCFv3 decrypt cleans up .yacrypt_dec_* & preserves --force target
+        let dec_target = dir.join("dec_precious.bin");
+        std::fs::write(&dec_target, b"ORIGINAL_DEC_TARGET").unwrap();
+        let mut prepared_pub = PreparedPubencDecrypt::prepare(
+            &ks,
+            &pubenc,
+            &keys.x25519_enc_path,
+            DecryptOptions::default().with_output(Some(dec_target.clone())).with_force(true),
+        )
+        .unwrap();
+
+        // Retry test: wrong password fails PrivateKeyUnlockFailed, then mid-stream cancel cleans up temp file,
+        // then right password without cancel succeeds on the SAME PreparedPubencDecrypt handle!
+        {
+            let mut none_ctrl = OperationControl::none();
+            let bad_pw_err = prepared_pub
+                .execute_attempt_with_control("wrong-pw-1234", &mut none_ctrl)
+                .unwrap_err();
+            assert!(matches!(bad_pw_err, CryptError::PrivateKeyUnlockFailed(_)));
+        }
+        cancel.store(false, Ordering::SeqCst);
+        let mut dec_chunks = 0usize;
+        {
+            let mut on_prog = |ev: ProgressUpdate| {
+                if ev.stage == ProgressStage::Decrypting && ev.processed_bytes > 0 {
+                    dec_chunks += 1;
+                    if dec_chunks >= 2 {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+            let err = prepared_pub
+                .execute_attempt_with_threshold_and_control(pw, 512, &mut ctrl)
+                .unwrap_err();
+            assert!(matches!(err, CryptError::Cancelled(_)));
+        }
+        assert_eq!(std::fs::read(&dec_target).unwrap(), b"ORIGINAL_DEC_TARGET");
+        assert!(
+            std::fs::read_dir(&dir).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".yacrypt_dec_")),
+            "cancelled TempFile decrypt must remove .yacrypt_dec_* temp file"
+        );
+
+        let mut dec_stages = Vec::new();
+        {
+            let mut on_prog = |ev: ProgressUpdate| dec_stages.push(ev.stage);
+            let mut ctrl = OperationControl::new(None, Some(&mut on_prog));
+            let outcome = prepared_pub
+                .execute_attempt_with_threshold_and_control(pw, 512, &mut ctrl)
+                .unwrap();
+            assert_eq!(
+                outcome.verified_signer_fingerprint.as_deref(),
+                Some(keys.fingerprint.as_str())
+            );
+        }
+        assert_eq!(std::fs::read(&dec_target).unwrap(), payload);
+        assert!(dec_stages.contains(&ProgressStage::DerivingKey));
+        assert!(dec_stages.contains(&ProgressStage::Decrypting));
+        assert!(dec_stages.contains(&ProgressStage::Verifying));
+        assert!(dec_stages.contains(&ProgressStage::Committing));
+
+        // 4. SGPGv3 symmetric encrypt + retryable PreparedSymmetricDecrypt + TempFile cancel cleanup
+        let sym_enc = dir.join("ok.enc");
+        {
+            let mut none_ctrl = OperationControl::none();
+            encrypt_file_symmetric_with_control(&src, pw, Some(&sym_enc), false, &mut none_ctrl)
+                .unwrap();
+        }
+        let sym_dec_target = dir.join("sym_dec.bin");
+        std::fs::write(&sym_dec_target, b"KEEP_ME_SYM").unwrap();
+        let mut prepared_sym =
+            PreparedSymmetricDecrypt::prepare(&sym_enc, Some(&sym_dec_target), true).unwrap();
+        {
+            let mut none_ctrl = OperationControl::none();
+            let err = prepared_sym
+                .execute_attempt_with_control("wrong-sym-pass", &mut none_ctrl)
+                .unwrap_err();
+            assert!(matches!(err, CryptError::AuthenticationFailed(_)));
+        }
+        cancel.store(false, Ordering::SeqCst);
+        let mut sym_chunks = 0usize;
+        {
+            let mut on_prog = |ev: ProgressUpdate| {
+                if ev.stage == ProgressStage::Decrypting && ev.processed_bytes > 0 {
+                    sym_chunks += 1;
+                    if sym_chunks >= 2 {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+            let err = prepared_sym
+                .execute_attempt_with_threshold_and_control(pw, 512, &mut ctrl)
+                .unwrap_err();
+            assert!(matches!(err, CryptError::Cancelled(_)));
+        }
+        assert_eq!(std::fs::read(&sym_dec_target).unwrap(), b"KEEP_ME_SYM");
+        {
+            let mut none_ctrl = OperationControl::none();
+            prepared_sym
+                .execute_attempt_with_threshold_and_control(pw, 512, &mut none_ctrl)
+                .unwrap();
+        }
+        assert_eq!(std::fs::read(&sym_dec_target).unwrap(), payload);
+
+        // 5. Mid-stream cancel during new-keypair encrypt rolls back all 5 fresh key files & label
+        let before_ks_count = scan_keystore(&ks).unwrap().len();
+        let rollback_out = dir.join("rollback_cancel.pubenc");
+        cancel.store(false, Ordering::SeqCst);
+        let mut nk_chunks = 0usize;
+        {
+            let mut on_prog = |ev: ProgressUpdate| {
+                if ev.stage == ProgressStage::Encrypting && ev.processed_bytes > 0 {
+                    nk_chunks += 1;
+                    if nk_chunks >= 2 {
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let mut ctrl = OperationControl::new(Some(&cancel), Some(&mut on_prog));
+            let err = match encrypt_workflow_with_new_keys_opts_with_control(
+                &ks,
+                &src,
+                Some(pw),
+                Some(&rollback_out),
+                Some("rolled-back-on-cancel"),
+                false,
+                false,
+                &mut ctrl,
+            ) {
+                Ok(_) => panic!("expected new-keypair encrypt to cancel"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, CryptError::Cancelled(_)));
+        }
+        assert!(!rollback_out.exists());
+        assert_eq!(scan_keystore(&ks).unwrap().len(), before_ks_count);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
