@@ -62,3 +62,7 @@ finish 仅核对目标 ref 时也会接受脏工作区。路径保留原始分�
 - **去掉默认明文文件名与伴生指引**：默认输出路径改为同目录随机 `<16hex>.pubenc` / `<16hex>.enc`，不再默认生成 `<原文件名>.pubenc/.enc`；CLI 与 TUI 默认不再生成 `.decrypt.txt`（改为 `--instructions` 显式开启）。
 - **去掉密钥身份参数并默认强口令与强制验签**：移除 `gen-keypair` 的 `name`/`email` 位置参数（避免残留 Shell 历史或被写入元数据）；新建密钥备份默认自动生成高熵随机口令；CLI `.pubenc` 解密默认强制验签（需 `--allow-unsigned` 才豁免）。
 - **严禁低熵数据写入 AAD**：姓名、邮箱、文件名及其哈希均不得写入外层 AAD（防字典还原）。任何以“便利性”为由回调上述默认值的请求，Agent 必须先向用户警示保密降级风险并拒绝静默修改。
+
+## YC-011：macOS XNU PTY 必须在排空 master 前持有父进程 `FD_CLOEXEC` slave 句柄
+
+在 macOS（XNU `bsd/kern/tty_pts.c`）上，当短生命周期子进程向 PTY slave 写入错误文案后迅速退出并关闭最后一个 slave 文件描述符时，内核 `ptsclose()` -> `ttyclose()` -> `ttyflush()` 会直接清空 PTY 输出队列中尚未被父进程 `master.read()` 读取的字节，导致 `run_with_pty` 返回非零退出码但 `transcript` 为空（`v3.0.0` `check-macos` 在 `tests/cli_e2e.rs:1218` 命中，受控复现 50/50 必现）。在父进程保留一份带 `FD_CLOEXEC` 的 `dup(slave_fd)` 直至 `child.try_wait()` 返回退出且排空全部 `master` 字节后再释放，可将该竞态降至 0/50，且在 Linux 与 macOS 上一致生效。Seen：2026-12-30（一次）。

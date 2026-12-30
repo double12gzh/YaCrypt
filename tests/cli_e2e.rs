@@ -261,6 +261,20 @@ fn run_with_pty(
     };
     assert_eq!(rc, 0, "openpty failed");
 
+    // On macOS (XNU), closing the last slave fd triggers ttyclose() -> ttyflush(), which
+    // discards unread bytes in the PTY output queue when a short-lived child writes an
+    // error and exits before the parent calls master.read(). Keeping a parent-only
+    // FD_CLOEXEC dup of slave_fd open until after draining master prevents that race.
+    unsafe {
+        libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let slave_hold_fd = unsafe { libc::dup(slave_fd) };
+    assert!(slave_hold_fd >= 0, "dup(slave_fd) failed");
+    unsafe {
+        libc::fcntl(slave_hold_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let slave_hold = unsafe { fs::File::from_raw_fd(slave_hold_fd) };
+
     let slave_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
     let slave_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
     let slave_err = unsafe { fs::File::from_raw_fd(slave_fd) };
@@ -282,7 +296,7 @@ fn run_with_pty(
     }
 
     let mut child = cmd.spawn().unwrap();
-    drop(cmd); // closes slave fds in parent
+    drop(cmd); // closes inherited slave copies in parent; slave_hold keeps PTY queue alive
 
     let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
     // Set non-blocking read on master_fd
@@ -326,14 +340,17 @@ fn run_with_pty(
                     }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if let Ok(Some(_)) = child.try_wait() {
-                    // Drain any remaining bytes
-                    while let Ok(n) = master.read(&mut buf) {
-                        if n == 0 {
-                            break;
+                    // Drain any remaining bytes while slave_hold keeps the PTY output queue intact
+                    loop {
+                        match master.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => transcript.push_str(&String::from_utf8_lossy(&buf[..n])),
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
                         }
-                        transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
                     }
                     break;
                 }
@@ -342,6 +359,7 @@ fn run_with_pty(
             Err(_) => break,
         }
     }
+    drop(slave_hold);
 
     let status = child.wait().unwrap();
     (status.code().unwrap_or(-1), status.signal(), transcript)

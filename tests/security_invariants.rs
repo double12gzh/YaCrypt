@@ -438,6 +438,128 @@ fn invariant_ctx_commitment_stream_integrity_and_bech32m_cross_algorithm_guards(
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+fn run_cli_decrypt_pty(
+    bin: &str,
+    cli_work: &Path,
+    home: &Path,
+    args: &[&str],
+    pw: &str,
+) -> (std::process::ExitStatus, String) {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    let wait_for_pty_echo_disabled =
+        |fd: libc::c_int, child: &mut std::process::Child, deadline: std::time::Instant| loop {
+            let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+            if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } == 0 {
+                let termios = unsafe { termios.assume_init() };
+                if (termios.c_lflag & libc::ECHO) == 0 {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline || matches!(child.try_wait(), Ok(Some(_))) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed");
+    // Keep a parent-only FD_CLOEXEC dup of slave_fd open until after draining master so
+    // macOS XNU ttyclose()->ttyflush() cannot discard unread child stderr on fast exit.
+    unsafe {
+        libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let slave_hold_fd = unsafe { libc::dup(slave_fd) };
+    assert!(slave_hold_fd >= 0, "dup(slave_fd) failed");
+    unsafe {
+        libc::fcntl(slave_hold_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let slave_hold = unsafe { fs::File::from_raw_fd(slave_hold_fd) };
+
+    let slave_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+    let slave_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+    let slave_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(cli_work)
+        .env("HOME", home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args(args)
+        .stdin(slave_in)
+        .stdout(slave_out)
+        .stderr(slave_err);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+    unsafe {
+        let flags = libc::fcntl(master_fd, libc::F_GETFL);
+        libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let mut transcript = String::new();
+    let mut sent_pw = false;
+    let mut buf = [0u8; 1024];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("CLI decrypt PTY timed out; transcript:\n{}", transcript);
+        }
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if !sent_pw
+                    && transcript.contains("Enter private key password")
+                    && wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline)
+                {
+                    let _ = master.write_all(format!("{}\n", pw).as_bytes());
+                    let _ = master.flush();
+                    sent_pw = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Ok(Some(_)) = child.try_wait() {
+                    loop {
+                        match master.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => transcript.push_str(&String::from_utf8_lossy(&buf[..n])),
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => break,
+        }
+    }
+    drop(slave_hold);
+    (child.wait().unwrap(), transcript)
+}
+
 #[test]
 fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() {
     use std::{os::unix::fs::PermissionsExt, process::Command};
@@ -579,47 +701,11 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
     //    and preserve an existing --force output target on verification failure
     #[cfg(unix)]
     {
-        use std::io::{Read, Write};
-        use std::os::fd::{AsRawFd, FromRawFd};
-        use std::os::unix::process::CommandExt;
-
-        let wait_for_pty_echo_disabled =
-            |fd: libc::c_int, child: &mut std::process::Child, deadline: std::time::Instant| loop {
-                let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-                if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } == 0 {
-                    let termios = unsafe { termios.assume_init() };
-                    if (termios.c_lflag & libc::ECHO) == 0 {
-                        return true;
-                    }
-                }
-                if std::time::Instant::now() >= deadline || matches!(child.try_wait(), Ok(Some(_)))
-                {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            };
-
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(rc, 0, "openpty failed");
-        let slave_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
-        let slave_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
-        let slave_err = unsafe { fs::File::from_raw_fd(slave_fd) };
-
-        let mut cmd = Command::new(bin);
-        cmd.current_dir(&cli_work)
-            .env("HOME", &home)
-            .env_remove("YACRYPT_KEYSTORE")
-            .args([
+        let (status, transcript) = run_cli_decrypt_pty(
+            bin,
+            &cli_work,
+            &home,
+            &[
                 "--keystore-dir",
                 ks.to_str().unwrap(),
                 "decrypt",
@@ -629,63 +715,9 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
                 "--force",
                 "-o",
                 precious_target.to_str().unwrap(),
-            ])
-            .stdin(slave_in)
-            .stdout(slave_out)
-            .stderr(slave_err);
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().unwrap();
-        drop(cmd);
-        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
-        unsafe {
-            let flags = libc::fcntl(master_fd, libc::F_GETFL);
-            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-        let mut transcript = String::new();
-        let mut sent_pw = false;
-        let mut buf = [0u8; 1024];
-        let start = std::time::Instant::now();
-        let deadline = start + std::time::Duration::from_secs(20);
-        loop {
-            if std::time::Instant::now() > deadline {
-                let _ = child.kill();
-                panic!("CLI decrypt PTY timed out; transcript:\n{}", transcript);
-            }
-            match master.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if !sent_pw
-                        && transcript.contains("Enter private key password")
-                        && wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline)
-                    {
-                        let _ = master.write_all(format!("{}\n", pw).as_bytes());
-                        let _ = master.flush();
-                        sent_pw = true;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if let Ok(Some(_)) = child.try_wait() {
-                        while let Ok(n) = master.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        }
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                Err(_) => break,
-            }
-        }
-        let status = child.wait().unwrap();
+            ],
+            pw,
+        );
         assert!(
             !status.success(),
             "CLI decrypt must reject unsigned .pubenc by default! transcript:\n{}",
