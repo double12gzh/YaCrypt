@@ -55,17 +55,26 @@ impl TuiApp {
                     }
                 }
                 self.keyring = list;
+                let prev_fp_for_scroll = prev_selected_fp.clone();
                 if self.keyring.is_empty() {
                     self.selected_key_idx = 0;
+                    self.keyring_detail_scroll = 0;
                 } else if let Some(fp) = prev_selected_fp {
                     self.selected_key_idx = self
                         .keyring
                         .iter()
                         .position(|k| k.fingerprint == fp)
                         .unwrap_or_else(|| self.selected_key_idx.min(self.keyring.len() - 1));
+                    if self.keyring.get(self.selected_key_idx).map(|k| k.fingerprint.as_str())
+                        != prev_fp_for_scroll.as_deref()
+                    {
+                        self.keyring_detail_scroll = 0;
+                    }
                 } else if self.selected_key_idx >= self.keyring.len() {
                     self.selected_key_idx = self.keyring.len() - 1;
+                    self.keyring_detail_scroll = 0;
                 }
+                self.clamp_keyring_detail_scroll();
 
                 self.enc_key_choice = match prev_enc_choice {
                     PrevEncChoice::NewKeypair => 0,
@@ -102,19 +111,112 @@ impl TuiApp {
         }
     }
 
+    fn select_keyring_idx(&mut self, next_idx: usize) {
+        if next_idx != self.selected_key_idx {
+            self.selected_key_idx = next_idx;
+            self.keyring_detail_scroll = 0;
+        }
+    }
+
+    fn scroll_keyring_details(&mut self, delta: i32) {
+        let max_scroll = self.keyring_detail_max_scroll();
+        let cur = self.keyring_detail_scroll.min(max_scroll);
+        if delta < 0 {
+            self.keyring_detail_scroll = cur.saturating_sub(delta.unsigned_abs() as u16);
+        } else {
+            self.keyring_detail_scroll = cur.saturating_add(delta as u16).min(max_scroll);
+        }
+    }
+
+    fn assign_selected_key_for_decrypt(&mut self) {
+        let Some(entry) = self.keyring.get(self.selected_key_idx).cloned() else {
+            let msg = self.lang.pick(
+                "No keypair selected to set as decryption private key.",
+                "当前未选中任何密钥对，无法设为解密私钥。",
+            );
+            self.set_status(StatusKind::Warning, msg);
+            return;
+        };
+        if self.select_key_for_decryption(&entry.fingerprint) {
+            self.switch_tab(ActiveTab::Decrypt);
+            let msg = match self.lang {
+                UiLang::En => format!(
+                    "Selected key ({}) as decryption private key & switched to [3] Decrypt.",
+                    entry.display_name()
+                ),
+                UiLang::Zh => format!(
+                    "已将密钥 ({}) 设为解密私钥并切换到 [3] 解密与验签。",
+                    entry.display_name()
+                ),
+            };
+            self.set_status(StatusKind::Info, msg);
+        } else {
+            let msg = match self.lang {
+                UiLang::En => format!(
+                    "⚠️ Key ({}) has no local X25519 private key — press 's' to pin it as Expected Signer instead.",
+                    entry.display_name()
+                ),
+                UiLang::Zh => format!(
+                    "⚠️ 密钥 ({}) 无本机 X25519 解密私钥（仅为对端公钥）— 可按 's' 将其设为期望签名方。",
+                    entry.display_name()
+                ),
+            };
+            self.set_status(StatusKind::Warning, msg);
+        }
+    }
+
+    fn assign_selected_key_as_expected_signer(&mut self) {
+        let Some(entry) = self.keyring.get(self.selected_key_idx).cloned() else {
+            let msg = self.lang.pick(
+                "No keypair selected to set as Expected Signer.",
+                "当前未选中任何密钥对，无法设为期望签名方。",
+            );
+            self.set_status(StatusKind::Warning, msg);
+            return;
+        };
+        if self.select_key_for_expected_signer(&entry.fingerprint) {
+            self.switch_tab(ActiveTab::Decrypt);
+            let msg = match self.lang {
+                UiLang::En => format!(
+                    "Pinned ({}) as Expected Signer & switched to [3] Decrypt.",
+                    entry.display_name()
+                ),
+                UiLang::Zh => format!(
+                    "已将 ({}) 固定为期望签名方并切换到 [3] 解密与验签。",
+                    entry.display_name()
+                ),
+            };
+            self.set_status(StatusKind::Info, msg);
+        } else {
+            let msg = match self.lang {
+                UiLang::En => format!(
+                    "⚠️ Key ({}) is missing public_<FP>.asc and cannot verify Ed25519 signatures.",
+                    entry.display_name()
+                ),
+                UiLang::Zh => format!(
+                    "⚠️ 密钥 ({}) 缺少 public_<FP>.asc 验签公钥，无法设为期望签名方。",
+                    entry.display_name()
+                ),
+            };
+            self.set_status(StatusKind::Warning, msg);
+        }
+    }
+
     pub(super) fn handle_keyring_key(&mut self, key: KeyEvent) {
         let ch = plain_char(key);
         match key.code {
             KeyCode::Up if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                self.selected_key_idx = self.selected_key_idx.saturating_sub(1);
+                self.select_keyring_idx(self.selected_key_idx.saturating_sub(1));
             }
             KeyCode::Down
                 if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 if self.selected_key_idx + 1 < self.keyring.len() {
-                    self.selected_key_idx += 1;
+                    self.select_keyring_idx(self.selected_key_idx + 1);
                 }
             }
+            KeyCode::PageUp => self.scroll_keyring_details(-5),
+            KeyCode::PageDown => self.scroll_keyring_details(5),
             KeyCode::Enter => {
                 if let Some(entry) = self.keyring.get(self.selected_key_idx).cloned() {
                     if self.select_key_for_encryption(&entry.fingerprint) {
@@ -146,6 +248,7 @@ impl TuiApp {
                 } else {
                     self.clear_secret_buffers();
                     self.label_input_buf.clear();
+                    self.text_cursor_from_end = 0;
                     self.pending_encrypt_output = None;
                     self.modal_error = None;
                     self.modal = ModalState::NewKeypair {
@@ -157,13 +260,17 @@ impl TuiApp {
             }
             _ => match ch {
                 Some('k') => {
-                    self.selected_key_idx = self.selected_key_idx.saturating_sub(1);
+                    self.select_keyring_idx(self.selected_key_idx.saturating_sub(1));
                 }
                 Some('j') => {
                     if self.selected_key_idx + 1 < self.keyring.len() {
-                        self.selected_key_idx += 1;
+                        self.select_keyring_idx(self.selected_key_idx + 1);
                     }
                 }
+                Some('K') | Some('[') => self.scroll_keyring_details(-1),
+                Some('J') | Some(']') => self.scroll_keyring_details(1),
+                Some('d') => self.assign_selected_key_for_decrypt(),
+                Some('s') => self.assign_selected_key_as_expected_signer(),
                 Some('r') => {
                     self.refresh_keyring();
                     let msg = match self.lang {
@@ -179,6 +286,7 @@ impl TuiApp {
                 Some('n') => {
                     self.clear_secret_buffers();
                     self.label_input_buf.clear();
+                    self.text_cursor_from_end = 0;
                     self.pending_encrypt_output = None;
                     self.modal_error = None;
                     self.modal = ModalState::NewKeypair {
@@ -198,6 +306,7 @@ impl TuiApp {
                 }
                 Some('i') => {
                     self.clear_secret_buffers();
+                    self.text_cursor_from_end = 0;
                     self.pending_browser_return_modal = None;
                     self.modal_error = None;
                     self.modal = ModalState::ImportKeyBundle {
@@ -210,6 +319,7 @@ impl TuiApp {
                 Some('l') => {
                     if let Some(entry) = self.keyring.get(self.selected_key_idx) {
                         self.label_input_buf = entry.label.clone().unwrap_or_default();
+                        self.text_cursor_from_end = 0;
                         self.modal_error = None;
                         self.modal = ModalState::SetKeyLabel {
                             fingerprint: entry.fingerprint.clone(),
@@ -389,6 +499,7 @@ impl TuiApp {
             return;
         }
         self.clear_secret_buffers();
+        self.text_cursor_from_end = 0;
         self.pending_browser_return_modal = None;
         self.modal_error = None;
         self.modal = ModalState::ExportKeyBundle {

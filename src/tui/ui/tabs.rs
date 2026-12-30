@@ -1,6 +1,9 @@
 //! 四大主标签页渲染（Keyring / Encrypt / Decrypt & Verify / Password Gen）
 
-use super::{file_browser_single_line, pad_display_width};
+use super::{
+    editable_text_spans, file_browser_single_line, format_bytes,
+    modals::wrapped_line_count_untrimmed, pad_display_width,
+};
 use crate::tui::app::TuiApp;
 use crate::tui::i18n::UiLang;
 use ratatui::{
@@ -10,9 +13,13 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
     Frame,
 };
+use std::path::Path;
 use yacrypt_core::{
+    constants::DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+    file_ops::preflight_validate_recipient_pubkey,
     keystore::KeyringEntry,
-    utils::sanitize_for_terminal,
+    pubkey::{decode_x25519_pubkey_str, is_inline_bech32_pubkey},
+    utils::{preflight_check_output_path, sanitize_for_terminal},
     workflow::{InspectedFile, PubencInfo, SgpgInfo},
 };
 
@@ -53,24 +60,26 @@ fn keyring_shortcut_footer_lines(lang: UiLang, inner_w: u16) -> Option<(Vec<Line
     if inner_w >= 32 {
         let lines = match lang {
             UiLang::En => vec![
-                Line::from(Span::styled("Enter:Use n:New y:Copy v:Verify", style)),
-                Line::from(Span::styled("e:Exp i:Imp l:Lbl p:Pw r:Ref", style)),
+                Line::from(Span::styled("Enter:Use d:Dec s:Sig n:New", style)),
+                Line::from(Span::styled("y:Copy v:Verify e:Exp i:Imp", style)),
+                Line::from(Span::styled("l:Lbl p:Pw r:Ref PgUp/Dn:Scr", style)),
             ],
             UiLang::Zh => vec![
-                Line::from(Span::styled("Enter:用 n:新建 y:复制 v:自检", style)),
-                Line::from(Span::styled("e:导出 i:导入 l:别名 p:改密 r:刷", style)),
+                Line::from(Span::styled("Enter:用 d:解密 s:签名方 n:新建", style)),
+                Line::from(Span::styled("y:复制 v:自检 e:导出 i:导入", style)),
+                Line::from(Span::styled("l:别名 p:改密 r:刷 J/K:滚详情", style)),
             ],
         };
-        Some((lines, 3))
+        Some((lines, 4))
     } else if inner_w >= 18 {
         let lines = match lang {
             UiLang::En => vec![
-                Line::from(Span::styled("Enter:Use n:New", style)),
+                Line::from(Span::styled("Enter:Use d/s n:New", style)),
                 Line::from(Span::styled("y:Copy v:Verify", style)),
                 Line::from(Span::styled("e:Exp i:Imp l/p/r", style)),
             ],
             UiLang::Zh => vec![
-                Line::from(Span::styled("Enter:用 n:新建", style)),
+                Line::from(Span::styled("Enter:用 d/s n:新建", style)),
                 Line::from(Span::styled("y:复制 v:自检", style)),
                 Line::from(Span::styled("e:导 i:入 l/p/r", style)),
             ],
@@ -454,18 +463,18 @@ fn build_full_keyring_details(
     lines
 }
 
-fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usize) {
-    let details_block = Block::default()
-        .borders(Borders::ALL)
-        .title(app.lang.pick(" Keypair Details & File Roles ", " 密钥详情与文件说明 "));
-    let inner = details_block.inner(area);
-    let compact = inner.height < 26 || inner.width < 76;
-
-    let detail_lines = if let Some(entry) = app.keyring.get(sel_idx) {
+fn build_keyring_detail_lines(
+    app: &TuiApp,
+    sel_idx: usize,
+    inner_w: u16,
+    inner_h: u16,
+) -> Vec<Line<'static>> {
+    let compact = inner_h < 26 || inner_w < 76;
+    if let Some(entry) = app.keyring.get(sel_idx) {
         if compact {
-            build_compact_keyring_details(app, entry, usize::from(inner.width))
+            build_compact_keyring_details(app, entry, usize::from(inner_w))
         } else {
-            build_full_keyring_details(app, entry, usize::from(inner.width))
+            build_full_keyring_details(app, entry, usize::from(inner_w))
         }
     } else {
         vec![
@@ -485,44 +494,111 @@ fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: 
                 sanitize_for_terminal(&app.keystore_dir.display().to_string())
             )),
         ]
+    }
+}
+
+fn keyring_detail_max_scroll_for_inner(lines: &[Line<'_>], inner: Rect) -> u16 {
+    if inner.width == 0 || inner.height == 0 {
+        return 0;
+    }
+    let visual_lines: usize =
+        lines.iter().map(|l| wrapped_line_count_untrimmed(l, inner.width)).sum();
+    visual_lines.saturating_sub(usize::from(inner.height)).min(u16::MAX as usize) as u16
+}
+
+/// 基于当前真实视口尺寸计算 `[1] Keyring` 右栏详情的精确最大滚动行偏移（与渲染路径共用同一折行模型）
+pub(crate) fn keyring_detail_max_scroll(app: &TuiApp, viewport_w: u16, viewport_h: u16) -> u16 {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(12), Constraint::Length(3)])
+        .split(Rect::new(0, 0, viewport_w, viewport_h));
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
+        .split(chunks[1]);
+    let inner = Block::default().borders(Borders::ALL).inner(cols[1]);
+    let sel_idx = app.selected_key_idx.min(app.keyring.len().saturating_sub(1));
+    let lines = build_keyring_detail_lines(app, sel_idx, inner.width, inner.height);
+    keyring_detail_max_scroll_for_inner(&lines, inner)
+}
+
+fn render_keyring_details(frame: &mut Frame, app: &TuiApp, area: Rect, sel_idx: usize) {
+    let inner = Block::default().borders(Borders::ALL).inner(area);
+    let detail_lines = build_keyring_detail_lines(app, sel_idx, inner.width, inner.height);
+    let max_scroll = keyring_detail_max_scroll_for_inner(&detail_lines, inner);
+    let clamped_scroll = app.keyring_detail_scroll.min(max_scroll);
+
+    let title = if max_scroll > 0 {
+        match app.lang {
+            UiLang::En => {
+                format!(" Keypair Details ({}/{} · PgUp/Dn) ", clamped_scroll, max_scroll)
+            }
+            UiLang::Zh => {
+                format!(" 密钥详情 ({}/{} · PgUp/Dn/J/K) ", clamped_scroll, max_scroll)
+            }
+        }
+    } else {
+        app.lang.pick(" Keypair Details & File Roles ", " 密钥详情与文件说明 ").to_string()
     };
 
-    let details = Paragraph::new(detail_lines).block(details_block).wrap(Wrap { trim: false });
+    let details = Paragraph::new(detail_lines)
+        .block(Block::default().borders(Borders::ALL).title(title))
+        .wrap(Wrap { trim: false })
+        .scroll((clamped_scroll, 0));
     frame.render_widget(details, area);
 }
 
-fn encrypt_recipient_label(app: &TuiApp, ext_idx: usize) -> String {
+fn encrypt_recipient_label(app: &TuiApp, ext_idx: usize, compact: bool) -> String {
     let recipients = app.recipient_keyring_entries();
     if app.enc_key_choice == 0 {
-        app.lang
-            .pick(
-                "<✨ Generate Fresh Ed25519 + X25519 Keypair>",
-                "<✨ 新建 Ed25519 + X25519 密钥对>",
-            )
-            .to_string()
+        if compact {
+            app.lang.pick("<✨ Fresh Keypair>", "<✨ 新建密钥对>").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "<✨ Generate Fresh Ed25519 + X25519 Keypair>",
+                    "<✨ 新建 Ed25519 + X25519 密钥对>",
+                )
+                .to_string()
+        }
     } else if app.enc_key_choice == 1 {
-        app.lang
-            .pick(
-                "<🔐 Symmetric Password Only (.enc / SGPGv3)>",
-                "<🔐 纯口令对称加密 (.enc / SGPGv3，流式跨机单文件)>",
-            )
-            .to_string()
+        if compact {
+            app.lang.pick("<🔐 Symmetric (.enc)>", "<🔐 纯口令对称 (.enc)>").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "<🔐 Symmetric Password Only (.enc / SGPGv3)>",
+                    "<🔐 纯口令对称加密 (.enc / SGPGv3，流式跨机单文件)>",
+                )
+                .to_string()
+        }
     } else if app.enc_key_choice >= 2 && app.enc_key_choice < ext_idx {
         if let Some(k) = recipients.get(app.enc_key_choice - 2) {
-            let tag = if k.x25519_enc_path.is_some() {
-                app.lang.pick("Own Key", "本机自有")
+            if compact {
+                let tag = if k.x25519_enc_path.is_some() {
+                    app.lang.pick("Own", "自有")
+                } else {
+                    app.lang.pick("Peer", "对端")
+                };
+                format!("🔑 {} ({})", sanitize_for_terminal(&k.display_name()), tag)
             } else {
-                app.lang.pick("Peer Key", "对端公钥")
-            };
-            format!(
-                "🔑 {} ({}): {}",
-                sanitize_for_terminal(&k.display_name()),
-                tag,
-                &k.fingerprint[..12]
-            )
+                let tag = if k.x25519_enc_path.is_some() {
+                    app.lang.pick("Own Key", "本机自有")
+                } else {
+                    app.lang.pick("Peer Key", "对端公钥")
+                };
+                format!(
+                    "🔑 {} ({}): {}",
+                    sanitize_for_terminal(&k.display_name()),
+                    tag,
+                    &k.fingerprint[..12]
+                )
+            }
         } else {
             app.lang.pick("<None>", "<无>").to_string()
         }
+    } else if compact {
+        app.lang.pick("<📄 External .asc/ycxpub1>", "<📄 外部 .asc/ycxpub1>").to_string()
     } else {
         app.lang
             .pick(
@@ -533,67 +609,98 @@ fn encrypt_recipient_label(app: &TuiApp, ext_idx: usize) -> String {
     }
 }
 
-fn encrypt_ext_key_value(app: &TuiApp, ext_idx: usize) -> String {
+fn encrypt_ext_key_value(app: &TuiApp, ext_idx: usize, compact: bool) -> String {
+    if app.enc_key_choice == 1 {
+        return app.lang.pick("<N/A — Symmetric mode>", "<不适用 — 纯口令对称模式>").to_string();
+    }
     if app.enc_key_choice == ext_idx {
         if app.enc_external_pub_path.is_empty() {
-            app.lang
-                .pick(
-                    "<Enter to type ycxpub1... / path, or press 'f' / Ctrl+O to browse .asc>",
-                    "<按 Enter 粘贴 ycxpub1... 或路径，或按 'f' / Ctrl+O 浏览 .asc>",
-                )
-                .to_string()
+            if compact {
+                app.lang
+                    .pick("<Enter: ycxpub1 / 'f': .asc>", "<Enter:ycxpub1 / f:.asc>")
+                    .to_string()
+            } else {
+                app.lang
+                    .pick(
+                        "<Enter to type ycxpub1... / path, or press 'f' / Ctrl+O to browse .asc>",
+                        "<按 Enter 粘贴 ycxpub1... 或路径，或按 'f' / Ctrl+O 浏览 .asc>",
+                    )
+                    .to_string()
+            }
         } else {
             sanitize_for_terminal(&app.enc_external_pub_path)
         }
     } else if app.enc_external_pub_path.is_empty() {
-        app.lang
-            .pick(
-                "<N/A — press Enter or 'f' here for ycxpub1... or external .asc file>",
-                "<当前未启用 — 在此按 Enter 或 'f' 可切换为 ycxpub1... 或外部 .asc 文件>",
-            )
-            .to_string()
+        if compact {
+            app.lang.pick("<Enter/'f': ycxpub1/.asc>", "<Enter/f: 粘贴或选.asc>").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "<N/A — press Enter or 'f' here for ycxpub1... or external .asc file>",
+                    "<当前未启用 — 在此按 Enter 或 'f' 可切换为 ycxpub1... 或外部 .asc 文件>",
+                )
+                .to_string()
+        }
     } else {
         let safe_ext = sanitize_for_terminal(&app.enc_external_pub_path);
-        match app.lang {
-            UiLang::En => {
+        match (compact, app.lang) {
+            (true, UiLang::En) => format!("{} (inactive)", safe_ext),
+            (true, UiLang::Zh) => format!("{} (未生效)", safe_ext),
+            (false, UiLang::En) => {
                 format!("{} (inactive — select External mode above)", safe_ext)
             }
-            UiLang::Zh => {
+            (false, UiLang::Zh) => {
                 format!("{} (未生效 — 需在上方选择外部公钥模式)", safe_ext)
             }
         }
     }
 }
 
-fn encrypt_sig_desc(app: &TuiApp) -> String {
+fn encrypt_sig_desc(app: &TuiApp, compact: bool) -> String {
     let own_signers = app.own_signing_keys();
     if app.enc_key_choice == 1 {
-        app.lang
-            .pick(
-                "N/A (Symmetric Argon2id + XChaCha20-Poly1305 AEAD)",
-                "不适用（纯口令对称加密 Argon2id + XChaCha20-Poly1305）",
-            )
-            .to_string()
+        if compact {
+            app.lang.pick("N/A (Symmetric)", "不适用（对称模式）").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "N/A (Symmetric Argon2id + XChaCha20-Poly1305 AEAD)",
+                    "不适用（纯口令对称加密 Argon2id + XChaCha20-Poly1305）",
+                )
+                .to_string()
+        }
     } else if app.enc_key_choice == 0 {
-        app.lang
-            .pick(
-                "[x] Auto (Sign with newly generated Ed25519 key)",
-                "[x] 自动签名（使用本次新生成的 Ed25519 私钥）",
-            )
-            .to_string()
+        if compact {
+            app.lang.pick("[x] Auto (new key)", "[x] 自动 (新密钥)").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "[x] Auto (Sign with newly generated Ed25519 key)",
+                    "[x] 自动签名（使用本次新生成的 Ed25519 私钥）",
+                )
+                .to_string()
+        }
     } else if !app.enc_sign_file {
-        app.lang
-            .pick(
-                "[ ] Unsigned (X25519 AEAD only — ←/→ or Space to sign)",
-                "[ ] 不签名（仅 X25519 AEAD 加密 — ←/→ 或空格开启签名）",
-            )
-            .to_string()
+        if compact {
+            app.lang.pick("[ ] Unsigned (Space)", "[ ] 不签名 (空格)").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "[ ] Unsigned (X25519 AEAD only — ←/→ or Space to sign)",
+                    "[ ] 不签名（仅 X25519 AEAD 加密 — ←/→ 或空格开启签名）",
+                )
+                .to_string()
+        }
     } else if let Some(sk) = own_signers.get(app.enc_sign_key_idx) {
         let safe_disp = sanitize_for_terminal(&sk.display_name());
-        match app.lang {
-            UiLang::En => format!("[x] Sign with Own Key: {}", safe_disp),
-            UiLang::Zh => format!("[x] 使用本机私钥签名: {}", safe_disp),
+        match (compact, app.lang) {
+            (true, UiLang::En) => format!("[x] {}", safe_disp),
+            (true, UiLang::Zh) => format!("[x] {}", safe_disp),
+            (false, UiLang::En) => format!("[x] Sign with Own Key: {}", safe_disp),
+            (false, UiLang::Zh) => format!("[x] 使用本机私钥签名: {}", safe_disp),
         }
+    } else if compact {
+        app.lang.pick("⚠️ No own sign key", "⚠️ 无本机签名私钥").to_string()
     } else {
         app.lang
             .pick(
@@ -604,16 +711,22 @@ fn encrypt_sig_desc(app: &TuiApp) -> String {
     }
 }
 
-fn encrypt_instr_desc(app: &TuiApp) -> String {
+fn encrypt_instr_desc(app: &TuiApp, compact: bool) -> String {
     if app.enc_key_choice == 1 {
-        app.lang.pick("N/A (Symmetric mode)", "不适用（纯口令对称模式）").to_string()
+        app.lang.pick("N/A (Symmetric mode)", "不适用（对称模式）").to_string()
     } else if app.enc_no_instructions {
-        app.lang
-            .pick(
-                "[x] Skip .decrypt.txt (default, privacy-safe)",
-                "[x] 跳过伴随指引 .decrypt.txt（默认防泄密）",
-            )
-            .to_string()
+        if compact {
+            app.lang.pick("[x] Skip .decrypt.txt", "[x] 跳过 .decrypt.txt").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "[x] Skip .decrypt.txt (default, privacy-safe)",
+                    "[x] 跳过伴随指引 .decrypt.txt（默认防泄密）",
+                )
+                .to_string()
+        }
+    } else if compact {
+        app.lang.pick("[ ] Write .decrypt.txt", "[ ] 写入 .decrypt.txt").to_string()
     } else {
         app.lang
             .pick(
@@ -624,72 +737,159 @@ fn encrypt_instr_desc(app: &TuiApp) -> String {
     }
 }
 
-pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
-    let ext_idx = app.external_recipient_choice_idx();
-    let recipient_label = encrypt_recipient_label(app, ext_idx);
-    let ext_key_value = encrypt_ext_key_value(app, ext_idx);
-    let sig_desc = encrypt_sig_desc(app);
-    let instr_desc = encrypt_instr_desc(app);
+fn compute_focused_scroll(lines: &[Line<'_>], focused_line_idx: usize, inner: Rect) -> u16 {
+    if inner.width == 0 || inner.height == 0 || focused_line_idx >= lines.len() {
+        return 0;
+    }
+    let inner_h = usize::from(inner.height);
+    let mut focus_top = 0usize;
+    for line in &lines[..focused_line_idx] {
+        focus_top += wrapped_line_count_untrimmed(line, inner.width);
+    }
+    let focus_h = wrapped_line_count_untrimmed(&lines[focused_line_idx], inner.width);
+    let focus_bottom = focus_top + focus_h;
+    if focus_bottom <= inner_h {
+        0
+    } else {
+        focus_bottom.saturating_sub(inner_h).min(focus_top).min(u16::MAX as usize) as u16
+    }
+}
 
-    let field_line = |idx: usize, label: &str, value: String| -> Line {
+#[allow(clippy::too_many_arguments)]
+fn build_form_field_line(
+    active: bool,
+    editing: bool,
+    dimmed_na: bool,
+    warn_override: bool,
+    label: &str,
+    label_width: usize,
+    raw_value: &str,
+    display_value: String,
+    cursor_from_end: usize,
+) -> Line<'static> {
+    let marker = if editing {
+        "✎ "
+    } else if active {
+        "▶ "
+    } else {
+        "  "
+    };
+    let style = if editing {
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+    } else if active {
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else if warn_override {
+        Style::default().fg(Color::Yellow)
+    } else if dimmed_na {
+        Style::default().fg(Color::DarkGray)
+    } else {
+        Style::default()
+    };
+    let prefix = format!("{}{} ", marker, pad_display_width(label, label_width));
+    if editing {
+        let mut spans = vec![Span::styled(prefix, style)];
+        spans.extend(editable_text_spans(raw_value, cursor_from_end, style));
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(format!("{}{}", prefix, display_value), style))
+    }
+}
+
+pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
+
+    render_encrypt_form(frame, app, cols[0]);
+    render_encrypt_preflight(frame, app, cols[1]);
+}
+
+fn render_encrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let compact = area.width < 56 || area.height < 19;
+    let label_width = if compact { 14 } else { 26 };
+    let ext_idx = app.external_recipient_choice_idx();
+    let recipient_label = encrypt_recipient_label(app, ext_idx, compact);
+    let ext_key_value = encrypt_ext_key_value(app, ext_idx, compact);
+    let sig_desc = encrypt_sig_desc(app, compact);
+    let instr_desc = encrypt_instr_desc(app, compact);
+
+    let field_line = |idx: usize, label: &str, raw: &str, value: String| -> Line<'static> {
         let active = app.enc_focus == idx;
         let editing = active && app.enc_editing && matches!(idx, 0 | 1 | 3);
-        let marker = if editing {
-            "✎ "
-        } else if active {
-            "▶ "
-        } else {
-            "  "
-        };
-        let style = if editing {
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
-        } else if active {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        Line::from(Span::styled(
-            format!("{}{} {}", marker, pad_display_width(label, 28), value),
-            style,
-        ))
+        build_form_field_line(
+            active,
+            editing,
+            app.is_encrypt_field_na(idx),
+            false,
+            label,
+            label_width,
+            raw,
+            value,
+            app.text_cursor_from_end,
+        )
     };
 
-    let lines = vec![
-        Line::from(app.lang.pick(
-            "↑/↓: Navigate | Enter: Edit/Toggle | 'f' / Ctrl+O: File Browser | Ctrl+U: Clear",
-            "↑/↓: 切换字段 | Enter: 编辑/切换 | 'f' / Ctrl+O: 浏览文件 | Ctrl+U: 清空 | ?: 说明",
-        )),
-        Line::from(""),
+    let mut lines = vec![Line::from(if compact {
+        app.lang.pick("↑/↓ Enter:Edit 'f':Browse Ctrl+U/W", "↑/↓ Enter:编辑 'f':浏览 Ctrl+U/W")
+    } else {
+        app.lang.pick(
+            "↑/↓: Move | Enter: Edit/Toggle | 'f'/Ctrl+O: Browse | Ctrl+U/W: Clear",
+            "↑/↓: 切换字段 | Enter: 编辑/切换 | 'f'/Ctrl+O: 浏览 | Ctrl+U/W: 清空",
+        )
+    })];
+    if !compact {
+        lines.push(Line::from(""));
+    }
+    let first_field_line = lines.len();
+    lines.extend([
         field_line(
             0,
-            app.lang.pick("1. Input File:", "1. 待加密文件:"),
+            if compact {
+                app.lang.pick("1. Input:", "1. 源文件:")
+            } else {
+                app.lang.pick("1. Input File:", "1. 待加密文件:")
+            },
+            &app.enc_input_path,
             if app.enc_input_path.is_empty() {
-                app.lang
-                    .pick(
-                        "<Enter to type, or press 'f' / Ctrl+O to browse files>",
-                        "<按 Enter 输入路径，或按 'f' / Ctrl+O 打开文件浏览器>",
-                    )
-                    .into()
+                if compact {
+                    app.lang.pick("<Enter or 'f' browse>", "<Enter输入 / f浏览>").into()
+                } else {
+                    app.lang
+                        .pick(
+                            "<Enter to type, or 'f'/Ctrl+O to browse>",
+                            "<按 Enter 输入路径，或 'f'/Ctrl+O 浏览>",
+                        )
+                        .into()
+                }
             } else {
                 sanitize_for_terminal(&app.enc_input_path)
             },
         ),
         field_line(
             1,
-            app.lang.pick("2. Output File (optional):", "2. 输出路径 (可选):"),
+            if compact {
+                app.lang.pick("2. Output:", "2. 输出(可选):")
+            } else {
+                app.lang.pick("2. Output File (opt):", "2. 输出路径 (可选):")
+            },
+            &app.enc_output_path,
             if app.enc_output_path.is_empty() {
                 if app.enc_key_choice == 1 {
-                    app.lang
-                        .pick(
-                            "<default: anonymous <random>.enc>",
-                            "<默认: 匿名随机名 <random>.enc>",
-                        )
-                        .into()
+                    if compact {
+                        app.lang.pick("<anon <rand>.enc>", "<匿名 <rand>.enc>").into()
+                    } else {
+                        app.lang
+                            .pick("<default: anonymous <random>.enc>", "<默认: 匿名 <random>.enc>")
+                            .into()
+                    }
+                } else if compact {
+                    app.lang.pick("<anon <rand>.pubenc>", "<匿名 <rand>.pubenc>").into()
                 } else {
                     app.lang
                         .pick(
                             "<default: anonymous <random>.pubenc>",
-                            "<默认: 匿名随机名 <random>.pubenc>",
+                            "<默认: 匿名 <random>.pubenc>",
                         )
                         .into()
                 }
@@ -699,29 +899,56 @@ pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         ),
         field_line(
             2,
-            app.lang.pick("3. Recipient / Mode (←/→):", "3. 接收方 / 模式 (←/→):"),
+            if compact {
+                app.lang.pick("3. Mode/Key:", "3. 接收/模式:")
+            } else {
+                app.lang.pick("3. Recipient / Mode:", "3. 接收方 / 模式:")
+            },
+            "",
             recipient_label,
         ),
         field_line(
             3,
-            app.lang.pick("4. External PubKey (.asc):", "4. 外部公钥 (.asc):"),
+            if compact {
+                app.lang.pick("4. Ext Key:", "4. 外部公钥:")
+            } else {
+                app.lang.pick("4. External PubKey:", "4. 外部公钥 (.asc):")
+            },
+            &app.enc_external_pub_path,
             ext_key_value,
         ),
         field_line(
             4,
-            app.lang.pick("5. Signing Key (←/→/Space):", "5. 签名私钥 (←/→/空格):"),
+            if compact {
+                app.lang.pick("5. Sign Key:", "5. 签名私钥:")
+            } else {
+                app.lang.pick("5. Signing Key:", "5. 签名私钥:")
+            },
+            "",
             sig_desc,
         ),
         field_line(
             5,
-            app.lang.pick("6. Companion .decrypt.txt:", "6. 伴随解密指引文件:"),
+            if compact {
+                app.lang.pick("6. Note:", "6. 伴随指引:")
+            } else {
+                app.lang.pick("6. Companion Note:", "6. 伴随指引文件:")
+            },
+            "",
             instr_desc,
         ),
         field_line(
             6,
-            app.lang.pick("7. Overwrite (--force):", "7. 覆盖已有输出 (--force):"),
+            if compact {
+                app.lang.pick("7. Overwrite:", "7. 覆盖输出:")
+            } else {
+                app.lang.pick("7. Overwrite (--force):", "7. 覆盖输出 (--force):")
+            },
+            "",
             if app.enc_force {
                 app.lang.pick("[x] Yes", "[x] 允许覆盖").into()
+            } else if compact {
+                app.lang.pick("[ ] No (safe)", "[ ] 否 (安全)").into()
             } else {
                 app.lang.pick("[ ] No (Safe create_new)", "[ ] 否（安全禁止覆盖）").into()
             },
@@ -730,17 +957,453 @@ pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
         field_line(
             7,
             app.lang.pick("Action:", "执行操作:"),
-            app.lang
-                .pick("[ 🚀 Execute Encryption (Press Enter) ]", "[ 🚀 开始加密 (按 Enter 执行) ]")
-                .into(),
+            "",
+            if compact {
+                app.lang.pick("[ 🚀 Execute Encryption ]", "[ 🚀 开始加密 (Enter) ]").into()
+            } else {
+                app.lang
+                    .pick("[ 🚀 Execute Encryption (Enter) ]", "[ 🚀 开始加密 (按 Enter 执行) ]")
+                    .into()
+            },
         ),
-    ];
+    ]);
+
+    let block = Block::default().borders(Borders::ALL).title(
+        app.lang
+            .pick(" File Encryption (SCFv3 / SGPGv3) ", " 文件加密（非对称 .pubenc / 对称 .enc） "),
+    );
+    let inner = block.inner(area);
+    let focused_line_idx =
+        if app.enc_focus == 7 { first_field_line + 8 } else { first_field_line + app.enc_focus };
+    let scroll_y = compute_focused_scroll(&lines, focused_line_idx, inner);
+    let panel = Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((scroll_y, 0));
+    frame.render_widget(panel, area);
+}
+
+fn push_encrypt_input_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, compact: bool) {
+    let trimmed = app.enc_input_path.trim();
+    if trimmed.is_empty() {
+        lines.push(Line::from(Span::styled(
+            if compact {
+                app.lang.pick("  • Input:   <none>", "  • 源文件:  <未填写>")
+            } else {
+                app.lang.pick(
+                    "  • Input File:  <none — select or type a file>",
+                    "  • 源文件状态:  <未填写 — 请选择或输入文件路径>",
+                )
+            },
+            Style::default().fg(Color::DarkGray),
+        )));
+        return;
+    }
+
+    let path = Path::new(trimmed);
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            if app.enc_editing && app.enc_focus == 0 {
+                lines.push(Line::from(Span::styled(
+                    app.lang.pick(
+                        "  • Input:   … directory (type file or Tab)",
+                        "  • 源文件:  … 目录前缀（继续输入或 Tab）",
+                    ),
+                    Style::default().fg(Color::Gray),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    if compact {
+                        app.lang.pick("  • Input:   ❌ Directory", "  • 源文件:  ❌ 目标是目录")
+                    } else {
+                        app.lang.pick(
+                            "  • Input File:  ❌ Directory (single files only)",
+                            "  • 源文件状态:  ❌ 目标是目录（当前仅支持单文件）",
+                        )
+                    },
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    app.lang.pick(
+                        "    Hint: `tar -cf archive.tar <dir>`",
+                        "    建议：tar -cf archive.tar <目录>",
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+        }
+        Ok(meta) if meta.file_type().is_file() => {
+            let len = meta.len();
+            let stream_note = if len > DECRYPT_IN_MEMORY_THRESHOLD_BYTES {
+                app.lang.pick(" · STREAM", " · 流式")
+            } else {
+                ""
+            };
+            let lbl = if compact {
+                app.lang.pick("Input:  ", "源文件: ")
+            } else {
+                app.lang.pick("Input File: ", "源文件状态: ")
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  • {} ✅ {} ({} B){}", lbl, format_bytes(len), len, stream_note),
+                Style::default().fg(Color::Green),
+            )));
+        }
+        Ok(_) => {
+            lines.push(Line::from(Span::styled(
+                app.lang.pick(
+                    "  • Input File:  ❌ Non-regular file (FIFO/device)",
+                    "  • 源文件状态:  ❌ 非普通文件（FIFO/设备节点）",
+                ),
+                Style::default().fg(Color::Red),
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if app.enc_editing && app.enc_focus == 0 {
+                lines.push(Line::from(Span::styled(
+                    app.lang.pick(
+                        "  • Input:   … typing path (not found yet)",
+                        "  • 源文件:  … 正在输入路径（尚未匹配）",
+                    ),
+                    Style::default().fg(Color::Gray),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    app.lang.pick(
+                        "  • Input File:  ❌ File not found",
+                        "  • 源文件状态:  ❌ 文件不存在",
+                    ),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        }
+        Err(e) => {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  • {} ❌ {}",
+                    app.lang.pick("Input File: ", "源文件状态: "),
+                    sanitize_for_terminal(&e.to_string())
+                ),
+                Style::default().fg(Color::Red),
+            )));
+        }
+    }
+}
+
+fn push_encrypt_output_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, compact: bool) {
+    let out_trimmed = app.enc_output_path.trim();
+    if out_trimmed.is_empty() {
+        let ext = if app.enc_key_choice == 1 { ".enc" } else { ".pubenc" };
+        lines.push(Line::from(Span::styled(
+            match (compact, app.lang) {
+                (true, UiLang::En) => format!("  • Output:  ✅ Anon <16hex>{}", ext),
+                (true, UiLang::Zh) => format!("  • 输出:    ✅ 匿名 <16hex>{}", ext),
+                (false, UiLang::En) => {
+                    format!("  • Output:      ✅ Anonymous <16hex>{} (privacy default)", ext)
+                }
+                (false, UiLang::Zh) => {
+                    format!("  • 输出目标:    ✅ 匿名随机 <16hex>{}（默认防泄密）", ext)
+                }
+            },
+            Style::default().fg(Color::Green),
+        )));
+        return;
+    }
+
+    let in_trimmed = app.enc_input_path.trim();
+    let input_opt = (!in_trimmed.is_empty()).then(|| Path::new(in_trimmed));
+    let out_path = Path::new(out_trimmed);
+    match preflight_check_output_path(input_opt, out_path, false) {
+        Ok(()) => {
+            lines.push(Line::from(Span::styled(
+                if compact {
+                    app.lang.pick("  • Output:  ✅ Ready (0600)", "  • 输出:    ✅ 就绪 (0600)")
+                } else {
+                    app.lang.pick(
+                        "  • Output:      ✅ Ready (new file, 0600)",
+                        "  • 输出目标:    ✅ 就绪（新建 0600 文件）",
+                    )
+                },
+                Style::default().fg(Color::Green),
+            )));
+        }
+        Err(yacrypt_core::error::CryptError::Io(ref ioe))
+            if ioe.kind() == std::io::ErrorKind::AlreadyExists =>
+        {
+            if app.enc_force {
+                // 仍需校验 --force 下无同 inode 或多硬链接等硬冲突
+                match preflight_check_output_path(input_opt, out_path, true) {
+                    Ok(()) => lines.push(Line::from(Span::styled(
+                        if compact {
+                            app.lang.pick(
+                                "  • Output:  ⚠️ Exists (--force)",
+                                "  • 输出:    ⚠️ 已存在 (--force)",
+                            )
+                        } else {
+                            app.lang.pick(
+                                "  • Output:      ⚠️ Exists — will atomically overwrite (--force)",
+                                "  • 输出目标:    ⚠️ 文件已存在 — 将原子覆盖 (--force)",
+                            )
+                        },
+                        Style::default().fg(Color::Yellow),
+                    ))),
+                    Err(e) => lines.push(Line::from(Span::styled(
+                        format!(
+                            "  • {} ❌ {}",
+                            app.lang.pick("Output:     ", "输出目标:   "),
+                            sanitize_for_terminal(&e.to_string())
+                        ),
+                        Style::default().fg(Color::Red),
+                    ))),
+                }
+            } else {
+                lines.push(Line::from(Span::styled(
+                    if compact {
+                        app.lang.pick(
+                            "  • Output:  ⚠️ Already exists",
+                            "  • 输出:    ⚠️ 已存在（需覆盖/改名）",
+                        )
+                    } else {
+                        app.lang.pick(
+                            "  • Output:      ⚠️ Already exists (enable Overwrite or rename)",
+                            "  • 输出目标:    ⚠️ 输出文件已存在（请开启覆盖或改名）",
+                        )
+                    },
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                )));
+            }
+        }
+        Err(e) => {
+            if app.enc_editing && app.enc_focus == 1 {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  • {} … {}",
+                        app.lang.pick("Output:     ", "输出目标:   "),
+                        sanitize_for_terminal(&e.to_string())
+                    ),
+                    Style::default().fg(Color::Gray),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  • {} ❌ {}",
+                        app.lang.pick("Output:     ", "输出目标:   "),
+                        sanitize_for_terminal(&e.to_string())
+                    ),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        }
+    }
+}
+
+fn push_encrypt_recipient_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, compact: bool) {
+    let ext_idx = app.external_recipient_choice_idx();
+    if app.enc_key_choice == 0 {
+        lines.push(Line::from(Span::styled(
+            if compact {
+                app.lang.pick("  • Key:     ✨ Fresh keypair", "  • 密钥:    ✨ 新建密钥对")
+            } else {
+                app.lang.pick(
+                    "  • Recipient:   ✨ Fresh Ed25519 + X25519 keypair",
+                    "  • 接收方密钥:  ✨ 新建 Ed25519 + X25519 密钥对",
+                )
+            },
+            Style::default().fg(Color::Cyan),
+        )));
+    } else if app.enc_key_choice == 1 {
+        lines.push(Line::from(Span::styled(
+            if compact {
+                app.lang.pick("  • Key:     🔐 Password-only", "  • 密钥:    🔐 纯口令模式")
+            } else {
+                app.lang.pick(
+                    "  • Recipient:   🔐 Password-only (no keystore files needed)",
+                    "  • 接收方密钥:  🔐 纯口令模式（跨机无需私钥文件）",
+                )
+            },
+            Style::default().fg(Color::Cyan),
+        )));
+    } else if app.enc_key_choice >= 2 && app.enc_key_choice < ext_idx {
+        if let Some(entry) = app.recipient_keyring_entries().get(app.enc_key_choice - 2) {
+            let lbl = if compact {
+                app.lang.pick("Key:    ", "密钥:   ")
+            } else {
+                app.lang.pick("Recipient:  ", "接收方密钥: ")
+            };
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  • {} ✅ {} ({}…)",
+                    lbl,
+                    sanitize_for_terminal(&entry.display_name()),
+                    &entry.fingerprint[..12]
+                ),
+                Style::default().fg(Color::Green),
+            )));
+        }
+    } else {
+        let trimmed = app.enc_external_pub_path.trim();
+        if trimmed.is_empty() {
+            lines.push(Line::from(Span::styled(
+                if compact {
+                    app.lang
+                        .pick("  • ExtKey:  <ycxpub1.../.asc>", "  • 外部公钥:<ycxpub1.../.asc>")
+                } else {
+                    app.lang.pick(
+                        "  • External Key: <paste ycxpub1... or browse .asc>",
+                        "  • 外部公钥:    <请粘贴 ycxpub1... 或选择 .asc>",
+                    )
+                },
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else if is_inline_bech32_pubkey(trimmed) {
+            match decode_x25519_pubkey_str(trimmed) {
+                Ok(_) => lines.push(Line::from(Span::styled(
+                    if compact {
+                        app.lang.pick(
+                            "  • ExtKey:  ✅ Valid Bech32m X25519",
+                            "  • 外部公钥: ✅ Bech32m X25519 有效",
+                        )
+                    } else {
+                        app.lang.pick(
+                            "  • External Key: ✅ Valid Bech32m X25519 (checksum & curve OK)",
+                            "  • 外部公钥:    ✅ Bech32m X25519 校验和与曲线点有效",
+                        )
+                    },
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                ))),
+                Err(e) => lines.push(Line::from(Span::styled(
+                    format!(
+                        "  • {} ❌ {}",
+                        app.lang.pick("External Key:", "外部公钥:   "),
+                        sanitize_for_terminal(&e.to_string())
+                    ),
+                    Style::default().fg(Color::Red),
+                ))),
+            }
+        } else if app.enc_editing && app.enc_focus == 3 && !Path::new(trimmed).is_file() {
+            lines.push(Line::from(Span::styled(
+                app.lang.pick(
+                    "  • ExtKey:  … typing ycxpub1... or .asc path",
+                    "  • 外部公钥: … 正在输入 ycxpub1... 或 .asc 路径",
+                ),
+                Style::default().fg(Color::Gray),
+            )));
+        } else {
+            match preflight_validate_recipient_pubkey(Path::new(trimmed), Some(&app.keystore_dir)) {
+                Ok(_) => lines.push(Line::from(Span::styled(
+                    if compact {
+                        app.lang.pick(
+                            "  • ExtKey:  ✅ Valid X25519 file",
+                            "  • 外部公钥: ✅ 有效 X25519 公钥文件",
+                        )
+                    } else {
+                        app.lang.pick(
+                            "  • External Key: ✅ Valid X25519 public key file",
+                            "  • 外部公钥:    ✅ 有效的 X25519 加密公钥文件",
+                        )
+                    },
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                ))),
+                Err(e) => lines.push(Line::from(Span::styled(
+                    format!(
+                        "  • {} ❌ {}",
+                        app.lang.pick("External Key:", "外部公钥:   "),
+                        sanitize_for_terminal(&e.to_string())
+                    ),
+                    Style::default().fg(Color::Red),
+                ))),
+            }
+        }
+    }
+}
+
+fn render_encrypt_preflight(frame: &mut Frame, app: &TuiApp, area: Rect) {
+    let compact = area.width < 46 || area.height < 19;
+    let mut lines = vec![Line::from(Span::styled(
+        app.lang.pick("Live Encryption Preflight:", "实时加密预检与协议校验:"),
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    ))];
+
+    if app.enc_key_choice == 1 {
+        lines.push(Line::from(if compact {
+            app.lang.pick("  • Protocol: SGPGv3 (STREAM+CTX)", "  • 协议:    SGPGv3 (STREAM+CTX)")
+        } else {
+            app.lang.pick(
+                "  • Protocol:    SGPGv3 (Argon2id 64 MiB · STREAM + CTX)",
+                "  • 容器协议:    SGPGv3 (Argon2id 64 MiB · STREAM + CTX)",
+            )
+        }));
+        lines.push(Line::from(if compact {
+            app.lang.pick("  • Padding:  Random + Padme", "  • 填充:    随机 + Padme 混淆")
+        } else {
+            app.lang.pick(
+                "  • Padding:     Enabled (Random + Padme length-hiding)",
+                "  • 长度混淆:    已开启（随机扰动 + Padme 隐藏精确体积）",
+            )
+        }));
+    } else {
+        lines.push(Line::from(if compact {
+            app.lang.pick("  • Protocol: SCFv3 (STREAM+CTX)", "  • 协议:    SCFv3 (STREAM+CTX)")
+        } else {
+            app.lang.pick(
+                "  • Protocol:    SCFv3 (X25519 + XChaCha20 · STREAM + CTX)",
+                "  • 容器协议:    SCFv3 (X25519 + XChaCha20 · STREAM + CTX)",
+            )
+        }));
+        lines.push(Line::from(if compact {
+            app.lang.pick("  • Padding:  Random + Padme", "  • 填充:    随机 + Padme 混淆")
+        } else {
+            app.lang.pick(
+                "  • Padding:     Enabled (Random + Padme length-hiding)",
+                "  • 长度混淆:    已开启（随机扰动 + Padme 隐藏精确体积）",
+            )
+        }));
+        let sig_line = if app.enc_key_choice == 0 {
+            if compact {
+                app.lang.pick("  • Sign:     ✅ Auto Ed25519", "  • 签名:    ✅ 自动 Ed25519")
+            } else {
+                app.lang.pick(
+                    "  • Signature:   ✅ Auto Ed25519 (concealed inside AEAD)",
+                    "  • 数字签名:    ✅ 自动 Ed25519（内层加密隐藏指纹）",
+                )
+            }
+        } else if !app.enc_sign_file {
+            if compact {
+                app.lang.pick("  • Sign:     ⚠️ Unsigned", "  • 签名:    ⚠️ 无签名")
+            } else {
+                app.lang.pick(
+                    "  • Signature:   ⚠️ Unsigned (confidentiality only)",
+                    "  • 数字签名:    ⚠️ 无签名（仅保密加密）",
+                )
+            }
+        } else if app.own_signing_keys().get(app.enc_sign_key_idx).is_some() {
+            if compact {
+                app.lang.pick("  • Sign:     ✅ Ed25519 (AEAD)", "  • 签名:    ✅ Ed25519 (内层)")
+            } else {
+                app.lang.pick(
+                    "  • Signature:   ✅ Ed25519 enabled (concealed inside AEAD)",
+                    "  • 数字签名:    ✅ 已开启 Ed25519（内层加密隐藏指纹）",
+                )
+            }
+        } else if compact {
+            app.lang.pick("  • Sign:     ❌ No own sign key", "  • 签名:    ❌ 缺少签名私钥")
+        } else {
+            app.lang.pick(
+                "  • Signature:   ❌ No own Ed25519 signing key in keystore",
+                "  • 数字签名:    ❌ 本机密钥库缺少 Ed25519 签名私钥",
+            )
+        };
+        lines.push(Line::from(sig_line));
+    }
+
+    lines.push(Line::from(""));
+    push_encrypt_input_preflight(&mut lines, app, compact);
+    push_encrypt_output_preflight(&mut lines, app, compact);
+    push_encrypt_recipient_preflight(&mut lines, app, compact);
 
     let panel = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(app.lang.pick(
-            " File Encryption (Decoupled Recipient & Own Signing Key | Symmetric SGPGv3) ",
-            " 文件加密（非对称公钥 .pubenc 可分离签名 | 纯口令对称 .enc） ",
-        )))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(app.lang.pick(" Live Preflight & Key Check ", " 实时预检与公钥校验 ")),
+        )
         .wrap(Wrap { trim: false });
     frame.render_widget(panel, area);
 }
@@ -761,109 +1424,201 @@ pub(super) fn render_decrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     render_decrypt_inspector(frame, app, cols[1], has_explicit_signer);
 }
 
-fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file: bool) {
-    let own_dec_keys = app.own_decrypt_keys();
-
-    let key_label = if is_sym_file {
-        app.lang.pick("<N/A — Symmetric (Password Only)>", "<不适用 — 纯口令对称文件>").to_string()
-    } else if let Some(k) = own_dec_keys.get(app.dec_key_idx) {
+fn decrypt_key_label(app: &TuiApp, is_sym_file: bool, compact: bool) -> String {
+    if is_sym_file {
+        if compact {
+            app.lang.pick("<N/A — Symmetric>", "<不适用 — 对称文件>").to_string()
+        } else {
+            app.lang
+                .pick("<N/A — Symmetric (Password Only)>", "<不适用 — 纯口令对称文件>")
+                .to_string()
+        }
+    } else if let Some(k) = app.own_decrypt_keys().get(app.dec_key_idx) {
         format!("🔑 {}", sanitize_for_terminal(&k.display_name()))
+    } else if compact {
+        app.lang.pick("<No X25519 PrivKey>", "<无 X25519 私钥>").to_string()
     } else {
         app.lang
             .pick("<No Own X25519 Private Key in keystore>", "<本机密钥库无 X25519 解密私钥>")
             .to_string()
-    };
+    }
+}
 
-    let signer_label = if !app.dec_signer_arg.trim().is_empty() {
+fn decrypt_signer_label(app: &TuiApp, is_sym_file: bool, compact: bool) -> String {
+    if !app.dec_signer_arg.trim().is_empty() {
         sanitize_for_terminal(&app.dec_signer_arg)
     } else if app.dec_signer_choice > 0 {
         if let Some(peer) = app.verifiable_signer_keys().get(app.dec_signer_choice - 1) {
-            format!(
-                "👤 {}: {}",
-                app.lang.pick("Keyring", "密钥环"),
-                sanitize_for_terminal(&peer.display_name())
-            )
+            if compact {
+                format!("👤 {}", sanitize_for_terminal(&peer.display_name()))
+            } else {
+                format!(
+                    "👤 {}: {}",
+                    app.lang.pick("Keyring", "密钥环"),
+                    sanitize_for_terminal(&peer.display_name())
+                )
+            }
+        } else if compact {
+            app.lang.pick("<Self: Key Owner>", "<自身：解密属主>").to_string()
         } else {
             app.lang.pick("<Self: Decryption Key Owner>", "<自身：与解密密钥同属主>").to_string()
         }
     } else if is_sym_file {
-        app.lang.pick("<N/A — Symmetric (Unsigned)>", "<不适用 — 纯口令对称（无签名）>").to_string()
+        if compact {
+            app.lang.pick("<N/A — Symmetric>", "<不适用 — 对称无签>").to_string()
+        } else {
+            app.lang
+                .pick("<N/A — Symmetric (Unsigned)>", "<不适用 — 纯口令对称（无签名）>")
+                .to_string()
+        }
+    } else if compact {
+        app.lang.pick("<Self: Key Owner>", "<自身：解密属主>").to_string()
     } else {
         app.lang.pick("<Self: Decryption Key Owner>", "<自身：与解密密钥同属主>").to_string()
-    };
+    }
+}
 
-    let require_sig_label = if is_sym_file {
-        app.lang.pick("<N/A — Symmetric (Unsigned)>", "<不适用 — 纯口令对称（无签名）>").to_string()
+fn decrypt_require_sig_label(app: &TuiApp, is_sym_file: bool, compact: bool) -> String {
+    if is_sym_file {
+        if compact {
+            app.lang.pick("<N/A — Symmetric>", "<不适用 — 对称无签>").to_string()
+        } else {
+            app.lang
+                .pick("<N/A — Symmetric (Unsigned)>", "<不适用 — 纯口令对称（无签名）>")
+                .to_string()
+        }
     } else if app.dec_require_sig {
-        app.lang.pick("[x] Yes", "[x] 是（必须验签）").to_string()
+        if compact {
+            app.lang.pick("[x] Yes", "[x] 是").to_string()
+        } else {
+            app.lang.pick("[x] Yes", "[x] 是（必须验签）").to_string()
+        }
+    } else if compact {
+        app.lang.pick("[ ] Optional", "[ ] 可选").to_string()
     } else {
         app.lang.pick("[ ] Optional", "[ ] 可选（允许无签名）").to_string()
-    };
+    }
+}
 
-    let field_line = |idx: usize, label: &str, value: String| -> Line {
+fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file: bool) {
+    let compact = area.width < 56 || area.height < 19;
+    let label_width = if compact { 14 } else { 26 };
+    let key_label = decrypt_key_label(app, is_sym_file, compact);
+    let signer_label = decrypt_signer_label(app, is_sym_file, compact);
+    let require_sig_label = decrypt_require_sig_label(app, is_sym_file, compact);
+
+    let has_explicit_signer = app.dec_signer_choice > 0 || !app.dec_signer_arg.trim().is_empty();
+    let field_line = |idx: usize, label: &str, raw: &str, value: String| -> Line<'static> {
         let active = app.dec_focus == idx;
         let editing = active && app.dec_editing && (idx == 0 || idx == 1 || idx == 3);
-        let marker = if editing {
-            "✎ "
-        } else if active {
-            "▶ "
-        } else {
-            "  "
-        };
-        let style = if editing {
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
-        } else if active {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        Line::from(Span::styled(
-            format!("{}{} {}", marker, pad_display_width(label, 26), value),
-            style,
-        ))
+        let warn_override = is_sym_file && idx == 3 && has_explicit_signer;
+        build_form_field_line(
+            active,
+            editing,
+            app.is_decrypt_field_na(idx),
+            warn_override,
+            label,
+            label_width,
+            raw,
+            value,
+            app.text_cursor_from_end,
+        )
     };
 
-    let form_lines = vec![
-        Line::from(app.lang.pick(
+    let mut form_lines = vec![Line::from(if compact {
+        app.lang.pick("↑/↓ ←/→:Key Enter:Edit 'f':Browse", "↑/↓ ←/→:切换 Enter:编辑 'f':浏览")
+    } else {
+        app.lang.pick(
             "↑/↓: Move | ←/→: Cycle Key/Signer | Enter: Edit/Run | 'f'/Ctrl+O: Browse",
             "↑/↓: 切换字段 | ←/→: 切换密钥/签名方 | Enter: 编辑/解密 | 'f'/Ctrl+O: 浏览",
-        )),
-        Line::from(""),
+        )
+    })];
+    if !compact {
+        form_lines.push(Line::from(""));
+    }
+    let first_field_line = form_lines.len();
+    form_lines.extend([
         field_line(
             0,
-            app.lang.pick("1. Encrypted File:", "1. 待解密文件:"),
+            if compact {
+                app.lang.pick("1. Enc File:", "1. 密文文件:")
+            } else {
+                app.lang.pick("1. Encrypted File:", "1. 待解密文件:")
+            },
+            &app.dec_input_path,
             if app.dec_input_path.is_empty() {
-                app.lang
-                    .pick(
-                        "<Enter to type, or press 'f' / Ctrl+O to browse .pubenc/.enc>",
-                        "<按 Enter 输入路径，或按 'f' / Ctrl+O 浏览 .pubenc/.enc 文件>",
-                    )
-                    .into()
+                if compact {
+                    app.lang.pick("<Enter or 'f' browse>", "<Enter输入 / f浏览>").into()
+                } else {
+                    app.lang
+                        .pick(
+                            "<Enter to type, or press 'f' / Ctrl+O to browse .pubenc/.enc>",
+                            "<按 Enter 输入路径，或按 'f' / Ctrl+O 浏览 .pubenc/.enc 文件>",
+                        )
+                        .into()
+                }
             } else {
                 sanitize_for_terminal(&app.dec_input_path)
             },
         ),
         field_line(
             1,
-            app.lang.pick("2. Output File (opt):", "2. 输出路径 (可选):"),
+            if compact {
+                app.lang.pick("2. Output:", "2. 输出(可选):")
+            } else {
+                app.lang.pick("2. Output File (opt):", "2. 输出路径 (可选):")
+            },
+            &app.dec_output_path,
             if app.dec_output_path.is_empty() {
-                app.lang
-                    .pick("<default: strip .pubenc / .enc>", "<默认: 去除 .pubenc / .enc 后缀>")
-                    .into()
+                if compact {
+                    app.lang.pick("<strip .pubenc/.enc>", "<默认: 去后缀>").into()
+                } else {
+                    app.lang
+                        .pick("<default: strip .pubenc / .enc>", "<默认: 去除 .pubenc / .enc 后缀>")
+                        .into()
+                }
             } else {
                 sanitize_for_terminal(&app.dec_output_path)
             },
         ),
-        field_line(2, app.lang.pick("3. Private Key (←/→):", "3. 解密私钥 (←/→):"), key_label),
+        field_line(
+            2,
+            if compact {
+                app.lang.pick("3. Priv Key:", "3. 解密私钥:")
+            } else {
+                app.lang.pick("3. Private Key (←/→):", "3. 解密私钥 (←/→):")
+            },
+            "",
+            key_label,
+        ),
         field_line(
             3,
-            app.lang.pick("4. Expected Signer (←/→):", "4. 期望签名方 (←/→):"),
+            if compact {
+                app.lang.pick("4. Signer:", "4. 期望签名方:")
+            } else {
+                app.lang.pick("4. Expected Signer (←/→):", "4. 期望签名方 (←/→):")
+            },
+            &app.dec_signer_arg,
             signer_label,
         ),
-        field_line(4, app.lang.pick("5. Require Signature:", "5. 强制验签:"), require_sig_label),
+        field_line(
+            4,
+            if compact {
+                app.lang.pick("5. Req Sig:", "5. 强制验签:")
+            } else {
+                app.lang.pick("5. Require Signature:", "5. 强制验签:")
+            },
+            "",
+            require_sig_label,
+        ),
         field_line(
             5,
-            app.lang.pick("6. Overwrite (--force):", "6. 覆盖输出 (--force):"),
+            if compact {
+                app.lang.pick("6. Overwrite:", "6. 覆盖输出:")
+            } else {
+                app.lang.pick("6. Overwrite (--force):", "6. 覆盖输出 (--force):")
+            },
+            "",
             if app.dec_force {
                 app.lang.pick("[x] Yes", "[x] 允许覆盖").into()
             } else {
@@ -874,19 +1629,20 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
         field_line(
             6,
             app.lang.pick("Action:", "执行操作:"),
+            "",
             app.lang.pick("[ 🔓 Decrypt & Verify ]", "[ 🔓 解密并验签 ]").into(),
         ),
-    ];
+    ]);
 
+    let block = Block::default().borders(Borders::ALL).title(
+        app.lang.pick(" Decrypt & Verify (Verify-Before-Write) ", " 解密与验签（先验签后落盘） "),
+    );
+    let inner = block.inner(area);
+    let focused_line_idx =
+        if app.dec_focus == 6 { first_field_line + 7 } else { first_field_line + app.dec_focus };
+    let scroll_y = compute_focused_scroll(&form_lines, focused_line_idx, inner);
     let form =
-        Paragraph::new(form_lines)
-            .block(Block::default().borders(Borders::ALL).title(
-                app.lang.pick(
-                    " Decrypt & Verify (Verify-Before-Write) ",
-                    " 解密与验签（先验签后落盘） ",
-                ),
-            ))
-            .wrap(Wrap { trim: false });
+        Paragraph::new(form_lines).block(block).wrap(Wrap { trim: false }).scroll((scroll_y, 0));
     frame.render_widget(form, area);
 }
 
@@ -1055,10 +1811,29 @@ fn render_decrypt_inspector(
             push_sgpg_inspect_lines(&mut inspect_lines, app, info, has_explicit_signer);
         }
         Some(Err(err)) => {
-            inspect_lines.push(Line::from(Span::styled(
-                format!("  ❌ {}", sanitize_for_terminal(err)),
-                Style::default().fg(Color::Red),
-            )));
+            if app.dec_editing
+                && app.dec_focus == 0
+                && (app.dec_inspect_is_not_found || app.dec_inspect_is_dir)
+            {
+                let hint = if app.dec_inspect_is_dir {
+                    app.lang.pick(
+                        "  … Typing path (directory — keep typing filename, Tab to complete, or Enter to finish)",
+                        "  … 正在输入路径（当前为目录前缀 — 请继续输入文件名、按 Tab 补全或 Enter 结束编辑）",
+                    )
+                } else {
+                    app.lang.pick(
+                        "  … Typing path (file not found yet — press Tab to complete or Enter to finish)",
+                        "  … 正在输入路径（尚未匹配到文件 — 可按 Tab 补全或 Enter 结束编辑）",
+                    )
+                };
+                inspect_lines
+                    .push(Line::from(Span::styled(hint, Style::default().fg(Color::Gray))));
+            } else {
+                inspect_lines.push(Line::from(Span::styled(
+                    format!("  ❌ {}", sanitize_for_terminal(err)),
+                    Style::default().fg(Color::Red),
+                )));
+            }
         }
     }
 

@@ -2,10 +2,12 @@
 
 use super::{
     helpers::{
-        is_interactive_tty, preflight_validate_new_label, print_generated_keys_notice,
-        prompt_backup_password_choice, prompt_password_confirm,
-        prompt_private_key_password_with_retries, safe_path, select_keyring_entry_interactively,
+        is_interactive_tty, preflight_validate_new_label, preflight_validate_passphrase_fd,
+        print_generated_keys_notice, prompt_password_confirm, read_passphrase_from_fd,
+        resolve_backup_password_choice, safe_path, select_keyring_entry_interactively,
+        unlock_private_key_with_source,
     },
+    json::{format_inspect_json, format_key_list_json},
     progress::run_with_cli_progress_symmetric,
 };
 use std::{
@@ -31,9 +33,15 @@ use yacrypt_core::{
 pub fn cmd_inspect_file(
     path: &Path,
     keystore_dir: &Path,
+    json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let info = inspect_file(path)?;
     let keyring = scan_keystore(keystore_dir).unwrap_or_default();
+
+    if json {
+        println!("{}", format_inspect_json(path, &info, &keyring));
+        return Ok(());
+    }
 
     println!("🔍 File Inspection: {}", safe_path(path));
     println!("========================================");
@@ -120,8 +128,12 @@ pub fn cmd_inspect_file(
     Ok(())
 }
 
-pub fn cmd_key_list(keystore_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+pub fn cmd_key_list(keystore_dir: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let entries = scan_keystore(keystore_dir)?;
+    if json {
+        println!("{}", format_key_list_json(keystore_dir, &entries));
+        return Ok(());
+    }
     if entries.is_empty() {
         println!("📭 No keypairs found in {} directory.", safe_path(keystore_dir));
         println!("   Run 'yacrypt gen-keypair --label <alias>' to generate one.");
@@ -235,6 +247,7 @@ pub fn cmd_key_show(
 pub fn cmd_key_verify(
     keystore_dir: &Path,
     selector: Option<&str>,
+    passphrase_fd: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let entry = match selector {
         Some(sel) => find_keyring_entry(keystore_dir, sel)?,
@@ -271,7 +284,7 @@ pub fn cmd_key_verify(
     let prepared = PreparedKeyVerify::prepare(keystore_dir, &entry.fingerprint)?;
     let safe_disp = sanitize_for_terminal(&prepared.display_name());
     let prompt = format!("Enter backup password to verify {}", safe_disp);
-    let report = prompt_private_key_password_with_retries(&prompt, |pass| {
+    let report = unlock_private_key_with_source(&prompt, passphrase_fd, |pass| {
         run_with_cli_progress_symmetric(|ctrl| prepared.execute_with_control(pass, ctrl))
     })?;
 
@@ -367,6 +380,7 @@ pub fn cmd_key_export(
     keystore_dir: &Path,
     selector: Option<&str>,
     output: Option<&Path>,
+    passphrase_fd: Option<u32>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let entry = match selector {
@@ -399,7 +413,7 @@ pub fn cmd_key_export(
     let prompt = format!("Enter Ed25519 signing key password to sign bundle ({})", safe_disp);
 
     if to_stdout {
-        let (_fp, bundle_text) = prompt_private_key_password_with_retries(&prompt, |pass| {
+        let (_fp, bundle_text) = unlock_private_key_with_source(&prompt, passphrase_fd, |pass| {
             run_with_cli_progress_symmetric(|ctrl| {
                 prepared.execute_to_string_attempt_with_control(pass, ctrl)
             })
@@ -410,7 +424,7 @@ pub fn cmd_key_export(
         return Ok(());
     }
 
-    let (fp, out_path) = prompt_private_key_password_with_retries(&prompt, |pass| {
+    let (fp, out_path) = unlock_private_key_with_source(&prompt, passphrase_fd, |pass| {
         run_with_cli_progress_symmetric(|ctrl| prepared.execute_attempt_with_control(pass, ctrl))
     })?;
     println!("✅ Signed Ed25519 + X25519 public key bundle exported: {}", safe_path(&out_path));
@@ -443,6 +457,8 @@ pub fn cmd_key_import(
 pub fn cmd_change_key_password(
     keystore_dir: &Path,
     selector: Option<&str>,
+    passphrase_fd: Option<u32>,
+    new_passphrase_fd: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let entry = match selector {
         Some(sel) => find_keyring_entry(keystore_dir, sel)?,
@@ -460,19 +476,32 @@ pub fn cmd_change_key_password(
         }
     };
 
+    if let Some(new_fd) = new_passphrase_fd {
+        preflight_validate_passphrase_fd(new_fd)?;
+    } else if passphrase_fd.is_some() && !is_interactive_tty() {
+        return Err(
+            "Non-interactive password rotation requires --new-passphrase-fd <FD> (may match --passphrase-fd to read line 2)"
+                .into(),
+        );
+    }
+
     let prepared = PreparedKeyPasswordChange::prepare(keystore_dir, &entry.fingerprint)?;
     let safe_disp = sanitize_for_terminal(&prepared.display_name());
     let old_prompt = format!("Enter current password for {}", safe_disp);
-    // 先验证当前旧口令（支持交互式 TTY 最多 3 次重试），通过后再提示输入两遍新口令
-    let unlocked = prompt_private_key_password_with_retries(&old_prompt, |old_pass| {
+    // 先验证当前旧口令（--passphrase-fd 单次非交互，或交互式 TTY 最多 3 次重试），通过后再获取新口令
+    let unlocked = unlock_private_key_with_source(&old_prompt, passphrase_fd, |old_pass| {
         run_with_cli_progress_symmetric(|ctrl| {
             prepared.unlock_with_old_password_with_control(old_pass, ctrl)
         })
     })?;
 
-    let new_pass = match prompt_password_confirm("Enter new backup password") {
-        Some(p) => p,
-        None => return Err("Failed to read new password".into()),
+    let new_pass = if let Some(new_fd) = new_passphrase_fd {
+        read_passphrase_from_fd(new_fd, true)?
+    } else {
+        match prompt_password_confirm("Enter new backup password") {
+            Some(p) => p,
+            None => return Err("Failed to read new password".into()),
+        }
     };
 
     let fp = run_with_cli_progress_symmetric(|ctrl| {
@@ -491,9 +520,10 @@ pub fn cmd_generate_strong_password(length: usize) -> Result<(), Box<dyn std::er
 pub fn cmd_generate_protected_key(
     keystore_dir: &Path,
     label: Option<&str>,
+    passphrase_fd: Option<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     preflight_validate_new_label(keystore_dir, label)?;
-    let user_pass = prompt_backup_password_choice()?;
+    let user_pass = resolve_backup_password_choice(passphrase_fd)?;
     let keys = run_with_cli_progress_symmetric(|ctrl| {
         generate_and_store_keys_with_label_with_control(
             keystore_dir,
@@ -521,6 +551,7 @@ pub fn cmd_decrypt_backup(
     keystore_dir: &Path,
     enc_arg: Option<&str>,
     out: Option<&Path>,
+    passphrase_fd: Option<u32>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let enc_path = match enc_arg.filter(|s| !s.trim().is_empty()) {
@@ -579,11 +610,12 @@ pub fn cmd_decrypt_backup(
     };
     preflight_check_output_path(Some(&enc_path), &planned_out, force)?;
 
-    let out_path = prompt_private_key_password_with_retries("Enter backup password", |pass| {
-        run_with_cli_progress_symmetric(|ctrl| {
-            decrypt_backup_with_password_with_control(&enc_path, pass, out, force, ctrl)
-        })
-    })?;
+    let out_path =
+        unlock_private_key_with_source("Enter backup password", passphrase_fd, |pass| {
+            run_with_cli_progress_symmetric(|ctrl| {
+                decrypt_backup_with_password_with_control(&enc_path, pass, out, force, ctrl)
+            })
+        })?;
 
     println!(
         "✅ Decrypted plaintext Ed25519 private key (PKCS#8 DER, mode 0600) written to: {}",

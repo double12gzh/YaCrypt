@@ -2116,3 +2116,344 @@ fn tui_live_worker_ctrl_c_race_after_commit_preserves_usable_password() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p1_text_box_cursor_editing_unicode_ctrl_w_delete_home_end_and_modals() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_p1_cursor_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ks = dir.join("ks");
+    let _keys =
+        yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("cursor-test-pass-123"))
+            .unwrap();
+
+    let mut app = TuiApp::new(ks);
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_focus = 0;
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.enc_editing);
+
+    // Type Unicode path, move left/Home/End, insert mid-string, Delete, Ctrl+W, mid-string paste
+    app.handle_paste_event("/tmp/文档/report.txt");
+    // Move left 4 chars (before ".txt") and insert "_v2"
+    for _ in 0..4 {
+        app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    }
+    app.handle_paste_event("_v2");
+    assert_eq!(app.enc_input_path, "/tmp/文档/report_v2.txt");
+
+    // Delete removes '.' right under cursor, then re-insert '.'
+    app.handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.enc_input_path, "/tmp/文档/report_v2txt");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE));
+    assert_eq!(app.enc_input_path, "/tmp/文档/report_v2.txt");
+
+    // Home jumps to start, insert 'a', Backspace at start is no-op, Delete removes 'a'
+    app.handle_key_event(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert_eq!(app.enc_input_path, "a/tmp/文档/report_v2.txt");
+    app.handle_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.enc_input_path, "/tmp/文档/report_v2.txt");
+
+    // End jumps to end, Ctrl+W deletes path segment by segment
+    app.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(app.enc_input_path, "/tmp/文档/");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(app.enc_input_path, "/tmp/");
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.enc_editing);
+
+    // SetKeyLabel modal supports Home/Right/Delete/Ctrl+W
+    app.switch_tab(ActiveTab::Keyring);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+    app.handle_paste_event("prod key");
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(app.label_input_buf, "prod ");
+    app.handle_key_event(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.label_input_buf, "rod ");
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_file_browser_paging_and_home_jump() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_p1_browser_pg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("vault_docs");
+    std::fs::create_dir_all(&sub).unwrap();
+    for idx in 0..20 {
+        std::fs::write(sub.join(format!("file_{idx:02}.txt")), b"x").unwrap();
+    }
+
+    let mut app = TuiApp::new(dir.join("ks"));
+    app.set_viewport_size(100, 24);
+    app.switch_tab(ActiveTab::Decrypt);
+    app.open_file_browser_in_dir(FileBrowserTarget::DecryptInput, sub.clone(), false);
+    assert_eq!(app.last_browser_dir.as_deref(), Some(sub.canonicalize().unwrap().as_path()));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    let total_entries = match &app.modal {
+        ModalState::FileBrowser { entries, selected_idx, .. } => {
+            assert_eq!(*selected_idx, entries.len() - 1);
+            entries.len()
+        }
+        other => panic!("expected FileBrowser, got {:?}", other),
+    };
+    assert!(total_entries >= 20);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::FileBrowser { selected_idx: 0, .. }));
+    app.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    let after_pgdn = match &app.modal {
+        ModalState::FileBrowser { selected_idx, .. } => *selected_idx,
+        _ => unreachable!(),
+    };
+    assert!(after_pgdn >= 5, "PageDown should advance multiple rows, got {}", after_pgdn);
+    app.handle_key_event(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::FileBrowser { selected_idx: 0, .. }));
+
+    // On short 80x12 viewport, PgDn must step by <= 3 rows so unseen files are never skipped
+    app.set_viewport_size(80, 12);
+    app.open_file_browser_in_dir(FileBrowserTarget::DecryptInput, sub.clone(), false);
+    app.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    let short_pgdn = match &app.modal {
+        ModalState::FileBrowser { selected_idx, .. } => *selected_idx,
+        _ => unreachable!(),
+    };
+    assert!(
+        (1..=3).contains(&short_pgdn),
+        "80x12 PageDown must not skip unseen rows (got step {})",
+        short_pgdn
+    );
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_dir()) {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('~'), KeyModifiers::NONE));
+        match &app.modal {
+            ModalState::FileBrowser { current_dir, .. } => {
+                assert_eq!(current_dir, &home.canonicalize().unwrap_or(home));
+            }
+            other => panic!("expected FileBrowser at HOME, got {:?}", other),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_file_browser_live_filter_and_session_dir_memory() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_p1_browser_flt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("vault_docs");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("notes.txt"), b"x").unwrap();
+    std::fs::write(sub.join("target_alpha.pubenc"), b"cipher").unwrap();
+    std::fs::write(sub.join("target_beta.enc"), b"sym").unwrap();
+
+    let mut app = TuiApp::new(dir.join("ks"));
+    app.switch_tab(ActiveTab::Decrypt);
+    app.open_file_browser_in_dir(FileBrowserTarget::DecryptInput, sub.clone(), false);
+
+    // '/' live filtering -> Esc clears filter without closing modal -> filter & select file
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert!(app.browser_filter_editing);
+    app.handle_paste_event("target_");
+    assert_eq!(app.browser_filter, "target_");
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!app.browser_filter_editing);
+    if let ModalState::FileBrowser { entries, .. } = &app.modal {
+        assert_eq!(app.browser_visible_indices(entries).len(), 2);
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.browser_filter.is_empty());
+    assert!(matches!(app.modal, ModalState::FileBrowser { .. }));
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    app.handle_paste_event("beta");
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.dec_input_path.ends_with("target_beta.enc"), "got: {}", app.dec_input_path);
+
+    // Opening FileBrowser on an empty field remembers last_browser_dir from this session
+    app.dec_output_path.clear();
+    app.open_file_browser(FileBrowserTarget::DecryptOutput);
+    match &app.modal {
+        ModalState::FileBrowser { current_dir, .. } => {
+            assert_eq!(current_dir, &sub.canonicalize().unwrap());
+        }
+        other => panic!("expected FileBrowser at remembered dir, got {:?}", other),
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    // Ctrl+O from ImportKeyBundle / ExportKeyBundle honors the typed path's parent directory (not stale ModalState::None)
+    let custom_dir = dir.join("custom_bundles");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    app.modal = ModalState::ImportKeyBundle {
+        bundle_path: custom_dir.join("peer.asc").to_string_lossy().to_string(),
+        label: String::new(),
+        force: false,
+        focus_field: 0,
+    };
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    match &app.modal {
+        ModalState::FileBrowser {
+            current_dir, target: FileBrowserTarget::KeyImportBundle, ..
+        } => {
+            assert_eq!(current_dir, &custom_dir.canonicalize().unwrap());
+        }
+        other => panic!("expected KeyImportBundle FileBrowser in custom_dir, got {:?}", other),
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::ImportKeyBundle { .. }));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_na_field_skipping_and_ctrl_r_password_reveal_reset() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_p1_na_skip_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ks = dir.join("ks");
+    let _own_keys =
+        yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("own-skip-pass-1234"))
+            .unwrap();
+    let plain = dir.join("doc.txt");
+    std::fs::write(&plain, b"%PDF-1.7\nhello").unwrap();
+    let sym_enc =
+        yacrypt_core::file_ops::encrypt_file_symmetric(&plain, "sym-skip-pass-1234", None, false)
+            .unwrap();
+
+    let mut app = TuiApp::new(ks);
+
+    // 1. [2] Encrypt symmetric mode skips N/A fields 4/5/6 (indices 3, 4, 5)
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_key_choice = 1;
+    app.enc_focus = 2;
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.enc_focus, 6, "Symmetric mode must skip indices 3,4,5");
+    app.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.enc_focus, 2);
+
+    // 2. [3] Decrypt symmetric .enc skips N/A fields 3/4/5 (indices 2, 3, 4) when no explicit signer
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_input_path = sym_enc.to_string_lossy().to_string();
+    app.update_decrypt_inspection();
+    assert!(app.is_decrypt_symmetric_file());
+    app.dec_focus = 1;
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.dec_focus, 5, "Symmetric .enc must skip indices 2,3,4");
+    app.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.dec_focus, 1);
+
+    // Explicit signer on .enc keeps index 3 reachable so user can clear it
+    app.dec_signer_choice = 1;
+    app.dec_focus = 1;
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.dec_focus, 3);
+    app.dec_signer_choice = 0;
+
+    // 3. Ctrl+R reveal toggles in SymmetricPassword / NewKeypair and resets on Esc / auto-gen toggle
+    app.modal = ModalState::SymmetricPassword { focus_field: 0 };
+    assert!(!app.modal_password_reveal);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(app.modal_password_reveal);
+    app.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(!app.modal_password_reveal);
+
+    app.modal = ModalState::NewKeypair { for_encrypt: false, auto_generate: false, focus_field: 1 };
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    assert!(app.modal_password_reveal);
+    app.modal = ModalState::NewKeypair { for_encrypt: false, auto_generate: false, focus_field: 0 };
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(!app.modal_password_reveal);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_cross_tab_summary_prefill_keyring_shortcuts_and_detail_scroll() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_p1_xtab_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ks = dir.join("ks");
+    let peer_ks = dir.join("peer_ks");
+    let own_keys =
+        yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("own-flow-pass-1234"))
+            .unwrap();
+    let peer_keys = yacrypt_core::keystore::generate_and_store_keys_in_dir(
+        &peer_ks,
+        Some("peer-flow-pass-1234"),
+    )
+    .unwrap();
+    let bundle = dir.join("peer.asc");
+    yacrypt_core::keystore::export_public_key_bundle(
+        &peer_ks,
+        &peer_keys.fingerprint,
+        "peer-flow-pass-1234",
+        Some(&bundle),
+        false,
+    )
+    .unwrap();
+    yacrypt_core::keystore::import_public_key_bundle(&ks, &bundle, Some("peer"), false).unwrap();
+
+    let plain = dir.join("doc.txt");
+    std::fs::write(&plain, b"%PDF-1.7\nhello").unwrap();
+    let sym_enc =
+        yacrypt_core::file_ops::encrypt_file_symmetric(&plain, "sym-flow-pass-1234", None, false)
+            .unwrap();
+
+    let mut app = TuiApp::new(ks);
+
+    // 1. OperationSummary [d] pre-fills encrypted output into [3] Decrypt without touching password or trust anchor
+    app.dec_signer_choice = 1;
+    app.dec_require_sig = true;
+    app.modal = ModalState::OperationSummary {
+        kind: SummaryKind::EncryptSymmetric,
+        output_path: sym_enc.clone(),
+        key_fingerprint: None,
+        verified_signer_fp: None,
+        companion_instr: CompanionInstrStatus::None,
+    };
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.active_tab, ActiveTab::Decrypt);
+    assert_eq!(app.dec_input_path, sym_enc.to_string_lossy());
+    assert!(app.password_buf.is_empty());
+    assert_eq!(app.dec_signer_choice, 1);
+    assert!(app.dec_require_sig);
+
+    // 2. [1] Keyring 'd' assigns own decryption key (warns on peer key) & 's' pins Expected Signer
+    app.switch_tab(ActiveTab::Keyring);
+    let peer_idx = app.keyring.iter().position(|k| k.fingerprint == peer_keys.fingerprint).unwrap();
+    let own_idx = app.keyring.iter().position(|k| k.fingerprint == own_keys.fingerprint).unwrap();
+
+    app.selected_key_idx = peer_idx;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Keyring);
+    assert_eq!(app.status_kind, StatusKind::Warning);
+
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Decrypt);
+    assert_eq!(app.effective_expected_signer_fp().as_deref(), Some(peer_keys.fingerprint.as_str()));
+
+    app.switch_tab(ActiveTab::Keyring);
+    app.selected_key_idx = own_idx;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Decrypt);
+    assert_eq!(app.own_decrypt_keys()[app.dec_key_idx].fingerprint, own_keys.fingerprint);
+
+    // 3. [1] Keyring right-pane scroll clamps to viewport and resets to 0 on key selection change
+    app.switch_tab(ActiveTab::Keyring);
+    app.set_viewport_size(60, 14);
+    assert!(app.keyring_detail_max_scroll() > 0);
+    app.handle_key_event(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+    assert!(app.keyring_detail_scroll > 0);
+    let move_key = if app.selected_key_idx == 0 { KeyCode::Down } else { KeyCode::Up };
+    app.handle_key_event(KeyEvent::new(move_key, KeyModifiers::NONE));
+    assert_eq!(app.keyring_detail_scroll, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

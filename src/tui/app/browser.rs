@@ -10,16 +10,21 @@ impl TuiApp {
             FileBrowserTarget::EncryptExternalPubKey => self.enc_external_pub_path.trim(),
             FileBrowserTarget::DecryptInput => self.dec_input_path.trim(),
             FileBrowserTarget::DecryptOutput => self.dec_output_path.trim(),
-            FileBrowserTarget::KeyExportOutput => match &self.modal {
-                ModalState::ExportKeyBundle { output_path, .. } => output_path.trim(),
-                _ => "",
-            },
-            FileBrowserTarget::KeyImportBundle => match &self.modal {
-                ModalState::ImportKeyBundle { bundle_path, .. } => bundle_path.trim(),
-                _ => "",
-            },
+            FileBrowserTarget::KeyExportOutput => {
+                match self.pending_browser_return_modal.as_ref().unwrap_or(&self.modal) {
+                    ModalState::ExportKeyBundle { output_path, .. } => output_path.trim(),
+                    _ => "",
+                }
+            }
+            FileBrowserTarget::KeyImportBundle => {
+                match self.pending_browser_return_modal.as_ref().unwrap_or(&self.modal) {
+                    ModalState::ImportKeyBundle { bundle_path, .. } => bundle_path.trim(),
+                    _ => "",
+                }
+            }
         };
-        let initial_dir = Self::initial_browser_dir_from_value(current_val);
+        let initial_dir =
+            Self::initial_browser_dir_from_value(current_val, self.last_browser_dir.as_deref());
         self.open_file_browser_in_dir(target, initial_dir, false);
     }
 
@@ -27,7 +32,13 @@ impl TuiApp {
         self.open_file_browser(FileBrowserTarget::EncryptExternalPubKey);
     }
 
-    fn initial_browser_dir_from_value(current_val: &str) -> PathBuf {
+    fn initial_browser_dir_from_value(current_val: &str, last_dir: Option<&Path>) -> PathBuf {
+        let fallback = || {
+            last_dir
+                .filter(|d| d.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        };
         if !current_val.is_empty() {
             let p = Path::new(current_val);
             if p.is_dir() {
@@ -36,13 +47,13 @@ impl TuiApp {
                 if !parent.as_os_str().is_empty() && parent.is_dir() {
                     parent.to_path_buf()
                 } else {
-                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                    fallback()
                 }
             } else {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                fallback()
             }
         } else {
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            fallback()
         }
     }
 
@@ -57,6 +68,8 @@ impl TuiApp {
         let entries = Self::load_directory_entries(&canon_dir, show_hidden);
         self.enc_editing = false;
         self.dec_editing = false;
+        self.text_cursor_from_end = 0;
+        self.reset_browser_filter();
         if let Some(e) = read_err {
             let warn = match self.lang {
                 UiLang::En => {
@@ -69,6 +82,7 @@ impl TuiApp {
             self.modal_error = Some(warn.clone());
             self.set_status(StatusKind::Warning, warn);
         } else {
+            self.last_browser_dir = Some(canon_dir.clone());
             self.modal_error = None;
         }
         self.modal = ModalState::FileBrowser {
@@ -271,6 +285,7 @@ impl TuiApp {
 
         if let Some((completed, count)) = Self::complete_path_prefix(&current) {
             if completed != current {
+                self.text_cursor_from_end = 0;
                 match target {
                     FileBrowserTarget::EncryptInput => self.enc_input_path = completed,
                     FileBrowserTarget::EncryptOutput => self.enc_output_path = completed,
@@ -313,6 +328,7 @@ impl TuiApp {
         }
         if let Some((completed, count)) = Self::complete_path_prefix(&current) {
             if completed != current {
+                self.text_cursor_from_end = 0;
                 self.enc_external_pub_path = completed;
                 if count > 1 {
                     let msg = match self.lang {

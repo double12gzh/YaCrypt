@@ -2903,3 +2903,830 @@ fn cli_p0_sigint_mid_argon2_decrypt_private_key_and_sign_key_exit_130() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn run_cli_with_fd3(
+    bin: &str,
+    work_dir: &Path,
+    home: &Path,
+    args: &[&str],
+    fd3_payload: &[u8],
+) -> std::process::Output {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe failed");
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    {
+        let mut writer = unsafe { fs::File::from_raw_fd(write_fd) };
+        writer.write_all(fd3_payload).unwrap();
+        writer.flush().unwrap();
+    }
+
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(work_dir)
+        .env("HOME", home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            if read_fd != 3 {
+                if libc::dup2(read_fd, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(read_fd);
+            } else {
+                let flags = libc::fcntl(3, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                }
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    unsafe {
+        libc::close(read_fd);
+    }
+    output
+}
+
+#[cfg(unix)]
+fn p1_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("yacrypt_cli_e2e_{}_{}", tag, std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_p1_passphrase_fd_lifecycle_and_fail_closed() {
+    use std::process::Stdio;
+
+    let dir = p1_temp_dir("p1_passphrase_fd");
+    let home = dir.join("home");
+    let ks = dir.join("keystore");
+    let work = dir.join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let bin = env!("CARGO_BIN_EXE_yacrypt");
+
+    let pw1 = "Strong-FD3-Passphrase-2026!";
+    let pw2 = "Rotated-FD3-Passphrase-2027!";
+
+    // 1. gen-keypair --passphrase-fd 3 rejects <12 char password, accepts strong password
+    let short_gen = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "gen-keypair",
+            "--label",
+            "auto",
+            "--passphrase-fd",
+            "3",
+        ],
+        b"short\n",
+    );
+    assert!(!short_gen.status.success(), "short fd password must fail");
+
+    let gen_ok = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "gen-keypair",
+            "--label",
+            "auto",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(
+        gen_ok.status.success(),
+        "gen-keypair --passphrase-fd 3 failed: {}",
+        String::from_utf8_lossy(&gen_ok.stderr)
+    );
+
+    // 2. key-verify & key-export -o - via --passphrase-fd 3
+    let ver_ok = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &["--keystore-dir", ks.to_str().unwrap(), "key-verify", "auto", "--passphrase-fd", "3"],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(
+        ver_ok.status.success(),
+        "key-verify failed: {}",
+        String::from_utf8_lossy(&ver_ok.stderr)
+    );
+
+    let exp_ok = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "key-export",
+            "auto",
+            "-o",
+            "-",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(
+        exp_ok.status.success(),
+        "key-export failed: {}",
+        String::from_utf8_lossy(&exp_ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&exp_ok.stdout).contains("BEGIN YACRYPT PUBLIC KEY BUNDLE"));
+
+    // 3. Signed pubenc encrypt & decrypt via --passphrase-fd 3 (and unsigned --key rejects unused --passphrase-fd)
+    let src = work.join("payload.bin");
+    fs::write(&src, b"fd3-signed-payload").unwrap();
+
+    let unused_fd = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            src.to_str().unwrap(),
+            "--key",
+            "auto",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(!unused_fd.status.success(), "unused --passphrase-fd without --sign-key must fail");
+
+    let pub_out = work.join("signed_fd3.pubenc");
+    let enc_signed = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            src.to_str().unwrap(),
+            "--key",
+            "auto",
+            "--sign-key",
+            "auto",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            pub_out.to_str().unwrap(),
+        ],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(
+        enc_signed.status.success(),
+        "signed encrypt failed: {}",
+        String::from_utf8_lossy(&enc_signed.stderr)
+    );
+
+    // Wrong password on fd 3 fails closed with zero plaintext written
+    let bad_dec_out = work.join("should_not_exist.bin");
+    let dec_wrong = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            pub_out.to_str().unwrap(),
+            "-p",
+            "auto",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            bad_dec_out.to_str().unwrap(),
+        ],
+        b"wrong-password-1234\n",
+    );
+    assert!(!dec_wrong.status.success());
+    assert!(!bad_dec_out.exists());
+
+    // Correct password on fd 3 decrypts & verifies
+    let good_dec_out = work.join("restored_pub.bin");
+    let dec_ok = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            pub_out.to_str().unwrap(),
+            "-p",
+            "auto",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            good_dec_out.to_str().unwrap(),
+        ],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(
+        dec_ok.status.success(),
+        "pubenc decrypt failed: {}",
+        String::from_utf8_lossy(&dec_ok.stderr)
+    );
+    assert_eq!(fs::read(&good_dec_out).unwrap(), b"fd3-signed-payload");
+
+    // 4. Symmetric encrypt + decrypt via stdin (--passphrase-fd 0)
+    let sym_out = work.join("sym_fd0.enc");
+    let mut enc_sym_child = Command::new(bin)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args([
+            "encrypt",
+            src.to_str().unwrap(),
+            "-c",
+            "--passphrase-fd",
+            "0",
+            "-o",
+            sym_out.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        enc_sym_child.stdin.as_mut().unwrap().write_all(format!("{pw1}\n").as_bytes()).unwrap();
+    }
+    let enc_sym = enc_sym_child.wait_with_output().unwrap();
+    assert!(
+        enc_sym.status.success(),
+        "sym encrypt fd 0 failed: {}",
+        String::from_utf8_lossy(&enc_sym.stderr)
+    );
+
+    let sym_dec_out = work.join("restored_sym.bin");
+    let dec_sym = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "decrypt",
+            sym_out.to_str().unwrap(),
+            "--passphrase-fd",
+            "3",
+            "-o",
+            sym_dec_out.to_str().unwrap(),
+        ],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(
+        dec_sym.status.success(),
+        "sym decrypt fd 3 failed: {}",
+        String::from_utf8_lossy(&dec_sym.stderr)
+    );
+    assert_eq!(fs::read(&sym_dec_out).unwrap(), b"fd3-signed-payload");
+
+    // 5. change-key-password reads line 1 and line 2 sequentially when both point to fd 3
+    let rot_ok = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "change-key-password",
+            "auto",
+            "--passphrase-fd",
+            "3",
+            "--new-passphrase-fd",
+            "3",
+        ],
+        format!("{pw1}\n{pw2}\n").as_bytes(),
+    );
+    assert!(
+        rot_ok.status.success(),
+        "change-key-password fd 3 failed: {}",
+        String::from_utf8_lossy(&rot_ok.stderr)
+    );
+
+    // Old password now fails, new password succeeds on key-verify
+    let ver_old = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &["--keystore-dir", ks.to_str().unwrap(), "key-verify", "auto", "--passphrase-fd", "3"],
+        format!("{pw1}\n").as_bytes(),
+    );
+    assert!(!ver_old.status.success(), "old password must fail after rotation");
+    let ver_new = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &["--keystore-dir", ks.to_str().unwrap(), "key-verify", "auto", "--passphrase-fd", "3"],
+        format!("{pw2}\n").as_bytes(),
+    );
+    assert!(ver_new.status.success(), "new password must succeed after rotation");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_p1_passphrase_fd_edge_cases_utf8_pty_and_fail_fast() {
+    let dir = p1_temp_dir("p1_fd_edges");
+    let home = dir.join("home");
+    let ks = dir.join("keystore");
+    let work = dir.join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let bin = env!("CARGO_BIN_EXE_yacrypt");
+    let src = work.join("payload.bin");
+    fs::write(&src, b"fd3-utf8-and-pty-payload").unwrap();
+
+    // 1. Non-ASCII UTF-8 + CRLF passphrase via fd 3 across gen-keypair, decrypt-private-key, and encrypt-file-with-key --sign-key
+    let pw_utf8 = "秘密密码测试测试123456";
+    let gen_u8 = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "gen-keypair",
+            "--label",
+            "utf8key",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw_utf8}\r\n").as_bytes(),
+    );
+    assert!(
+        gen_u8.status.success(),
+        "UTF-8 CRLF gen-keypair failed: {}",
+        String::from_utf8_lossy(&gen_u8.stderr)
+    );
+
+    // 2. Fail-fast preflight on missing or invalid --new-passphrase-fd (must reject BEFORE running Argon2id)
+    let rot_missing_new = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "change-key-password",
+            "utf8key",
+            "--passphrase-fd",
+            "3",
+        ],
+        b"wrong-old-pass-not-even-read\n",
+    );
+    assert!(!rot_missing_new.status.success());
+    assert!(
+        String::from_utf8_lossy(&rot_missing_new.stderr).contains("--new-passphrase-fd"),
+        "expected missing --new-passphrase-fd preflight error, got: {}",
+        String::from_utf8_lossy(&rot_missing_new.stderr)
+    );
+    let rot_bad_new = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "change-key-password",
+            "utf8key",
+            "--passphrase-fd",
+            "3",
+            "--new-passphrase-fd",
+            "1",
+        ],
+        b"wrong-old-pass-not-even-read\n",
+    );
+    assert!(!rot_bad_new.status.success());
+    assert!(
+        String::from_utf8_lossy(&rot_bad_new.stderr).contains("stdout/stderr"),
+        "expected invalid --new-passphrase-fd 1 preflight error, got: {}",
+        String::from_utf8_lossy(&rot_bad_new.stderr)
+    );
+
+    let der_out = work.join("utf8key.der");
+    let dec_priv = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt-private-key",
+            "utf8key",
+            "-o",
+            der_out.to_str().unwrap(),
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw_utf8}\r\n").as_bytes(),
+    );
+    assert!(
+        dec_priv.status.success() && der_out.exists(),
+        "decrypt-private-key --passphrase-fd 3 failed: {}",
+        String::from_utf8_lossy(&dec_priv.stderr)
+    );
+    let efwk_out = work.join("efwk_fd3.pubenc");
+    let efwk = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt-file-with-key",
+            "-i",
+            src.to_str().unwrap(),
+            "-p",
+            "utf8key",
+            "--sign-key",
+            "utf8key",
+            "-o",
+            efwk_out.to_str().unwrap(),
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw_utf8}\r\n").as_bytes(),
+    );
+    assert!(
+        efwk.status.success() && efwk_out.exists(),
+        "encrypt-file-with-key --sign-key --passphrase-fd 3 failed: {}",
+        String::from_utf8_lossy(&efwk.stderr)
+    );
+
+    // 3. Bare `encrypt <file> --passphrase-fd 3` on a real PTY when keystore ALREADY has keys
+    //    MUST stay deterministic (bypass interactive mode menu and create a fresh keypair without prompting)
+    {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        {
+            let mut w = unsafe { fs::File::from_raw_fd(pipe_fds[1]) };
+            w.write_all(b"Bare-PTY-FD3-Passphrase-2026\n").unwrap();
+        }
+        let read_fd = pipe_fds[0];
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let slave_stdout = unsafe { libc::dup(slave) };
+        let slave_stderr = unsafe { libc::dup(slave) };
+        let pty_out = work.join("bare_pty_fd3.pubenc");
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(&work)
+            .env("HOME", &home)
+            .env_remove("YACRYPT_KEYSTORE")
+            .args([
+                "--keystore-dir",
+                ks.to_str().unwrap(),
+                "encrypt",
+                src.to_str().unwrap(),
+                "--passphrase-fd",
+                "3",
+                "-o",
+                pty_out.to_str().unwrap(),
+            ])
+            .stdin(unsafe { std::process::Stdio::from_raw_fd(slave) })
+            .stdout(unsafe { std::process::Stdio::from_raw_fd(slave_stdout) })
+            .stderr(unsafe { std::process::Stdio::from_raw_fd(slave_stderr) });
+        unsafe {
+            cmd.pre_exec(move || {
+                if read_fd != 3 {
+                    if libc::dup2(read_fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(read_fd);
+                } else {
+                    let flags = libc::fcntl(3, libc::F_GETFD);
+                    if flags >= 0 {
+                        libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+                    }
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        unsafe {
+            libc::close(read_fd);
+            let mflags = libc::fcntl(master, libc::F_GETFL);
+            if mflags >= 0 {
+                libc::fcntl(master, libc::F_SETFL, mflags | libc::O_NONBLOCK);
+            }
+        }
+        let mut transcript = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            loop {
+                let n = unsafe {
+                    libc::read(master, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+                };
+                if n > 0 {
+                    transcript.extend_from_slice(&buf[..n as usize]);
+                } else {
+                    break;
+                }
+            }
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bare encrypt --passphrase-fd 3 on PTY hung (probably prompted interactively): {}",
+                String::from_utf8_lossy(&transcript)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        unsafe {
+            libc::close(master);
+        }
+        let pty_text = String::from_utf8_lossy(&transcript);
+        assert!(
+            status.success(),
+            "bare encrypt --passphrase-fd 3 on PTY must succeed: {}",
+            pty_text
+        );
+        assert!(
+            !pty_text.contains("Existing keypair(s) found"),
+            "bare encrypt --passphrase-fd 3 must bypass interactive mode menu: {}",
+            pty_text
+        );
+        assert!(pty_out.exists(), "bare encrypt --passphrase-fd 3 must produce output");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_p1_json_outputs_directory_hint_and_post_decrypt_file_type_detection() {
+    let dir = p1_temp_dir("p1_json_dir_magic");
+    let home = dir.join("home");
+    let ks = dir.join("keystore");
+    let work = dir.join("work");
+    let subdir = work.join("folder_to_pack");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&subdir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_yacrypt");
+
+    // 1. Empty keystore `key-list --json` produces valid JSON with count 0
+    let empty_kl = Command::new(bin)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args(["--keystore-dir", ks.to_str().unwrap(), "key-list", "--json"])
+        .output()
+        .unwrap();
+    assert!(empty_kl.status.success());
+    let empty_json = String::from_utf8_lossy(&empty_kl.stdout);
+    assert!(empty_json.contains("\"count\": 0") && empty_json.contains("\"keys\": []"));
+
+    // 2. Directory input to encrypt gives friendly single-file + tar hint while keeping "non-regular file"
+    let dir_enc = Command::new(bin)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args(["encrypt", subdir.to_str().unwrap(), "-c"])
+        .output()
+        .unwrap();
+    assert!(!dir_enc.status.success());
+    let dir_err = String::from_utf8_lossy(&dir_enc.stderr);
+    assert!(
+        dir_err.contains("non-regular file")
+            && dir_err.contains("directory")
+            && dir_err.contains("tar -cf"),
+        "expected friendly directory tar hint, got:\n{}",
+        dir_err
+    );
+
+    // 3. Create keypair + anonymous encrypted PDF, verify inspect --json, key-list --json, and post-decrypt magic hint
+    let pw = "Strong-Json-Magic-Pass-2026";
+    let gen = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "gen-keypair",
+            "--label",
+            "alice",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(gen.status.success());
+
+    let kl = Command::new(bin)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args(["--keystore-dir", ks.to_str().unwrap(), "key-list", "--json"])
+        .output()
+        .unwrap();
+    assert!(kl.status.success());
+    let kl_stdout = String::from_utf8_lossy(&kl.stdout);
+    assert!(
+        kl_stdout.contains("\"count\": 1")
+            && kl_stdout.contains("\"label\": \"alice\"")
+            && kl_stdout.contains("\"role\": \"own\"")
+            && kl_stdout.contains("ycxpub1")
+            && kl_stdout.contains("ycedpub1")
+            && !kl_stdout.contains("BEGIN PRIVATE KEY"),
+        "unexpected key-list --json:\n{}",
+        kl_stdout
+    );
+
+    let pdf_src = work.join("confidential.pdf");
+    fs::write(&pdf_src, b"%PDF-1.7\n%mock pdf content\n").unwrap();
+    let enc_pdf = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            pdf_src.to_str().unwrap(),
+            "--key",
+            "alice",
+            "--sign-key",
+            "alice",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(enc_pdf.status.success(), "stderr: {}", String::from_utf8_lossy(&enc_pdf.stderr));
+    let anon_pubenc = fs::read_dir(&work)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("pubenc"))
+        .expect("anonymous .pubenc not found");
+
+    // inspect --json on .pubenc
+    let insp_pub = Command::new(bin)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args([
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "inspect",
+            anon_pubenc.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_pub.status.success());
+    let insp_pub_stdout = String::from_utf8_lossy(&insp_pub.stdout);
+    assert!(
+        insp_pub_stdout.contains("\"container\": \"pubenc\"")
+            && insp_pub_stdout.contains("\"format\": \"SCFv3\"")
+            && insp_pub_stdout.contains("\"embedded_signature\": \"concealed_in_aead\""),
+        "unexpected inspect --json:\n{}",
+        insp_pub_stdout
+    );
+
+    // Validate generated JSON (including adversarial filename with quotes, backslashes, newlines, ANSI ESC, C1 CSI, BiDi, ZWSP, emoji)
+    let evil_pubenc = work.join("f\"\\_\n_\x1b[31m_\u{009b}_\u{202e}_\u{200b}_🔐.pubenc");
+    fs::copy(&anon_pubenc, &evil_pubenc).unwrap();
+    let insp_evil = Command::new(bin)
+        .current_dir(&work)
+        .env("HOME", &home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args([
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "inspect",
+            evil_pubenc.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_evil.status.success());
+    let insp_evil_stdout = String::from_utf8_lossy(&insp_evil.stdout);
+    assert!(
+        !insp_evil_stdout.contains('\x1b')
+            && !insp_evil_stdout.contains('\u{009b}')
+            && !insp_evil_stdout.contains('\u{202e}')
+            && !insp_evil_stdout.contains('\u{200b}')
+            && insp_evil_stdout.contains("\\u009b")
+            && insp_evil_stdout.contains('🔐'),
+        "inspect --json leaked unescaped terminal control/BiDi chars:\n{:?}",
+        insp_evil_stdout
+    );
+
+    if let Ok(py) = Command::new("python3")
+        .args([
+            "-c",
+            "import json, sys; a=json.loads(sys.argv[1]); b=json.loads(sys.argv[2]); c=json.loads(sys.argv[3]); assert a['count']==1 and b['format']=='SCFv3' and c['format']=='SCFv3' and '🔐' in c['file']",
+            kl_stdout.as_ref(),
+            insp_pub_stdout.as_ref(),
+            insp_evil_stdout.as_ref(),
+        ])
+        .output()
+    {
+        assert!(py.status.success(), "python3 JSON parse check failed: {}", String::from_utf8_lossy(&py.stderr));
+    }
+
+    // Decrypt anonymous .pubenc with default output (extensionless <16hex>) -> prints PDF file type hint without renaming!
+    let dec_anon = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            anon_pubenc.to_str().unwrap(),
+            "-p",
+            "alice",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(dec_anon.status.success(), "stderr: {}", String::from_utf8_lossy(&dec_anon.stderr));
+    let dec_anon_stdout = String::from_utf8_lossy(&dec_anon.stdout);
+    assert!(
+        dec_anon_stdout.contains("Detected file type: PDF document (.pdf)"),
+        "expected post-decrypt PDF file type hint:\n{}",
+        dec_anon_stdout
+    );
+    let expected_extless = anon_pubenc.with_extension("");
+    assert!(expected_extless.exists(), "output must NOT be auto-renamed");
+    assert_eq!(fs::read(&expected_extless).unwrap(), b"%PDF-1.7\n%mock pdf content\n");
+
+    // Decrypt with explicit -o named.pdf -> omits redundant file type hint
+    let explicit_pdf = work.join("named.pdf");
+    let dec_named = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            anon_pubenc.to_str().unwrap(),
+            "-p",
+            "alice",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            explicit_pdf.to_str().unwrap(),
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(dec_named.status.success());
+    assert!(
+        !String::from_utf8_lossy(&dec_named.stdout).contains("Detected file type:"),
+        "explicit extension output should not print redundant file type hint"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

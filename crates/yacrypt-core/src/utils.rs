@@ -525,6 +525,16 @@ fn open_regular_file_impl(
         Err(e) => return Err(CryptError::Io(e)),
     };
     let meta = f.metadata()?;
+    if meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing to read non-regular file (directory): {} — YaCrypt only operates on single files; archive directories first (e.g. `tar -cf archive.tar <dir>` or `tar -czf archive.tar.gz <dir>`)",
+                path.display()
+            ),
+        )
+        .into());
+    }
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -911,6 +921,111 @@ pub fn validate_password_length(password: &str) -> Result<(), CryptError> {
         )));
     }
     Ok(())
+}
+
+/// 匿名密文解密落盘后的轻量魔数文件类型提示（绝不修改密文协议、绝不自动重命名输出文件）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileTypeHint {
+    pub label: &'static str,
+    pub suggested_ext: &'static str,
+}
+
+fn is_likely_utf8_text(head: &[u8]) -> bool {
+    if head.is_empty() || head.contains(&0) {
+        return false;
+    }
+    let valid_text = match std::str::from_utf8(head) {
+        Ok(s) => s,
+        Err(e) if head.len() >= 512 && e.error_len().is_none() && e.valid_up_to() > 0 => {
+            // 仅在命中 512 字节读取边界时容忍末尾被截断的多字节 UTF-8 字符，避免将短无效二进制误判为 UTF-8 文本
+            match std::str::from_utf8(&head[..e.valid_up_to()]) {
+                Ok(s) => s,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    !valid_text.is_empty()
+        && valid_text.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+}
+
+/// 基于文件前最多 512 字节识别常见文件魔数（PDF / PNG / JPEG / GIF / WebP / ZIP / GZIP / ZSTD / XZ / BZIP2 / 7Z / TAR / SQLite / ELF / UTF-8 文本）
+pub fn detect_file_type_from_bytes(head: &[u8]) -> Option<FileTypeHint> {
+    if head.is_empty() {
+        return None;
+    }
+    if head.starts_with(b"%PDF-") {
+        return Some(FileTypeHint { label: "PDF document", suggested_ext: "pdf" });
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(FileTypeHint { label: "PNG image", suggested_ext: "png" });
+    }
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(FileTypeHint { label: "JPEG image", suggested_ext: "jpg" });
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some(FileTypeHint { label: "GIF image", suggested_ext: "gif" });
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some(FileTypeHint { label: "WebP image", suggested_ext: "webp" });
+    }
+    if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        return Some(FileTypeHint { label: "ZIP archive", suggested_ext: "zip" });
+    }
+    if head.starts_with(&[0x1F, 0x8B, 0x08]) {
+        return Some(FileTypeHint { label: "GZIP archive", suggested_ext: "gz" });
+    }
+    if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        return Some(FileTypeHint { label: "Zstandard archive", suggested_ext: "zst" });
+    }
+    if head.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
+        return Some(FileTypeHint { label: "XZ archive", suggested_ext: "xz" });
+    }
+    if head.starts_with(b"BZh") && head.get(3).is_some_and(|b| b.is_ascii_digit() && *b != b'0') {
+        return Some(FileTypeHint { label: "BZIP2 archive", suggested_ext: "bz2" });
+    }
+    if head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Some(FileTypeHint { label: "7-Zip archive", suggested_ext: "7z" });
+    }
+    if head.len() >= 263 && (&head[257..263] == b"ustar\0" || &head[257..263] == b"ustar ") {
+        return Some(FileTypeHint { label: "TAR archive", suggested_ext: "tar" });
+    }
+    if head.starts_with(b"SQLite format 3\0") {
+        return Some(FileTypeHint { label: "SQLite database", suggested_ext: "sqlite" });
+    }
+    if head.starts_with(b"\x7FELF") {
+        return Some(FileTypeHint { label: "ELF executable", suggested_ext: "elf" });
+    }
+    if is_likely_utf8_text(head) {
+        return Some(FileTypeHint { label: "UTF-8 text", suggested_ext: "txt" });
+    }
+    None
+}
+
+/// 仅对已成功解密落盘且无扩展名的普通文件读取前最多 512 字节做轻量类型识别（`O_NOFOLLOW | O_NONBLOCK`，栈缓冲读完即零化）
+pub fn detect_file_type_hint(path: &Path) -> Option<FileTypeHint> {
+    use zeroize::Zeroize;
+
+    if path.extension().is_some() {
+        return None;
+    }
+    let (mut f, _) = open_regular_file_nonblocking_nofollow(path, "File not found").ok()?;
+    let mut head = [0u8; 512];
+    let mut read_len = 0usize;
+    while read_len < head.len() {
+        match f.read(&mut head[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                head.zeroize();
+                return None;
+            }
+        }
+    }
+    let hint = detect_file_type_from_bytes(&head[..read_len]);
+    head.zeroize();
+    hint
 }
 
 #[cfg(test)]
@@ -1401,6 +1516,79 @@ mod tests {
             observed, b"OLD_PUBLIC_CONTENT",
             "pre-existing fd on 0644 target must never observe newly overwritten secret"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_error_explains_single_file_and_tar_usage_and_file_type_sniffer_works() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_p1_utils_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Directory input preserves "non-regular file" while giving friendly single-file + tar hint
+        let dir_err = open_regular_file_nonblocking(&dir, "Input not found").unwrap_err();
+        let msg = dir_err.to_string();
+        assert!(msg.contains("non-regular file"), "must preserve compat text: {}", msg);
+        assert!(msg.contains("directory"), "must mention directory: {}", msg);
+        assert!(msg.contains("tar -cf"), "must include tar archiving example: {}", msg);
+
+        // 2. Magic byte signatures across common formats + edge cases
+        assert_eq!(detect_file_type_from_bytes(b""), None);
+        assert_eq!(
+            detect_file_type_from_bytes(b"%PDF-1.7\n"),
+            Some(FileTypeHint { label: "PDF document", suggested_ext: "pdf" })
+        );
+        assert_eq!(
+            detect_file_type_from_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"),
+            Some(FileTypeHint { label: "PNG image", suggested_ext: "png" })
+        );
+        assert_eq!(
+            detect_file_type_from_bytes(b"PK\x03\x04rest"),
+            Some(FileTypeHint { label: "ZIP archive", suggested_ext: "zip" })
+        );
+        assert_eq!(
+            detect_file_type_from_bytes(&[0x1F, 0x8B, 0x08, 0x00]),
+            Some(FileTypeHint { label: "GZIP archive", suggested_ext: "gz" })
+        );
+        let mut tar_hdr = [0u8; 512];
+        tar_hdr[257..263].copy_from_slice(b"ustar\0");
+        assert_eq!(
+            detect_file_type_from_bytes(&tar_hdr),
+            Some(FileTypeHint { label: "TAR archive", suggested_ext: "tar" })
+        );
+        assert_eq!(
+            detect_file_type_from_bytes("你好，世界\nHello!\n".as_bytes()),
+            Some(FileTypeHint { label: "UTF-8 text", suggested_ext: "txt" })
+        );
+        // UTF-8 multibyte character truncated right at 512-byte boundary still recognized as UTF-8 text
+        let mut truncated_utf8 = vec![b'a'; 510];
+        truncated_utf8.extend_from_slice(&"中".as_bytes()[..2]);
+        assert_eq!(
+            detect_file_type_from_bytes(&truncated_utf8),
+            Some(FileTypeHint { label: "UTF-8 text", suggested_ext: "txt" })
+        );
+        // Unknown binary payload, short truncated invalid UTF-8 (<512B), and C1 control bytes return None
+        assert_eq!(detect_file_type_from_bytes(&[0x00, 0x01, 0x02, 0x99, 0xFE]), None);
+        assert_eq!(detect_file_type_from_bytes(b"hello\xE4\xB8"), None);
+        assert_eq!(detect_file_type_from_bytes("hello\u{009b}world".as_bytes()), None);
+        assert_eq!(detect_file_type_from_bytes(b"hello\x7fworld"), None);
+
+        // 3. detect_file_type_hint only inspects extensionless regular files (skips files with extensions & symlinks)
+        let extless_pdf = dir.join("a1b2c3d4e5f60718");
+        fs::write(&extless_pdf, b"%PDF-1.7\nbody").unwrap();
+        assert_eq!(
+            detect_file_type_hint(&extless_pdf),
+            Some(FileTypeHint { label: "PDF document", suggested_ext: "pdf" })
+        );
+
+        let named_pdf = dir.join("already_named.pdf");
+        fs::write(&named_pdf, b"%PDF-1.7\nbody").unwrap();
+        assert_eq!(detect_file_type_hint(&named_pdf), None);
+
+        let sym_extless = dir.join("symlink_no_ext");
+        std::os::unix::fs::symlink(&extless_pdf, &sym_extless).unwrap();
+        assert_eq!(detect_file_type_hint(&sym_extless), None);
 
         let _ = fs::remove_dir_all(&dir);
     }

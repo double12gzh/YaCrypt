@@ -1,6 +1,7 @@
-//! 内置文件浏览器弹窗按键导航、目录前缀选定与符号链接拦截
+//! 内置文件浏览器弹窗按键导航、实时过滤（`/`）、主目录跳转（`~`）、翻页/首尾跳转与符号链接拦截
 
 use super::super::{
+    text_edit::{apply_text_edit_key, TextEditResult},
     types::{is_backspace_key, plain_char},
     FileBrowserEntry, FileBrowserTarget, ModalState, StatusKind, TuiApp,
 };
@@ -9,7 +10,23 @@ use crossterm::event::{KeyCode, KeyEvent};
 use std::path::PathBuf;
 
 impl TuiApp {
+    fn file_browser_page_step(&self) -> usize {
+        // 与 centered_rect(76, 72) 渲染高度对齐：减去弹窗上下边框（2）与头部信息行（3~4），
+        // 下限为 1 以免在 80×12 等短终端中一次 PgDn 跳过未展示条目。
+        let modal_h = (u32::from(self.viewport_size.1) * 72 / 100) as usize;
+        modal_h.saturating_sub(6).max(1)
+    }
+
+    fn resolve_home_dir() -> Option<PathBuf> {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+    }
+
     fn apply_file_browser_dir_prefix(&mut self, target: FileBrowserTarget, formatted: String) {
+        self.reset_browser_filter();
+        self.text_cursor_from_end = 0;
         self.modal_error = None;
         if target == FileBrowserTarget::KeyExportOutput {
             if let Some(ModalState::ExportKeyBundle { fingerprint, display_name, force, .. }) =
@@ -45,6 +62,8 @@ impl TuiApp {
     }
 
     fn apply_file_browser_selected_file(&mut self, target: FileBrowserTarget, formatted: String) {
+        self.reset_browser_filter();
+        self.text_cursor_from_end = 0;
         self.modal_error = None;
         self.modal = ModalState::None;
         match target {
@@ -137,14 +156,85 @@ impl TuiApp {
         mut selected_idx: usize,
         mut show_hidden: bool,
     ) {
+        if self.browser_filter_editing {
+            self.handle_file_browser_filter_key(
+                key,
+                target,
+                current_dir,
+                entries,
+                selected_idx,
+                show_hidden,
+            );
+            return;
+        }
+
+        let visible_indices = self.browser_visible_indices(&entries);
+        let visible_len = visible_indices.len();
+        if visible_len == 0 {
+            selected_idx = 0;
+        } else if selected_idx >= visible_len {
+            selected_idx = visible_len - 1;
+        }
+        let page_step = self.file_browser_page_step();
         let ch = plain_char(key);
+
+        if key.code == KeyCode::Esc && !self.browser_filter.is_empty() {
+            self.reset_browser_filter();
+            self.modal_error = None;
+            self.modal = ModalState::FileBrowser {
+                target,
+                current_dir,
+                entries,
+                selected_idx: 0,
+                show_hidden,
+            };
+            return;
+        }
+        if ch == Some('/') {
+            self.browser_filter_editing = true;
+            self.browser_filter_cursor_from_end = 0;
+            self.modal_error = None;
+            self.modal =
+                ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
+            return;
+        }
+        if ch == Some('~') {
+            if let Some(home_dir) = Self::resolve_home_dir() {
+                self.open_file_browser_in_dir(target, home_dir, show_hidden);
+                return;
+            }
+            let warn = self.lang.pick(
+                "⚠️ Home directory ($HOME) is not set or inaccessible.",
+                "⚠️ 未配置主目录环境变量（$HOME）或目录不可访问。",
+            );
+            self.modal_error = Some(warn.into());
+            self.set_status(StatusKind::Warning, warn);
+            self.modal =
+                ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
+            return;
+        }
+
         if key.code == KeyCode::Up || ch == Some('k') {
             selected_idx = selected_idx.saturating_sub(1);
             self.modal_error = None;
         } else if key.code == KeyCode::Down || ch == Some('j') {
-            if selected_idx + 1 < entries.len() {
+            if selected_idx + 1 < visible_len {
                 selected_idx += 1;
             }
+            self.modal_error = None;
+        } else if key.code == KeyCode::PageUp {
+            selected_idx = selected_idx.saturating_sub(page_step);
+            self.modal_error = None;
+        } else if key.code == KeyCode::PageDown {
+            if visible_len > 0 {
+                selected_idx = selected_idx.saturating_add(page_step).min(visible_len - 1);
+            }
+            self.modal_error = None;
+        } else if key.code == KeyCode::Home || ch == Some('g') {
+            selected_idx = 0;
+            self.modal_error = None;
+        } else if key.code == KeyCode::End || ch == Some('G') {
+            selected_idx = visible_len.saturating_sub(1);
             self.modal_error = None;
         } else if ch == Some('.') {
             show_hidden = !show_hidden;
@@ -164,8 +254,8 @@ impl TuiApp {
                     | FileBrowserTarget::KeyExportOutput
             )
         {
-            let dir_path = entries
-                .get(selected_idx)
+            let chosen_entry = visible_indices.get(selected_idx).and_then(|&idx| entries.get(idx));
+            let dir_path = chosen_entry
                 .filter(|e| e.is_dir && !e.is_parent)
                 .map(|e| e.path.as_path())
                 .unwrap_or(current_dir.as_path());
@@ -176,7 +266,9 @@ impl TuiApp {
             self.apply_file_browser_dir_prefix(target, formatted);
             return;
         } else if matches!(key.code, KeyCode::Enter | KeyCode::Right) || ch == Some('l') {
-            if let Some(chosen) = entries.get(selected_idx) {
+            if let Some(chosen) =
+                visible_indices.get(selected_idx).and_then(|&idx| entries.get(idx))
+            {
                 if chosen.is_dir {
                     let next_dir = chosen.path.clone();
                     self.open_file_browser_in_dir(target, next_dir, show_hidden);
@@ -212,6 +304,55 @@ impl TuiApp {
                 }
             }
         }
+        self.modal =
+            ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
+    }
+
+    fn handle_file_browser_filter_key(
+        &mut self,
+        key: KeyEvent,
+        target: FileBrowserTarget,
+        current_dir: PathBuf,
+        entries: Vec<FileBrowserEntry>,
+        mut selected_idx: usize,
+        show_hidden: bool,
+    ) {
+        let visible_len = self.browser_visible_indices(&entries).len();
+        let page_step = self.file_browser_page_step();
+
+        if key.code == KeyCode::Esc {
+            self.reset_browser_filter();
+            selected_idx = 0;
+        } else if key.code == KeyCode::Enter {
+            self.browser_filter_editing = false;
+            self.browser_filter_cursor_from_end = 0;
+            if visible_len == 0 {
+                selected_idx = 0;
+            } else if selected_idx >= visible_len {
+                selected_idx = visible_len - 1;
+            }
+        } else if key.code == KeyCode::Up {
+            selected_idx = selected_idx.saturating_sub(1);
+        } else if key.code == KeyCode::Down {
+            if selected_idx + 1 < visible_len {
+                selected_idx += 1;
+            }
+        } else if key.code == KeyCode::PageUp {
+            selected_idx = selected_idx.saturating_sub(page_step);
+        } else if key.code == KeyCode::PageDown {
+            if visible_len > 0 {
+                selected_idx = selected_idx.saturating_add(page_step).min(visible_len - 1);
+            }
+        } else if apply_text_edit_key(
+            &mut self.browser_filter,
+            &mut self.browser_filter_cursor_from_end,
+            key,
+        ) == TextEditResult::Modified
+        {
+            selected_idx = 0;
+            self.modal_error = None;
+        }
+
         self.modal =
             ModalState::FileBrowser { target, current_dir, entries, selected_idx, show_hidden };
     }

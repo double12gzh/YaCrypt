@@ -14,11 +14,11 @@ use yacrypt_core::{
         validate_key_label, GeneratedKeys, KeyringEntry,
     },
     password::generate_auto_password,
-    utils::sanitize_for_terminal,
+    utils::{sanitize_for_terminal, validate_password_length},
     workflow::preflight_expect_key_backup_type,
     SigningKey,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(super) const MAX_PASSWORD_ATTEMPTS: usize = 3;
 
@@ -201,20 +201,175 @@ pub(super) fn prompt_symmetric_password_or_auto(
     }
 }
 
-/// 提示口令并解锁 Ed25519 签名私钥（交互式 TTY 遇到口令错误允许最多 3 次重试，带 Argon2id 进度条与 SIGINT 取消）
+/// 前置校验指定口令文件描述符的有效性（拒绝 `stdout`/`stderr`、越界、未打开或目录 FD），不读取字节也不关闭 FD
+pub(super) fn preflight_validate_passphrase_fd(fd: u32) -> Result<i32, Box<dyn std::error::Error>> {
+    if fd == 1 || fd == 2 {
+        return Err(format!(
+            "Refusing to read passphrase from fd {} (stdout/stderr); use fd 0 (stdin) or a readable fd >= 3",
+            fd
+        )
+        .into());
+    }
+    let raw_fd = i32::try_from(fd)
+        .map_err(|_| format!("Invalid file descriptor for --passphrase-fd: {}", fd))?;
+
+    #[cfg(unix)]
+    {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fstat` writes to valid `st` for the given integer fd and returns -1 on error (e.g. EBADF).
+        if unsafe { libc::fstat(raw_fd, st.as_mut_ptr()) } != 0 {
+            let io_err = io::Error::last_os_error();
+            return Err(format!("Cannot read passphrase from fd {}: {}", fd, io_err).into());
+        }
+        // SAFETY: `fstat` succeeded so `st` is initialized.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            return Err(format!("Refusing to read passphrase from directory fd {}", fd).into());
+        }
+        Ok(raw_fd)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = raw_fd;
+        Err("--passphrase-fd is only supported on Unix platforms".into())
+    }
+}
+
+/// 从指定的已打开文件描述符非交互读取单行口令（至 `\n` 或 EOF，自动剥离尾随 `\r\n`/`\n`，
+/// 严格限长 `MAX_PASSWORD_LENGTH`、拒绝 stdout/stderr/目录/NUL/非法 UTF-8，全程 `Zeroizing` 包装且不关闭 FD）
+pub(super) fn read_passphrase_from_fd(
+    fd: u32,
+    enforce_min_len: bool,
+) -> Result<Zeroizing<String>, Box<dyn std::error::Error>> {
+    let raw_fd = preflight_validate_passphrase_fd(fd)?;
+
+    #[cfg(unix)]
+    {
+        let mut raw = Zeroizing::new(Vec::<u8>::with_capacity(MAX_PASSWORD_LENGTH + 2));
+        let mut byte = 0u8;
+        loop {
+            // SAFETY: reads 1 byte from `raw_fd` into valid stack slot `byte`.
+            let n = unsafe { libc::read(raw_fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                byte.zeroize();
+                return Err(format!("Failed to read passphrase from fd {}: {}", fd, err).into());
+            }
+            let b = byte;
+            byte.zeroize();
+            if b == b'\n' {
+                break;
+            }
+            if b == 0 {
+                return Err(format!("Passphrase from fd {} contains forbidden NUL byte", fd).into());
+            }
+            // 允许末尾至多 1 字节 `\r`（稍后剥离），超出即立刻终止防内存耗尽
+            if raw.len() > MAX_PASSWORD_LENGTH {
+                return Err(format!(
+                    "Passphrase from fd {} exceeds maximum allowed length ({} bytes)",
+                    fd, MAX_PASSWORD_LENGTH
+                )
+                .into());
+            }
+            raw.push(b);
+        }
+
+        if raw.last() == Some(&b'\r') {
+            if let Some(mut cr) = raw.pop() {
+                cr.zeroize();
+            }
+        }
+        if raw.len() > MAX_PASSWORD_LENGTH {
+            return Err(format!(
+                "Passphrase from fd {} exceeds maximum allowed length ({} bytes)",
+                fd, MAX_PASSWORD_LENGTH
+            )
+            .into());
+        }
+
+        let pass = match String::from_utf8(std::mem::take(&mut *raw)) {
+            Ok(s) => Zeroizing::new(s),
+            Err(e) => {
+                let mut bad = e.into_bytes();
+                bad.zeroize();
+                return Err(format!("Passphrase from fd {} is not valid UTF-8", fd).into());
+            }
+        };
+
+        if pass.is_empty() {
+            return Err(format!("Passphrase read from fd {} is empty", fd).into());
+        }
+        if enforce_min_len {
+            validate_password_length(&pass)?;
+        }
+        Ok(pass)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (raw_fd, enforce_min_len);
+        Err("--passphrase-fd is only supported on Unix platforms".into())
+    }
+}
+
+/// 通过 `--passphrase-fd`（单次非交互）或交互式 TTY（最多 3 次口令重试）解锁私钥
+pub(super) fn unlock_private_key_with_source<T, F>(
+    prompt: &str,
+    passphrase_fd: Option<u32>,
+    mut attempt_fn: F,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnMut(&str) -> Result<T, CryptError>,
+{
+    if let Some(fd) = passphrase_fd {
+        let pass = read_passphrase_from_fd(fd, false)?;
+        return attempt_fn(&pass).map_err(|e| Box::new(e) as Box<dyn std::error::Error>);
+    }
+    prompt_private_key_password_with_retries(prompt, attempt_fn)
+}
+
+/// 通过 `--passphrase-fd`（单次非交互）或交互式 TTY（最多 3 次认证重试）解密纯口令对称文件
+pub(super) fn unlock_symmetric_with_source<T, F>(
+    prompt: &str,
+    passphrase_fd: Option<u32>,
+    mut attempt_fn: F,
+) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnMut(&str) -> Result<T, CryptError>,
+{
+    if let Some(fd) = passphrase_fd {
+        let pass = read_passphrase_from_fd(fd, false)?;
+        return attempt_fn(&pass).map_err(|e| Box::new(e) as Box<dyn std::error::Error>);
+    }
+    prompt_symmetric_password_with_retries(prompt, attempt_fn)
+}
+
+/// 提示口令（或从 `--passphrase-fd` 读取）并解锁 Ed25519 签名私钥
 pub(super) fn prompt_and_load_signing_key(
     sk_path: &Path,
+    passphrase_fd: Option<u32>,
 ) -> Result<SigningKey, Box<dyn std::error::Error>> {
-    prompt_private_key_password_with_retries("Enter signing private key password", |pass| {
+    unlock_private_key_with_source("Enter signing private key password", passphrase_fd, |pass| {
         run_with_cli_progress_symmetric(|ctrl| {
             load_signing_key_with_password_with_control(sk_path, pass, ctrl)
         })
     })
 }
 
-/// 交互式询问是否自动生成备份口令（默认高熵自动生成），否则读取用户确认口令
-pub(super) fn prompt_backup_password_choice(
+/// 交互式询问是否自动生成备份口令（或从 `--passphrase-fd` 读取 >=12 字符口令）
+pub(super) fn resolve_backup_password_choice(
+    passphrase_fd: Option<u32>,
 ) -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
+    if let Some(fd) = passphrase_fd {
+        return Ok(Some(read_passphrase_from_fd(fd, true)?));
+    }
     let auto_backup_pass = Confirm::new()
         .with_prompt("Auto-generate backup encryption password?")
         .default(true)
@@ -228,6 +383,20 @@ pub(super) fn prompt_backup_password_choice(
             None => Err("Failed to read backup password".into()),
         }
     }
+}
+
+/// 解析纯口令对称加密口令来源：`--auto-password` > `--passphrase-fd` > 交互式输入/回车自动生成
+pub(super) fn resolve_symmetric_encrypt_password(
+    auto_password: bool,
+    passphrase_fd: Option<u32>,
+) -> Result<(Zeroizing<String>, bool), Box<dyn std::error::Error>> {
+    if auto_password {
+        return Ok((generate_auto_password()?, true));
+    }
+    if let Some(fd) = passphrase_fd {
+        return Ok((read_passphrase_from_fd(fd, true)?, false));
+    }
+    prompt_symmetric_password_or_auto()
 }
 
 /// 打印自动生成口令（若启用）与本地别名提示

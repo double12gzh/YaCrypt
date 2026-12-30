@@ -17,7 +17,7 @@ fn is_wrap_whitespace(symbol: &str) -> bool {
 }
 
 /// 精确计算 `Paragraph::wrap(Wrap { trim: false })` 在指定内框宽度下对单行折行后的可见行数
-fn wrapped_line_count_untrimmed(line: &Line<'_>, max_width: u16) -> usize {
+pub(crate) fn wrapped_line_count_untrimmed(line: &Line<'_>, max_width: u16) -> usize {
     if max_width == 0 {
         return 0;
     }

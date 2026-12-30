@@ -246,15 +246,46 @@ pub(super) fn render_operation_summary_modal(
         lines.push(sig_line);
     }
 
+    if matches!(kind, SummaryKind::DecryptPubenc | SummaryKind::DecryptSymmetric) {
+        if let Some(hint) = app.last_decrypted_file_hint {
+            let hint_line = match app.lang {
+                UiLang::En => format!(
+                    "  Detected Type:      💡 {} (.{}) — consider renaming or specifying Output File",
+                    hint.label, hint.suggested_ext
+                ),
+                UiLang::Zh => format!(
+                    "  检测文件类型：      💡 {} (.{}) — 建议重命名补全后缀或指定输出路径",
+                    hint.label, hint.suggested_ext
+                ),
+            };
+            lines.push(Line::from(Span::styled(hint_line, Style::default().fg(Color::Cyan))));
+        }
+    }
+
     push_summary_companion_line(&mut lines, companion_instr, app.lang);
     lines.push(Line::from(""));
     push_summary_guidance_lines(&mut lines, kind, app.lang);
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
+    let is_encrypt = matches!(
+        kind,
+        SummaryKind::EncryptNewKeypair
+            | SummaryKind::EncryptExistingSigned
+            | SummaryKind::EncryptExistingUnsigned
+            | SummaryKind::EncryptSymmetric
+    );
+    let footer_hint = if is_encrypt {
+        app.lang.pick(
+            "  [d] Open in Decrypt  |  [Enter / Esc] Close  |  [?] Guide  |  [Shift+L] 中文",
+            "  [d] 填入解密页  |  [Enter / Esc] 关闭  |  [?] 文件说明  |  [Shift+L] EN",
+        )
+    } else {
         app.lang.pick(
             "  [Enter / Esc] Close  |  [?] Full File & Secrecy Guide  |  [Shift+L] 中文",
             "  [Enter / Esc] 关闭  |  [?] 打开完整文件与保密说明手册  |  [Shift+L] EN",
-        ),
+        )
+    };
+    lines.push(Line::from(Span::styled(
+        footer_hint,
         Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
     )));
 

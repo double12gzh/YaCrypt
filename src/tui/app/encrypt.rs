@@ -1,5 +1,6 @@
 use super::{
-    types::{is_backspace_key, is_clear_line_key, plain_char},
+    text_edit::apply_text_edit_key,
+    types::plain_char,
     worker::{BackgroundJobKind, BackgroundJobOutcome},
     FileBrowserTarget, ModalState, PasswordAction, StatusKind, TuiApp,
 };
@@ -43,26 +44,31 @@ impl TuiApp {
             return;
         }
 
+        if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
+            self.enc_editing = false;
+            self.text_cursor_from_end = 0;
+            return;
+        }
+
         let target = match self.enc_focus {
             0 => &mut self.enc_input_path,
             1 => &mut self.enc_output_path,
             _ => &mut self.enc_external_pub_path,
         };
+        let _ = apply_text_edit_key(target, &mut self.text_cursor_from_end, key);
+    }
 
-        if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
-            self.enc_editing = false;
-            return;
-        }
-        if is_clear_line_key(key) {
-            target.clear();
-            return;
-        }
-        if is_backspace_key(key) {
-            target.pop();
-            return;
-        }
-        if let Some(c) = plain_char(key) {
-            target.push(c);
+    fn step_encrypt_focus(&mut self, forward: bool) {
+        const FIELD_COUNT: usize = 8;
+        for _ in 0..FIELD_COUNT {
+            self.enc_focus = if forward {
+                (self.enc_focus + 1) % FIELD_COUNT
+            } else {
+                (self.enc_focus + FIELD_COUNT - 1) % FIELD_COUNT
+            };
+            if !self.is_encrypt_field_na(self.enc_focus) {
+                break;
+            }
         }
     }
 
@@ -88,7 +94,6 @@ impl TuiApp {
     where
         F: FnMut(&Self),
     {
-        const FIELD_COUNT: usize = 8;
         let total_modes = self.total_encrypt_recipient_modes();
         let ext_choice = self.external_recipient_choice_idx();
         let ch = plain_char(key);
@@ -106,7 +111,7 @@ impl TuiApp {
                     self.open_file_browser(FileBrowserTarget::EncryptOutput);
                     return;
                 }
-                3 => {
+                3 if !self.is_encrypt_field_na(3) => {
                     self.enc_key_choice = ext_choice;
                     self.open_recipient_pubkey_browser();
                     return;
@@ -116,11 +121,11 @@ impl TuiApp {
         }
 
         if key.code == KeyCode::Up || ch == Some('k') {
-            self.enc_focus = (self.enc_focus + FIELD_COUNT - 1) % FIELD_COUNT;
+            self.step_encrypt_focus(false);
             return;
         }
         if key.code == KeyCode::Down || ch == Some('j') {
-            self.enc_focus = (self.enc_focus + 1) % FIELD_COUNT;
+            self.step_encrypt_focus(true);
             return;
         }
         if (key.code == KeyCode::Left || ch == Some('h')) && self.enc_focus == 2 {
@@ -146,7 +151,9 @@ impl TuiApp {
         if ch == Some(' ') {
             match self.enc_focus {
                 4 if self.enc_key_choice >= 2 => self.enc_sign_file = !self.enc_sign_file,
-                5 => self.enc_no_instructions = !self.enc_no_instructions,
+                5 if !self.is_encrypt_field_na(5) => {
+                    self.enc_no_instructions = !self.enc_no_instructions
+                }
                 6 => self.enc_force = !self.enc_force,
                 _ => {}
             }
@@ -154,14 +161,20 @@ impl TuiApp {
         }
         if key.code == KeyCode::Enter || ch == Some('e') {
             match self.enc_focus {
-                0 | 1 => self.enc_editing = true,
+                0 | 1 => {
+                    self.enc_editing = true;
+                    self.text_cursor_from_end = 0;
+                }
                 2 => self.enc_key_choice = (self.enc_key_choice + 1) % total_modes,
-                3 => {
+                3 if !self.is_encrypt_field_na(3) => {
                     self.enc_key_choice = ext_choice;
                     self.enc_editing = true;
+                    self.text_cursor_from_end = 0;
                 }
                 4 if self.enc_key_choice >= 2 => self.cycle_encrypt_signing_key(true),
-                5 => self.enc_no_instructions = !self.enc_no_instructions,
+                5 if !self.is_encrypt_field_na(5) => {
+                    self.enc_no_instructions = !self.enc_no_instructions
+                }
                 6 => self.enc_force = !self.enc_force,
                 7 => self.trigger_encrypt_action_with_hook(pre_heavy_op),
                 _ => {}
@@ -246,6 +259,7 @@ impl TuiApp {
         if self.enc_key_choice == 0 {
             self.clear_secret_buffers();
             self.label_input_buf.clear();
+            self.text_cursor_from_end = 0;
             self.pending_encrypt_output = Some(planned_out);
             self.modal_error = None;
             self.modal =

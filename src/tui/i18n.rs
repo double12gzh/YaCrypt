@@ -204,6 +204,8 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             Line::from("  • 交换公钥给他人：在 [1] 密钥环按 `e` 导出 / 按 `i` 导入，或 CLI 运行 `yacrypt key-export <别名>` / `yacrypt key-import <包> --label <名>`。"),
             Line::from("  • 复制 Bech32m 公钥：在 [1] 密钥环按 `y` 打开无边框复制视图，或 CLI 运行 `yacrypt key-show [别名] [--x25519-only|--ed25519-only]`。"),
             Line::from("  • 只读备份完好性自检：在 [1] 密钥环按 `v` 演练解锁双私钥并核验 0700/0600 权限（零落盘），或 CLI 运行 `yacrypt key-verify [别名]`。"),
+            Line::from("  • TUI 快捷衔接：[1] 密钥环按 `d`/`s` 直达解密页设私钥/签名方，加密摘要按 `[d]` 预填密文；文件浏览器支持 `/` 过滤与 `~` 回主目录。"),
+            Line::from("  • CLI 脚本自动化：通过 `--passphrase-fd <FD>` 安全传口令，并可用 `inspect --json` / `key-list --json` 获取结构化元数据。"),
             Line::from(Span::styled("  • 临时电脑用完提醒：拷贝走私钥备份后，记得清理该机 keystore 与明文文件。", dim_style)),
         ],
         UiLang::En => vec![
@@ -284,6 +286,8 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             Line::from("  • Exchange keys with peers: Press `e` (export) / `i` (import) in [1] Keyring, or CLI `yacrypt key-export <label>` / `yacrypt key-import <file>`."),
             Line::from("  • Copy Bech32m public keys: Press `y` in [1] Keyring for borderless copy view, or CLI `yacrypt key-show [label] [--x25519-only|--ed25519-only]`."),
             Line::from("  • Read-only backup self-check: Press `v` in [1] Keyring to test-unlock both keys & audit 0700/0600 perms (zero writes), or CLI `yacrypt key-verify [label]`."),
+            Line::from("  • TUI shortcuts: Press `d`/`s` in [1] Keyring to set Decrypt Key / Expected Signer, `[d]` in Encrypt Summary to pre-fill Decrypt, `/` to filter & `~` for Home in File Browser."),
+            Line::from("  • CLI scripting: Use `--passphrase-fd <FD>` for non-interactive passphrases and `inspect --json` / `key-list --json` for structured metadata."),
             Line::from(Span::styled("  • Shared machines: After copying keys out, wipe plaintext & local keystore.", dim_style)),
         ],
     }

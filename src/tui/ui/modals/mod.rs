@@ -5,7 +5,7 @@ mod forms;
 mod help;
 mod summary;
 
-pub(crate) use help::help_guide_max_scroll;
+pub(crate) use help::{help_guide_max_scroll, wrapped_line_count_untrimmed};
 
 use crate::tui::app::{ModalState, TuiApp};
 use ratatui::{

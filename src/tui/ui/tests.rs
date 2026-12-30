@@ -1109,3 +1109,458 @@ fn keyring_80x24_empty_peer_scroll_and_ctrl_c_race_warning_do_not_clip() {
         );
     }
 }
+
+#[test]
+fn p1_renders_encrypt_preflight_decrypt_edit_noise_reduction_and_na_dimming() {
+    use yacrypt_core::pubkey::{encode_ed25519_pubkey, encode_x25519_pubkey};
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_ui_p1_preflight_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample = dir.join("memo.txt");
+    std::fs::write(&sample, vec![b'A'; 4096]).unwrap();
+    let existing_out = dir.join("exists.pubenc");
+    std::fs::write(&existing_out, b"occupied").unwrap();
+    let subdir = dir.join("my_folder");
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    let mut app = TuiApp::new(dir.join("ks"));
+    app.switch_tab(ActiveTab::Encrypt);
+
+    // 1. Live preflight: file size, SCFv3, output conflict warning, and instant Bech32m validation
+    app.enc_input_path = sample.to_string_lossy().to_string();
+    app.enc_output_path = existing_out.to_string_lossy().to_string();
+    app.enc_key_choice = app.external_recipient_choice_idx();
+    let valid_x = encode_x25519_pubkey(&[0x42u8; 32]);
+    app.enc_external_pub_path = valid_x.clone();
+
+    let out_ok = render_logical_text(&mut term, &app);
+    assert!(out_ok.contains("SCFv3"), "missing SCFv3 protocol:\n{}", out_ok);
+    assert!(out_ok.contains("4.0 KiB"), "missing live file size:\n{}", out_ok);
+    assert!(out_ok.contains("Already exists"), "missing output conflict warning:\n{}", out_ok);
+    assert!(
+        out_ok.contains("Valid Bech32m X25519"),
+        "missing live Bech32m validation OK:\n{}",
+        out_ok
+    );
+
+    // Wrong algorithm Ed25519 key pasted into external X25519 field triggers immediate error
+    app.enc_external_pub_path = encode_ed25519_pubkey(&[0x11u8; 32]);
+    let out_wrong_algo = render_logical_text(&mut term, &app);
+    assert!(
+        out_wrong_algo.contains("Ed25519 signing public key"),
+        "missing cross-algorithm Bech32m error:\n{}",
+        out_wrong_algo
+    );
+
+    // 1-char typo triggers Bech32m checksum error immediately
+    let mut typo = valid_x.into_bytes();
+    let last = typo.len() - 1;
+    typo[last] = if typo[last] == b'q' { b'p' } else { b'q' };
+    app.enc_external_pub_path = String::from_utf8(typo).unwrap();
+    let out_typo = render_logical_text(&mut term, &app);
+    assert!(out_typo.contains("Invalid Bech32m"), "missing Bech32m checksum error:\n{}", out_typo);
+
+    // Directory input shows friendly tar archiving hint in preflight
+    app.enc_input_path = subdir.to_string_lossy().to_string();
+    let out_dir = render_logical_text(&mut term, &app);
+    assert!(out_dir.contains("tar -cf"), "missing directory tar hint:\n{}", out_dir);
+
+    // 2. [3] Decrypt path editing noise reduction: muted gray typing hint while NotFound in edit mode,
+    //    then full red error once edit mode finishes
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_focus = 0;
+    app.dec_editing = true;
+    app.dec_input_path = dir.join("not_finished_typing").to_string_lossy().to_string();
+    app.update_decrypt_inspection();
+    assert!(app.dec_inspect_is_not_found);
+    let typing_render = render_logical_text(&mut term, &app);
+    assert!(
+        typing_render.contains("Typing path"),
+        "expected gentle typing hint while editing missing path:\n{}",
+        typing_render
+    );
+    assert!(
+        !typing_render.contains("❌"),
+        "must not flash red ❌ while user is still typing a non-existent path:\n{}",
+        typing_render
+    );
+
+    app.dec_editing = false;
+    let done_render = render_logical_text(&mut term, &app);
+    assert!(
+        done_render.contains("❌"),
+        "should show full error after exiting edit mode:\n{}",
+        done_render
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_renders_password_badges_ctrl_r_browser_highlights_summary_and_keyring_scroll() {
+    use yacrypt_core::utils::FileTypeHint;
+
+    let mut term = Terminal::new(TestBackend::new(100, 26)).unwrap();
+    let mut app = TuiApp::new(PathBuf::from("non_existent_keystore_for_test"));
+
+    // 1. Live password length badges (8/12 -> 14 chars ✓) and Ctrl+R zero-copy reveal
+    app.password_buf = Zeroizing::new("short123".into()); // 8 chars
+    app.confirm_buf = Zeroizing::new("short123".into());
+    app.modal = ModalState::SymmetricPassword { focus_field: 0 };
+    let sym_short = render_logical_text(&mut term, &app);
+    assert!(sym_short.contains("8/12 chars"), "missing 8/12 badge:\n{}", sym_short);
+    assert!(!sym_short.contains("short123"), "password must be hidden by default:\n{}", sym_short);
+
+    app.password_buf = Zeroizing::new("VeryStrongPass".into()); // 14 chars
+    app.confirm_buf = Zeroizing::new("VeryStrongPass".into());
+    app.modal_password_reveal = true;
+    app.modal = ModalState::NewKeypair { for_encrypt: false, auto_generate: false, focus_field: 1 };
+    let nk_revealed = render_logical_text(&mut term, &app);
+    assert!(nk_revealed.contains("14 chars ✓"), "missing green 14 chars ✓ badge:\n{}", nk_revealed);
+    assert!(
+        nk_revealed.contains("VeryStrongPass"),
+        "Ctrl+R reveal must display password text:\n{}",
+        nk_revealed
+    );
+
+    app.modal = ModalState::ChangeKeyPassword {
+        fingerprint: "A".repeat(64),
+        display_name: "alice".into(),
+        focus_field: 1,
+    };
+    let ch_revealed = render_logical_text(&mut term, &app);
+    assert!(ch_revealed.contains("14 chars ✓") && ch_revealed.contains("Ctrl+R"));
+    app.modal_password_reveal = false;
+
+    // 2. OperationSummary shows [d] on encrypt and detected file type hint on decrypt
+    app.modal = ModalState::OperationSummary {
+        kind: SummaryKind::EncryptSymmetric,
+        output_path: PathBuf::from("/tmp/a1b2c3d4e5f60718.enc"),
+        key_fingerprint: None,
+        verified_signer_fp: None,
+        companion_instr: CompanionInstrStatus::None,
+    };
+    let enc_sum = render_logical_text(&mut term, &app);
+    assert!(enc_sum.contains("[d] Open in Decrypt"), "enc summary missing [d] hint:\n{}", enc_sum);
+
+    app.last_decrypted_file_hint =
+        Some(FileTypeHint { label: "PDF document", suggested_ext: "pdf" });
+    app.modal = ModalState::OperationSummary {
+        kind: SummaryKind::DecryptPubenc,
+        output_path: PathBuf::from("/tmp/a1b2c3d4e5f60718"),
+        key_fingerprint: Some("A".repeat(64)),
+        verified_signer_fp: Some("A".repeat(64)),
+        companion_instr: CompanionInstrStatus::None,
+    };
+    let dec_sum = render_logical_text(&mut term, &app);
+    assert!(
+        dec_sum.contains("PDF document (.pdf)"),
+        "decrypt summary missing detected file type hint:\n{}",
+        dec_sum
+    );
+    app.last_decrypted_file_hint = None;
+
+    // 3. FileBrowser highlights .pubenc/.enc in bold green on DecryptInput and renders filter bar
+    app.modal = ModalState::FileBrowser {
+        target: crate::tui::app::FileBrowserTarget::DecryptInput,
+        current_dir: PathBuf::from("/tmp/fb"),
+        entries: vec![
+            crate::tui::app::FileBrowserEntry {
+                name: "readme.txt".into(),
+                path: PathBuf::from("/tmp/fb/readme.txt"),
+                is_dir: false,
+                is_parent: false,
+                is_symlink: false,
+                size: 10,
+            },
+            crate::tui::app::FileBrowserEntry {
+                name: "secret.pubenc".into(),
+                path: PathBuf::from("/tmp/fb/secret.pubenc"),
+                is_dir: false,
+                is_parent: false,
+                is_symlink: false,
+                size: 1200,
+            },
+        ],
+        selected_idx: 0,
+        show_hidden: false,
+    };
+    term.draw(|f| render(f, &app)).unwrap();
+    let buf = term.backend().buffer();
+    let mut found_green_pubenc = false;
+    for y in buf.area.y..buf.area.bottom() {
+        let mut row = String::new();
+        let mut has_green_bold = false;
+        for x in buf.area.x..buf.area.right() {
+            let cell = &buf[(x, y)];
+            row.push_str(cell.symbol());
+            if cell.fg == Color::Green && cell.modifier.contains(Modifier::BOLD) {
+                has_green_bold = true;
+            }
+        }
+        if row.contains("secret.pubenc") && has_green_bold {
+            found_green_pubenc = true;
+        }
+    }
+    assert!(found_green_pubenc, "DecryptInput FileBrowser must highlight .pubenc in bold green");
+
+    app.browser_filter = "pub".into();
+    app.browser_filter_editing = true;
+    let fb_filtered = render_logical_text(&mut term, &app);
+    assert!(fb_filtered.contains("Filter:") && fb_filtered.contains("secret.pubenc"));
+    assert!(!fb_filtered.contains("readme.txt"));
+    app.browser_filter.clear();
+    app.browser_filter_editing = false;
+
+    // 4. [1] Keyring narrow split viewport (60x14) shows scroll indicator and scrolls to bottom line
+    app.modal = ModalState::None;
+    app.switch_tab(ActiveTab::Keyring);
+    app.keyring = vec![KeyringEntry {
+        fingerprint: "A".repeat(64),
+        label: Some("alice".into()),
+        ed25519_pub_path: Some(PathBuf::from("/tmp/ks/public.asc")),
+        ed25519_enc_path: Some(PathBuf::from("/tmp/ks/private.asc.enc")),
+        x25519_pub_path: Some(PathBuf::from("/tmp/ks/x25519_public.asc")),
+        x25519_enc_path: Some(PathBuf::from("/tmp/ks/x25519_private.asc.enc")),
+        instr_path: Some(PathBuf::from("/tmp/ks/recovery.txt")),
+    }];
+    let mut term_narrow = Terminal::new(TestBackend::new(60, 14)).unwrap();
+    app.set_viewport_size(60, 14);
+    let max_scroll = super::keyring_detail_max_scroll(&app, 60, 14);
+    assert!(max_scroll > 0, "expected overflow scrolling in 60x14 Keyring details");
+    app.keyring_detail_scroll = max_scroll;
+    let scrolled = render_logical_text(&mut term_narrow, &app);
+    assert!(
+        scrolled.contains(&format!("({}/{}", max_scroll, max_scroll)),
+        "narrow Keyring details missing scroll counter in title:\n{}",
+        scrolled
+    );
+    assert!(
+        scrolled.contains("Keystore:"),
+        "scrolling to max_scroll must reveal bottom Keystore line:\n{}",
+        scrolled
+    );
+}
+
+fn row_has_green_bold(buf: &ratatui::buffer::Buffer, needle: &str) -> bool {
+    for y in buf.area.y..buf.area.bottom() {
+        let mut row = String::new();
+        let mut green_bold = false;
+        for x in buf.area.x..buf.area.right() {
+            let cell = &buf[(x, y)];
+            row.push_str(cell.symbol());
+            if cell.fg == Color::Green && cell.modifier.contains(Modifier::BOLD) {
+                green_bold = true;
+            }
+        }
+        if row.contains(needle) && green_bold {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn p1_80x24_encrypt_decrypt_tabs_and_focus_scroll_never_clip() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_ui_p1_80x24_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Standard 80x24 in BOTH En & Zh MUST keep Overwrite + Action buttons visible on [2] Encrypt and [3] Decrypt
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let mut app = TuiApp::new(dir.join("ks"));
+    for (lang, enc_ovr, enc_btn, dec_ovr, dec_btn) in [
+        (
+            UiLang::En,
+            "7. Overwrite:",
+            "[ 🚀 Execute Encryption ]",
+            "6. Overwrite:",
+            "[ 🔓 Decrypt & Verify ]",
+        ),
+        (
+            UiLang::Zh,
+            "7. 覆盖输出:",
+            "[ 🚀 开始加密 (Enter) ]",
+            "6. 覆盖输出:",
+            "[ 🔓 解密并验签 ]",
+        ),
+    ] {
+        app.lang = lang;
+        app.switch_tab(ActiveTab::Encrypt);
+        let enc_80 = render_logical_text(&mut term80, &app);
+        assert!(
+            enc_80.contains(enc_ovr),
+            "80x24 {:?} Encrypt clipped Overwrite:\n{}",
+            lang,
+            enc_80
+        );
+        assert!(enc_80.contains(enc_btn), "80x24 {:?} Encrypt clipped Action:\n{}", lang, enc_80);
+        assert!(enc_80.contains("SCFv3"), "80x24 {:?} Encrypt missing SCFv3:\n{}", lang, enc_80);
+
+        // Symmetric mode Field 4 must display N/A — Symmetric (never misleading "press Enter or 'f'")
+        app.enc_key_choice = 1;
+        let sym_80 = render_logical_text(&mut term80, &app);
+        assert!(!sym_80.contains("press Enter or 'f'"), "symmetric Field 4 misled:\n{}", sym_80);
+        assert!(
+            sym_80.contains("SGPGv3"),
+            "80x24 {:?} symmetric missing SGPGv3:\n{}",
+            lang,
+            sym_80
+        );
+        app.enc_key_choice = 0;
+
+        app.switch_tab(ActiveTab::Decrypt);
+        let dec_80 = render_logical_text(&mut term80, &app);
+        assert!(
+            dec_80.contains(dec_ovr),
+            "80x24 {:?} Decrypt clipped Overwrite:\n{}",
+            lang,
+            dec_80
+        );
+        assert!(dec_80.contains(dec_btn), "80x24 {:?} Decrypt clipped Action:\n{}", lang, dec_80);
+    }
+
+    // 2. Focus-tracking scroll keeps Action button visible on tiny 60x14 tmux pane with long wrapped paths
+    app.lang = UiLang::En;
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = "/tmp/".to_string() + &"very_long_segment/".repeat(8) + "report.pdf";
+    app.enc_focus = 7;
+    let mut term_tiny = Terminal::new(TestBackend::new(60, 14)).unwrap();
+    let tiny_enc = render_logical_text(&mut term_tiny, &app);
+    assert!(
+        tiny_enc.contains("▶ Action:")
+            && tiny_enc.contains("Execute")
+            && tiny_enc.contains("Encryption ]"),
+        "60x14 focus-scroll must keep focused Action button visible:\n{}",
+        tiny_enc
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p1_edit_dir_noise_fifo_preflight_and_browser_asc_highlight() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_ui_p1_edge_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("nested_folder");
+    std::fs::create_dir_all(&sub).unwrap();
+
+    let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    let mut app = TuiApp::new(dir.join("ks"));
+
+    // 1. Edit-mode directory prefix noise reduction on [3] Decrypt & [2] Encrypt
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_focus = 0;
+    app.dec_editing = true;
+    app.dec_input_path = sub.to_string_lossy().to_string();
+    app.update_decrypt_inspection();
+    assert!(app.dec_inspect_is_dir);
+    let dec_dir_editing = render_logical_text(&mut term, &app);
+    assert!(
+        dec_dir_editing.contains("Typing path") && !dec_dir_editing.contains("❌"),
+        "Decrypt editing directory prefix must stay muted gray:\n{}",
+        dec_dir_editing
+    );
+    app.dec_editing = false;
+    let dec_dir_done = render_logical_text(&mut term, &app);
+    assert!(
+        dec_dir_done.contains("❌") && dec_dir_done.contains("tar -cf"),
+        "Decrypt finished editing directory must show red error + tar hint:\n{}",
+        dec_dir_done
+    );
+
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_focus = 0;
+    app.enc_editing = true;
+    app.enc_input_path = sub.to_string_lossy().to_string();
+    assert!(!render_logical_text(&mut term, &app).contains("❌ Directory"));
+    app.enc_focus = 3;
+    app.enc_key_choice = app.external_recipient_choice_idx();
+    app.enc_external_pub_path = sub.to_string_lossy().to_string();
+    let enc_ext_dir_editing = render_logical_text(&mut term, &app);
+    assert!(
+        enc_ext_dir_editing.contains("typing ycxpub1")
+            && !enc_ext_dir_editing.contains("External Key: ❌"),
+        "Encrypt editing external pubkey directory prefix must stay muted gray:\n{}",
+        enc_ext_dir_editing
+    );
+    app.enc_editing = false;
+
+    // 2. [2] Encrypt preflight MUST NOT block on FIFO in input or external pubkey path
+    #[cfg(unix)]
+    {
+        let fifo = dir.join("trap_preflight.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        app.enc_input_path = fifo.to_string_lossy().to_string();
+        app.enc_external_pub_path = fifo.to_string_lossy().to_string();
+        let fifo_render = render_logical_text(&mut term, &app);
+        assert!(fifo_render.contains("Non-regular file"), "FIFO input preflight:\n{}", fifo_render);
+        assert!(fifo_render.contains("non-regular file"), "FIFO ext key:\n{}", fifo_render);
+    }
+
+    // 3. FileBrowser highlights .asc on KeyImportBundle & excludes .asc.enc on DecryptInput
+    app.modal = ModalState::FileBrowser {
+        target: crate::tui::app::FileBrowserTarget::KeyImportBundle,
+        current_dir: dir.clone(),
+        entries: vec![
+            crate::tui::app::FileBrowserEntry {
+                name: "other.txt".into(),
+                path: dir.join("other.txt"),
+                is_dir: false,
+                is_parent: false,
+                is_symlink: false,
+                size: 10,
+            },
+            crate::tui::app::FileBrowserEntry {
+                name: "peer_bundle.asc".into(),
+                path: dir.join("peer_bundle.asc"),
+                is_dir: false,
+                is_parent: false,
+                is_symlink: false,
+                size: 200,
+            },
+        ],
+        selected_idx: 0,
+        show_hidden: false,
+    };
+    term.draw(|f| render(f, &app)).unwrap();
+    assert!(
+        row_has_green_bold(term.backend().buffer(), "peer_bundle.asc"),
+        "KeyImportBundle FileBrowser must highlight .asc in bold green"
+    );
+
+    app.modal = ModalState::FileBrowser {
+        target: crate::tui::app::FileBrowserTarget::DecryptInput,
+        current_dir: dir.clone(),
+        entries: vec![
+            crate::tui::app::FileBrowserEntry {
+                name: "other.txt".into(),
+                path: dir.join("other.txt"),
+                is_dir: false,
+                is_parent: false,
+                is_symlink: false,
+                size: 10,
+            },
+            crate::tui::app::FileBrowserEntry {
+                name: "private_AAAA.asc.enc".into(),
+                path: dir.join("private_AAAA.asc.enc"),
+                is_dir: false,
+                is_parent: false,
+                is_symlink: false,
+                size: 200,
+            },
+        ],
+        selected_idx: 0,
+        show_hidden: false,
+    };
+    term.draw(|f| render(f, &app)).unwrap();
+    assert!(
+        !row_has_green_bold(term.backend().buffer(), "private_AAAA.asc.enc"),
+        "DecryptInput must NOT highlight .asc.enc private key backups"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

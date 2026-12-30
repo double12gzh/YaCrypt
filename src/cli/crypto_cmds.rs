@@ -3,10 +3,9 @@
 use super::{
     helpers::{
         is_interactive_tty, preflight_validate_new_label, print_generated_keys_notice,
-        prompt_and_load_signing_key, prompt_backup_password_choice,
-        prompt_private_key_password_with_retries, prompt_symmetric_password_or_auto,
-        prompt_symmetric_password_with_retries, resolve_optional_signing_key, safe_path,
-        select_keyring_entry_interactively, sgpg_non_file_guidance,
+        prompt_and_load_signing_key, resolve_backup_password_choice, resolve_optional_signing_key,
+        resolve_symmetric_encrypt_password, safe_path, select_keyring_entry_interactively,
+        sgpg_non_file_guidance, unlock_private_key_with_source, unlock_symmetric_with_source,
     },
     progress::{run_with_cli_progress, run_with_cli_progress_symmetric},
 };
@@ -20,11 +19,11 @@ use yacrypt_core::{
     keystore::{
         resolve_decrypt_key_arg, resolve_recipient_key_target, scan_keystore, ResolvedRecipientKey,
     },
-    password::generate_auto_password,
     pubkey::encode_x25519_pubkey,
     utils::{
-        companion_instructions_path, default_pubenc_output_path, preflight_check_input_file,
-        preflight_check_output_path, preflight_check_output_path_against, sanitize_for_terminal,
+        companion_instructions_path, default_pubenc_output_path, detect_file_type_hint,
+        preflight_check_input_file, preflight_check_output_path,
+        preflight_check_output_path_against, sanitize_for_terminal,
     },
     workflow::{
         encrypt_workflow_with_existing_key_in_dir_with_control,
@@ -46,8 +45,32 @@ pub struct EncryptCliArgs<'a> {
     pub input: &'a Path,
     pub output: Option<&'a Path>,
     pub mode: EncryptCliMode<'a>,
+    pub passphrase_fd: Option<u32>,
     pub write_instructions: bool,
     pub force: bool,
+}
+
+/// `yacrypt decrypt` 子命令参数包
+#[allow(clippy::struct_excessive_bools)]
+pub struct DecryptCliArgs<'a> {
+    pub input: &'a Path,
+    pub private_key: Option<&'a str>,
+    pub output: Option<&'a Path>,
+    pub signer: Option<&'a str>,
+    pub passphrase_fd: Option<u32>,
+    pub require_signature: bool,
+    pub allow_unsigned: bool,
+    pub symmetric: bool,
+    pub force: bool,
+}
+
+fn maybe_print_detected_file_type_hint(out_path: &Path) {
+    if let Some(hint) = detect_file_type_hint(out_path) {
+        println!(
+            "💡 Detected file type: {} (.{}) — rename to add '.{}' or re-run with '-o <name>.{}'",
+            hint.label, hint.suggested_ext, hint.suggested_ext, hint.suggested_ext
+        );
+    }
 }
 
 enum BareEncryptMode {
@@ -130,16 +153,13 @@ fn run_symmetric_encrypt_cli(
     input: &Path,
     output: Option<&Path>,
     auto_password: bool,
+    passphrase_fd: Option<u32>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let prepared = PreparedSymmetricEncrypt::prepare(input, output, force)?;
 
     println!("🔐 Encrypting file in symmetric password mode (SGPGv3 STREAM + CTX)...");
-    let (pass, was_auto) = if auto_password {
-        (generate_auto_password()?, true)
-    } else {
-        prompt_symmetric_password_or_auto()?
-    };
+    let (pass, was_auto) = resolve_symmetric_encrypt_password(auto_password, passphrase_fd)?;
 
     let out_path =
         run_with_cli_progress_symmetric(|ctrl| prepared.execute_with_control(&pass, ctrl))?;
@@ -162,6 +182,7 @@ fn run_existing_key_encrypt_cli(
     planned_out: &Path,
     key_target: &ResolvedRecipientKey,
     resolved_sk_path: Option<&Path>,
+    passphrase_fd: Option<u32>,
     write_instructions: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -178,7 +199,7 @@ fn run_existing_key_encrypt_cli(
     }
 
     let loaded_sk = match resolved_sk_path {
-        Some(sk_path) => Some(prompt_and_load_signing_key(sk_path)?),
+        Some(sk_path) => Some(prompt_and_load_signing_key(sk_path, passphrase_fd)?),
         None => None,
     };
 
@@ -254,13 +275,14 @@ fn run_new_key_encrypt_cli(
     input: &Path,
     planned_out: &Path,
     label: Option<&str>,
+    passphrase_fd: Option<u32>,
     write_instructions: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     preflight_validate_new_label(keystore_dir, label)?;
 
     println!("🔐 Step 1/2: Generating keypair and encrypting keys...");
-    let user_pass = prompt_backup_password_choice()?;
+    let user_pass = resolve_backup_password_choice(passphrase_fd)?;
     let outcome = run_with_cli_progress(|ctrl| {
         encrypt_workflow_with_new_keys_opts_with_control(
             keystore_dir,
@@ -310,12 +332,14 @@ fn run_new_key_encrypt_cli(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_encrypt_file_with_key_cli(
     keystore_dir: &Path,
     input: &Path,
     public_key: Option<&str>,
     output: Option<&Path>,
     sign_key: Option<&str>,
+    passphrase_fd: Option<u32>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     preflight_check_input_file(input, "Input file not found")?;
@@ -363,7 +387,7 @@ pub fn cmd_encrypt_file_with_key_cli(
     }
 
     let loaded_sk = match resolved_sign_key {
-        Some(ref sk_path) => Some(prompt_and_load_signing_key(sk_path)?),
+        Some(ref sk_path) => Some(prompt_and_load_signing_key(sk_path, passphrase_fd)?),
         None => None,
     };
 
@@ -402,10 +426,20 @@ pub fn cmd_encrypt_workflow(
     preflight_check_input_file(args.input, "Input file not found")?;
 
     match args.mode {
-        EncryptCliMode::Symmetric { auto_password } => {
-            run_symmetric_encrypt_cli(args.input, args.output, auto_password, args.force)
-        }
+        EncryptCliMode::Symmetric { auto_password } => run_symmetric_encrypt_cli(
+            args.input,
+            args.output,
+            auto_password,
+            args.passphrase_fd,
+            args.force,
+        ),
         EncryptCliMode::ExistingKey { key: key_arg, sign_key } => {
+            if args.passphrase_fd.is_some() && sign_key.is_none() {
+                return Err(
+                    "--passphrase-fd is not used when encrypting with a recipient public key without --sign-key; pass --sign-key or omit --passphrase-fd"
+                        .into(),
+                );
+            }
             let planned_out = match args.output {
                 Some(p) => p.to_path_buf(),
                 None => default_pubenc_output_path(args.input),
@@ -436,6 +470,7 @@ pub fn cmd_encrypt_workflow(
                 &planned_out,
                 &key_target,
                 resolved_sk_path.as_deref(),
+                args.passphrase_fd,
                 args.write_instructions,
                 args.force,
             )
@@ -447,8 +482,8 @@ pub fn cmd_encrypt_workflow(
             };
             preflight_check_output_path(Some(args.input), &planned_out, args.force)?;
 
-            // 裸 `yacrypt encrypt <file>` 在交互式 TTY 且本地已有密钥时，主动提醒避免重复建钥（--new-key / --label / 非 TTY 保持确定性）
-            if !new_key && label.is_none() && is_interactive_tty() {
+            // 裸 `yacrypt encrypt <file>` 在交互式 TTY 且本地已有密钥时，主动提醒避免重复建钥（--new-key / --label / --passphrase-fd / 非 TTY 保持确定性）
+            if !new_key && label.is_none() && args.passphrase_fd.is_none() && is_interactive_tty() {
                 match maybe_prompt_bare_encrypt_mode(keystore_dir, args.write_instructions)? {
                     BareEncryptMode::ReuseExisting { recipient_path, sign_key_path } => {
                         return run_existing_key_encrypt_cli(
@@ -457,6 +492,7 @@ pub fn cmd_encrypt_workflow(
                             &planned_out,
                             &ResolvedRecipientKey::File(recipient_path),
                             sign_key_path.as_deref(),
+                            None,
                             args.write_instructions,
                             args.force,
                         );
@@ -466,6 +502,7 @@ pub fn cmd_encrypt_workflow(
                             args.input,
                             args.output,
                             false,
+                            None,
                             args.force,
                         );
                     }
@@ -478,6 +515,7 @@ pub fn cmd_encrypt_workflow(
                 args.input,
                 &planned_out,
                 label,
+                args.passphrase_fd,
                 args.write_instructions,
                 args.force,
             )
@@ -485,18 +523,20 @@ pub fn cmd_encrypt_workflow(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_decrypt_workflow(
     keystore_dir: &Path,
-    input: &Path,
-    private_key_arg: Option<&str>,
-    output: Option<&Path>,
-    signer: Option<&str>,
-    require_signature: bool,
-    allow_unsigned: bool,
-    symmetric: bool,
-    force: bool,
+    args: &DecryptCliArgs<'_>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let input = args.input;
+    let private_key_arg = args.private_key;
+    let output = args.output;
+    let signer = args.signer;
+    let passphrase_fd = args.passphrase_fd;
+    let require_signature = args.require_signature;
+    let allow_unsigned = args.allow_unsigned;
+    let symmetric = args.symmetric;
+    let force = args.force;
+
     preflight_check_input_file(input, "Encrypted file not found")?;
 
     // 前置流式头部与 AAD 完整性自检：格式错误、非加密文件或已退役旧格式在选钥/输口令之前直接报错
@@ -533,13 +573,14 @@ pub fn cmd_decrypt_workflow(
 
             println!("🔓 Decrypting symmetric password-protected file...");
             let out_path =
-                prompt_symmetric_password_with_retries("Enter decryption password", |pass| {
+                unlock_symmetric_with_source("Enter decryption password", passphrase_fd, |pass| {
                     run_with_cli_progress_symmetric(|ctrl| {
                         prepared.execute_attempt_with_control(pass, ctrl)
                     })
                 })?;
             println!("✅ Complete decryption workflow finished!");
             println!("   - Decrypted file: {}", safe_path(&out_path));
+            maybe_print_detected_file_type_hint(&out_path);
             return Ok(());
         }
         InspectedFile::Pubenc(ref p) if symmetric => {
@@ -582,9 +623,10 @@ pub fn cmd_decrypt_workflow(
     let mut prepared = PreparedPubencDecrypt::prepare(keystore_dir, input, &priv_key, opts)?;
 
     println!("🔓 Unlocking private key and decrypting file...");
-    let outcome = prompt_private_key_password_with_retries("Enter private key password", |pass| {
-        run_with_cli_progress(|ctrl| prepared.execute_attempt_with_control(pass, ctrl))
-    })?;
+    let outcome =
+        unlock_private_key_with_source("Enter private key password", passphrase_fd, |pass| {
+            run_with_cli_progress(|ctrl| prepared.execute_attempt_with_control(pass, ctrl))
+        })?;
 
     match outcome.verified_signer_fingerprint {
         Some(verified_fp) => {
@@ -600,6 +642,7 @@ pub fn cmd_decrypt_workflow(
 
     println!("✅ Complete decryption workflow finished!");
     println!("   - Decrypted file: {}", safe_path(&outcome.decrypted_file));
+    maybe_print_detected_file_type_hint(&outcome.decrypted_file);
 
     Ok(())
 }

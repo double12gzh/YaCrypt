@@ -15,6 +15,7 @@ use yacrypt_core::{
     error::CryptError,
     keystore::{GeneratedKeys, KeyVerifyReport},
     progress::{OperationControl, ProgressStage, ProgressUpdate},
+    utils::detect_file_type_hint,
     workflow::{DecryptOutcome, ExistingKeyEncryptOutcome, NewKeyEncryptOutcome},
 };
 use zeroize::Zeroizing;
@@ -420,6 +421,7 @@ impl TuiApp {
         res: Result<PathBuf, CryptError>,
         auto_password: Option<Zeroizing<String>>,
     ) {
+        self.last_decrypted_file_hint = None;
         match res {
             Ok(out_path) => {
                 let status = match self.lang {
@@ -464,6 +466,7 @@ impl TuiApp {
         res: Result<ExistingKeyEncryptOutcome, CryptError>,
         rec_fp: Option<String>,
     ) {
+        self.last_decrypted_file_hint = None;
         match res {
             Ok(outcome) => {
                 if !outcome.instructions_skipped && !outcome.instructions_written {
@@ -529,6 +532,7 @@ impl TuiApp {
         rec_fp: Option<String>,
         retry_title: String,
     ) {
+        self.last_decrypted_file_hint = None;
         match res {
             Ok(outcome) => {
                 self.pending_encrypt_output = None;
@@ -609,6 +613,7 @@ impl TuiApp {
     }
 
     fn apply_encrypt_new_keypair_outcome(&mut self, res: Result<NewKeyEncryptOutcome, CryptError>) {
+        self.last_decrypted_file_hint = None;
         match res {
             Ok(outcome) => {
                 let fp = outcome.keys.fingerprint.clone();
@@ -730,6 +735,7 @@ impl TuiApp {
         match res {
             Ok(out_path) => {
                 self.dec_last_verified_fp = None;
+                self.last_decrypted_file_hint = detect_file_type_hint(&out_path);
                 let msg = match self.lang {
                     UiLang::En => format!("✅ Symmetric file decrypted -> {}", out_path.display()),
                     UiLang::Zh => format!("✅ 对称文件解密成功 -> {}", out_path.display()),
@@ -780,6 +786,7 @@ impl TuiApp {
         match res {
             Ok(outcome) => {
                 self.dec_last_verified_fp = outcome.verified_signer_fingerprint.clone();
+                self.last_decrypted_file_hint = detect_file_type_hint(&outcome.decrypted_file);
                 match &outcome.verified_signer_fingerprint {
                     Some(fp) => {
                         let msg = match self.lang {
@@ -874,6 +881,7 @@ impl TuiApp {
                     CryptError::PrivateKeyUnlockFailed(_) => 1,
                     _ => 0,
                 };
+                self.text_cursor_from_end = 0;
                 self.modal_error = Some(format!("❌ {}", e));
                 self.modal = ModalState::ExportKeyBundle {
                     fingerprint,

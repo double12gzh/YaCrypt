@@ -1,6 +1,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
-use yacrypt_core::{constants::MAX_PASSWORD_LENGTH, keystore::KeyVerifyReport};
+use yacrypt_core::{
+    constants::MAX_PASSWORD_LENGTH, keystore::KeyVerifyReport, utils::is_terminal_unsafe_char,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +207,12 @@ pub(super) fn is_clear_line_key(key: KeyEvent) -> bool {
         && matches!(key.code, KeyCode::Char('u') | KeyCode::Char('U'))
 }
 
+pub(super) fn is_toggle_reveal_key(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META)
+        && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
+}
+
 pub(super) fn new_secret_buffer() -> Zeroizing<String> {
     Zeroizing::new(String::with_capacity(MAX_PASSWORD_LENGTH))
 }
@@ -218,6 +226,9 @@ pub(super) fn reset_secret_buffer(buf: &mut Zeroizing<String>) {
 }
 
 pub(super) fn push_secret_char(buf: &mut Zeroizing<String>, c: char) {
+    if is_terminal_unsafe_char(c) {
+        return;
+    }
     if buf.len().saturating_add(c.len_utf8()) <= MAX_PASSWORD_LENGTH {
         buf.push(c);
     }

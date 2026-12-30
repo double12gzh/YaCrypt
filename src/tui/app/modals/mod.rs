@@ -5,11 +5,12 @@ mod crypto_actions;
 mod keyring_modals;
 
 use super::{
+    text_edit::{apply_text_edit_key, TextEditResult},
     types::{
-        is_backspace_key, is_clear_line_key, plain_char, pop_secret_char, push_secret_char,
-        reset_secret_buffer,
+        is_backspace_key, is_clear_line_key, is_toggle_reveal_key, plain_char, pop_secret_char,
+        push_secret_char, reset_secret_buffer,
     },
-    ModalState, PasswordAction, StatusKind, TuiApp,
+    ActiveTab, ModalState, PasswordAction, StatusKind, SummaryKind, TuiApp,
 };
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -79,13 +80,37 @@ impl TuiApp {
 
         if key.code == KeyCode::Esc {
             if matches!(self.modal, ModalState::FileBrowser { .. }) {
+                if self.browser_filter_editing || !self.browser_filter.is_empty() {
+                    if let ModalState::FileBrowser {
+                        target,
+                        current_dir,
+                        entries,
+                        selected_idx,
+                        show_hidden,
+                    } = std::mem::replace(&mut self.modal, ModalState::None)
+                    {
+                        self.handle_file_browser_modal(
+                            key,
+                            target,
+                            current_dir,
+                            entries,
+                            selected_idx,
+                            show_hidden,
+                        );
+                    }
+                    return;
+                }
+                self.reset_browser_filter();
                 if let Some(return_modal) = self.pending_browser_return_modal.take() {
                     self.modal_error = None;
+                    self.text_cursor_from_end = 0;
                     self.modal = return_modal;
                     return;
                 }
             }
             self.clear_secret_buffers();
+            self.reset_browser_filter();
+            self.text_cursor_from_end = 0;
             self.pending_encrypt_output = None;
             self.pending_browser_return_modal = None;
             self.pending_verify_fp = None;
@@ -281,19 +306,57 @@ impl TuiApp {
     }
 
     fn handle_operation_summary_modal(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::F(2) || plain_char(key) == Some('L') {
+        let ch = plain_char(key);
+        if key.code == KeyCode::F(2) || ch == Some('L') {
             self.toggle_lang();
             return;
         }
-        if key.code == KeyCode::F(1) || plain_char(key) == Some('?') {
+        if key.code == KeyCode::F(1) || ch == Some('?') {
             self.modal_error = None;
             self.modal = ModalState::HelpGuide { scroll: 0 };
             return;
         }
-        if matches!(key.code, KeyCode::Enter | KeyCode::Esc)
-            || matches!(plain_char(key), Some(' ') | Some('q'))
+        if matches!(ch, Some('d') | Some('D')) {
+            let prefill_path = match &self.modal {
+                ModalState::OperationSummary {
+                    kind:
+                        SummaryKind::EncryptNewKeypair
+                        | SummaryKind::EncryptExistingSigned
+                        | SummaryKind::EncryptExistingUnsigned
+                        | SummaryKind::EncryptSymmetric,
+                    output_path,
+                    ..
+                } => Some(output_path.clone()),
+                _ => None,
+            };
+            if let Some(enc_out) = prefill_path {
+                // 仅预填密文路径并触发免密头透视，绝不预填口令、绝不改动解密私钥或信任锚设置
+                self.modal_error = None;
+                self.modal = ModalState::None;
+                self.last_decrypted_file_hint = None;
+                self.dec_input_path = enc_out.to_string_lossy().to_string();
+                self.dec_output_path.clear();
+                self.update_decrypt_inspection();
+                self.switch_tab(ActiveTab::Decrypt);
+                self.dec_focus = 0;
+                let msg = match self.lang {
+                    UiLang::En => format!(
+                        "Pre-filled {} into [3] Decrypt (password & trust anchor untouched).",
+                        enc_out.display()
+                    ),
+                    UiLang::Zh => format!(
+                        "已将 {} 预填至 [3] 解密与验签（不预填口令，不改动信任锚）。",
+                        enc_out.display()
+                    ),
+                };
+                self.set_status(StatusKind::Info, msg);
+                return;
+            }
+        }
+        if matches!(key.code, KeyCode::Enter | KeyCode::Esc) || matches!(ch, Some(' ') | Some('q'))
         {
             self.modal_error = None;
+            self.last_decrypted_file_hint = None;
             self.modal = ModalState::None;
         }
     }
@@ -387,6 +450,11 @@ impl TuiApp {
             self.submit_symmetric_encrypt_auto_password(pre_heavy_op);
             return;
         }
+        if is_toggle_reveal_key(key) {
+            self.modal_password_reveal = !self.modal_password_reveal;
+            self.modal = ModalState::SymmetricPassword { focus_field };
+            return;
+        }
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = (focus_field + 3) % 4;
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
@@ -452,6 +520,7 @@ impl TuiApp {
         if *auto_generate {
             reset_secret_buffer(&mut self.password_buf);
             reset_secret_buffer(&mut self.confirm_buf);
+            self.modal_password_reveal = false;
         }
         self.modal_error = None;
     }
@@ -477,32 +546,29 @@ impl TuiApp {
         auto_generate: bool,
         focus_field: usize,
     ) -> bool {
+        if focus_field == 3 {
+            let res =
+                apply_text_edit_key(&mut self.label_input_buf, &mut self.text_cursor_from_end, key);
+            if res == TextEditResult::Modified {
+                self.modal_error = None;
+            }
+            return res != TextEditResult::Ignored;
+        }
         if is_clear_line_key(key) {
-            if focus_field == 3 {
-                self.label_input_buf.clear();
-            } else if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field)
-            {
+            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
                 reset_secret_buffer(buf);
             }
             self.modal_error = None;
             return true;
         }
         if is_backspace_key(key) {
-            if focus_field == 3 {
-                self.label_input_buf.pop();
-            } else if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field)
-            {
+            if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
                 pop_secret_char(buf);
             }
             self.modal_error = None;
             return true;
         }
         if let Some(c) = plain_char(key) {
-            if focus_field == 3 {
-                self.label_input_buf.push(c);
-                self.modal_error = None;
-                return true;
-            }
             if let Some(buf) = self.active_new_keypair_secret_buf(auto_generate, focus_field) {
                 push_secret_char(buf, c);
                 self.modal_error = None;
@@ -522,18 +588,31 @@ impl TuiApp {
     ) where
         F: FnMut(&Self),
     {
+        if is_toggle_reveal_key(key) && !auto_generate {
+            self.modal_password_reveal = !self.modal_password_reveal;
+            self.modal = ModalState::NewKeypair { for_encrypt, auto_generate, focus_field };
+            return;
+        }
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = Self::step_new_keypair_focus(auto_generate, focus_field, false);
+            self.text_cursor_from_end = 0;
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
             focus_field = Self::step_new_keypair_focus(auto_generate, focus_field, true);
+            self.text_cursor_from_end = 0;
         } else if plain_char(key) == Some(' ') && focus_field == 0 {
             self.toggle_new_keypair_auto_generate(&mut auto_generate);
         } else if key.code == KeyCode::Enter {
             match focus_field {
                 0 => self.toggle_new_keypair_auto_generate(&mut auto_generate),
                 1 if !auto_generate => focus_field = 2,
-                2 if !auto_generate => focus_field = 3,
-                3 => focus_field = 4,
+                2 if !auto_generate => {
+                    focus_field = 3;
+                    self.text_cursor_from_end = 0;
+                }
+                3 => {
+                    focus_field = 4;
+                    self.text_cursor_from_end = 0;
+                }
                 4 => {
                     self.submit_new_keypair(for_encrypt, auto_generate, pre_heavy_op);
                     return;

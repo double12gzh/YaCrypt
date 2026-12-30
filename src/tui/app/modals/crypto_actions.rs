@@ -137,6 +137,7 @@ impl TuiApp {
                             "Label '{}' is already assigned to key {}",
                             clean, other.fingerprint
                         );
+                        self.text_cursor_from_end = 0;
                         self.modal =
                             ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 3 };
                         self.modal_error = Some(format!("❌ {}", dup_err));
@@ -146,6 +147,7 @@ impl TuiApp {
                     Some(clean)
                 }
                 Err(e) => {
+                    self.text_cursor_from_end = 0;
                     self.modal =
                         ModalState::NewKeypair { for_encrypt, auto_generate, focus_field: 3 };
                     self.modal_error = Some(format!("❌ {}", e));

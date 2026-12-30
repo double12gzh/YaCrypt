@@ -5,12 +5,14 @@ mod decrypt;
 mod encrypt;
 mod keyring;
 mod modals;
+mod text_edit;
 mod types;
 mod worker;
 
 #[cfg(test)]
 mod tests;
 
+pub(crate) use text_edit::split_text_at_cursor;
 pub use types::{
     ActiveTab, CompanionInstrStatus, FileBrowserEntry, FileBrowserTarget, ModalState,
     PasswordAction, StatusKind, SummaryKind,
@@ -22,10 +24,11 @@ pub use worker::{ActiveJobView, BackgroundJobKind};
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::{collections::BTreeMap, path::PathBuf};
+use text_edit::insert_chars_at_cursor;
 use types::{new_secret_buffer, plain_char, push_secret_char, reset_secret_buffer};
 use yacrypt_core::{
     keystore::KeyringEntry,
-    utils::is_terminal_unsafe_char,
+    utils::{is_terminal_unsafe_char, FileTypeHint},
     workflow::{resolve_signer_fingerprint_in_dir, verify_signer_pubkey_file, InspectedFile},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -43,6 +46,7 @@ pub struct TuiApp {
     pub keyring: Vec<KeyringEntry>,
     pub keyring_bech32: BTreeMap<String, (Option<String>, Option<String>)>,
     pub selected_key_idx: usize,
+    pub keyring_detail_scroll: u16,
 
     // Encrypt tab state
     pub enc_focus: usize,
@@ -73,7 +77,10 @@ pub struct TuiApp {
     pub dec_require_sig: bool,
     pub dec_force: bool,
     pub dec_inspected: Option<Result<InspectedFile, String>>,
+    pub dec_inspect_is_not_found: bool,
+    pub dec_inspect_is_dir: bool,
     pub dec_last_verified_fp: Option<String>,
+    pub last_decrypted_file_hint: Option<FileTypeHint>,
 
     // Password tab state
     pub pw_length: usize,
@@ -93,6 +100,12 @@ pub struct TuiApp {
     pub pending_post_backup_summary: Option<ModalState>,
     pub pending_encrypt_output: Option<PathBuf>,
     pub label_input_buf: String,
+    pub modal_password_reveal: bool,
+    pub text_cursor_from_end: usize,
+    pub browser_filter: String,
+    pub browser_filter_editing: bool,
+    pub browser_filter_cursor_from_end: usize,
+    pub last_browser_dir: Option<PathBuf>,
 
     // Footer status message
     pub status_kind: StatusKind,
@@ -132,6 +145,7 @@ impl TuiApp {
             keyring: Vec::new(),
             keyring_bech32: BTreeMap::new(),
             selected_key_idx: 0,
+            keyring_detail_scroll: 0,
             enc_focus: 0,
             enc_editing: false,
             enc_input_path: String::new(),
@@ -152,7 +166,10 @@ impl TuiApp {
             dec_require_sig: true,
             dec_force: false,
             dec_inspected: None,
+            dec_inspect_is_not_found: false,
+            dec_inspect_is_dir: false,
             dec_last_verified_fp: None,
+            last_decrypted_file_hint: None,
             pw_length: 32,
             pw_reveal: false,
             pw_plain_copy_mode: false,
@@ -168,6 +185,12 @@ impl TuiApp {
             pending_post_backup_summary: None,
             pending_encrypt_output: None,
             label_input_buf: String::new(),
+            modal_password_reveal: false,
+            text_cursor_from_end: 0,
+            browser_filter: String::new(),
+            browser_filter_editing: false,
+            browser_filter_cursor_from_end: 0,
+            last_browser_dir: None,
             status_kind: StatusKind::Info,
             status_msg: lang
                 .pick(
@@ -207,6 +230,55 @@ impl TuiApp {
         self.one_time_backup_pass = None;
         self.backup_modal_encrypted_file = None;
         self.pending_post_backup_summary = None;
+        self.modal_password_reveal = false;
+    }
+
+    pub(super) fn reset_browser_filter(&mut self) {
+        self.browser_filter.clear();
+        self.browser_filter_editing = false;
+        self.browser_filter_cursor_from_end = 0;
+    }
+
+    /// 计算当前 `FileBrowser` 过滤后的条目索引集合（过滤串为空时原样返回全量索引）
+    pub fn browser_visible_indices(&self, entries: &[FileBrowserEntry]) -> Vec<usize> {
+        let needle = self.browser_filter.trim().to_lowercase();
+        if needle.is_empty() {
+            return (0..entries.len()).collect();
+        }
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_parent && e.name.to_lowercase().contains(&needle))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    /// 判断 `[2] Encrypt` 指定字段索引在当前模式下是否为 N/A（纯口令对称模式跳过字段 4/5/6，即索引 3/4/5）
+    pub fn is_encrypt_field_na(&self, idx: usize) -> bool {
+        self.enc_key_choice == 1 && matches!(idx, 3..=5)
+    }
+
+    /// 判断 `[3] Decrypt` 当前透视结果是否为纯口令对称数据文件 (`SGPGv3 type=file`)
+    pub fn is_decrypt_symmetric_file(&self) -> bool {
+        matches!(
+            self.dec_inspected,
+            Some(Ok(InspectedFile::Sgpg(ref s))) if s.blob_type.as_deref() == Some("file")
+        )
+    }
+
+    /// 判断 `[3] Decrypt` 指定字段索引在当前透视结果下是否为 N/A（对称 `.enc` 跳过字段 3/4/5，即索引 2/3/4；
+    /// 若用户显式设置了期望签名方则保留索引 3 可达以便重置）
+    pub fn is_decrypt_field_na(&self, idx: usize) -> bool {
+        if !self.is_decrypt_symmetric_file() {
+            return false;
+        }
+        let has_explicit_signer =
+            self.dec_signer_choice > 0 || !self.dec_signer_arg.trim().is_empty();
+        match idx {
+            2 | 4 => true,
+            3 => !has_explicit_signer,
+            _ => false,
+        }
     }
 
     /// 将指定指纹密钥设置为 `[2] Encrypt` 的当前接收方公钥（若同时具备自有签名私钥则一并选中）
@@ -223,10 +295,31 @@ impl TuiApp {
         true
     }
 
-    /// 同步终端当前视口尺寸，并在 `HelpGuide` 打开时立即按新视口折行上限收口滚动偏移
+    /// 将指定指纹的自有密钥设置为 `[3] Decrypt` 的当前解密私钥
+    pub fn select_key_for_decryption(&mut self, fp: &str) -> bool {
+        let Some(dec_pos) = self.own_decrypt_keys().iter().position(|k| k.fingerprint == fp) else {
+            return false;
+        };
+        self.dec_key_idx = dec_pos;
+        true
+    }
+
+    /// 将指定指纹的可验签密钥（对端或自有 `public_<FP>.asc`）设置为 `[3] Decrypt` 的 `Expected Signer`
+    pub fn select_key_for_expected_signer(&mut self, fp: &str) -> bool {
+        let Some(sig_pos) = self.verifiable_signer_keys().iter().position(|k| k.fingerprint == fp)
+        else {
+            return false;
+        };
+        self.dec_signer_arg.clear();
+        self.dec_signer_choice = sig_pos + 1;
+        true
+    }
+
+    /// 同步终端当前视口尺寸，并在 `HelpGuide` 或 `[1] Keyring` 详情面板滚动时立即按新视口折行上限收口偏移
     pub fn set_viewport_size(&mut self, width: u16, height: u16) {
         self.viewport_size = (width, height);
         self.clamp_help_guide_scroll();
+        self.clamp_keyring_detail_scroll();
     }
 
     pub(crate) fn help_guide_max_scroll(&self) -> u16 {
@@ -236,6 +329,17 @@ impl TuiApp {
             self.viewport_size.0,
             self.viewport_size.1,
         )
+    }
+
+    pub(crate) fn keyring_detail_max_scroll(&self) -> u16 {
+        crate::tui::ui::keyring_detail_max_scroll(self, self.viewport_size.0, self.viewport_size.1)
+    }
+
+    pub(super) fn clamp_keyring_detail_scroll(&mut self) {
+        let max_scroll = self.keyring_detail_max_scroll();
+        if self.keyring_detail_scroll > max_scroll {
+            self.keyring_detail_scroll = max_scroll;
+        }
     }
 
     pub(super) fn clamp_help_guide_scroll(&mut self) {
@@ -251,6 +355,7 @@ impl TuiApp {
         self.lang = self.lang.toggle();
         self.lang.persist_if_keystore_exists(&self.keystore_dir);
         self.clamp_help_guide_scroll();
+        self.clamp_keyring_detail_scroll();
         let msg = match self.lang {
             UiLang::Zh => "界面语言已切换为简体中文（按 Shift+L 或 F2 可切回英文）",
             UiLang::En => "Switched UI language to English (press Shift+L or F2 to switch to 中文)",
@@ -315,14 +420,18 @@ impl TuiApp {
                     self.modal_error = None;
                 }
                 3 => {
-                    self.label_input_buf.extend(filtered);
+                    insert_chars_at_cursor(
+                        &mut self.label_input_buf,
+                        &mut self.text_cursor_from_end,
+                        filtered,
+                    );
                     self.modal_error = None;
                 }
                 _ => {}
             },
             ModalState::ExportKeyBundle { output_path, focus_field, .. } => match *focus_field {
                 0 => {
-                    output_path.extend(filtered);
+                    insert_chars_at_cursor(output_path, &mut self.text_cursor_from_end, filtered);
                     self.modal_error = None;
                 }
                 1 => {
@@ -334,11 +443,15 @@ impl TuiApp {
             ModalState::ImportKeyBundle { bundle_path, label, focus_field, .. } => {
                 match *focus_field {
                     0 => {
-                        bundle_path.extend(filtered);
+                        insert_chars_at_cursor(
+                            bundle_path,
+                            &mut self.text_cursor_from_end,
+                            filtered,
+                        );
                         self.modal_error = None;
                     }
                     1 => {
-                        label.extend(filtered);
+                        insert_chars_at_cursor(label, &mut self.text_cursor_from_end, filtered);
                         self.modal_error = None;
                     }
                     _ => {}
@@ -360,8 +473,20 @@ impl TuiApp {
                 _ => {}
             },
             ModalState::SetKeyLabel { .. } => {
-                self.label_input_buf.extend(filtered);
+                insert_chars_at_cursor(
+                    &mut self.label_input_buf,
+                    &mut self.text_cursor_from_end,
+                    filtered,
+                );
                 self.modal_error = None;
+            }
+            ModalState::FileBrowser { selected_idx, .. } if self.browser_filter_editing => {
+                insert_chars_at_cursor(
+                    &mut self.browser_filter,
+                    &mut self.browser_filter_cursor_from_end,
+                    filtered,
+                );
+                *selected_idx = 0;
             }
             _ => {}
         }
@@ -384,27 +509,61 @@ impl TuiApp {
         }
 
         match self.active_tab {
-            ActiveTab::Encrypt => match self.enc_focus {
-                0 => self.enc_input_path.extend(filtered),
-                1 => self.enc_output_path.extend(filtered),
-                3 => {
-                    self.enc_key_choice = self.external_recipient_choice_idx();
-                    self.enc_external_pub_path.extend(filtered);
+            ActiveTab::Encrypt => {
+                if !self.enc_editing {
+                    self.text_cursor_from_end = 0;
                 }
-                _ => {}
-            },
-            ActiveTab::Decrypt => match self.dec_focus {
-                0 => {
-                    self.dec_input_path.extend(filtered);
-                    self.update_decrypt_inspection();
+                match self.enc_focus {
+                    0 => insert_chars_at_cursor(
+                        &mut self.enc_input_path,
+                        &mut self.text_cursor_from_end,
+                        filtered,
+                    ),
+                    1 => insert_chars_at_cursor(
+                        &mut self.enc_output_path,
+                        &mut self.text_cursor_from_end,
+                        filtered,
+                    ),
+                    3 => {
+                        self.enc_key_choice = self.external_recipient_choice_idx();
+                        insert_chars_at_cursor(
+                            &mut self.enc_external_pub_path,
+                            &mut self.text_cursor_from_end,
+                            filtered,
+                        );
+                    }
+                    _ => {}
                 }
-                1 => self.dec_output_path.extend(filtered),
-                3 => {
-                    self.dec_signer_choice = 0;
-                    self.dec_signer_arg.extend(filtered);
+            }
+            ActiveTab::Decrypt => {
+                if !self.dec_editing {
+                    self.text_cursor_from_end = 0;
                 }
-                _ => {}
-            },
+                match self.dec_focus {
+                    0 => {
+                        insert_chars_at_cursor(
+                            &mut self.dec_input_path,
+                            &mut self.text_cursor_from_end,
+                            filtered,
+                        );
+                        self.update_decrypt_inspection();
+                    }
+                    1 => insert_chars_at_cursor(
+                        &mut self.dec_output_path,
+                        &mut self.text_cursor_from_end,
+                        filtered,
+                    ),
+                    3 => {
+                        self.dec_signer_choice = 0;
+                        insert_chars_at_cursor(
+                            &mut self.dec_signer_arg,
+                            &mut self.text_cursor_from_end,
+                            filtered,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             ActiveTab::Keyring | ActiveTab::Password => {}
         }
     }
@@ -470,6 +629,7 @@ impl TuiApp {
         }
         self.enc_editing = false;
         self.dec_editing = false;
+        self.text_cursor_from_end = 0;
         self.quit_confirm_pending = false;
         self.active_tab = next_tab;
     }

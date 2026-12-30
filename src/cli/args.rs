@@ -13,7 +13,19 @@ pub enum CompletionShell {
 }
 
 #[derive(Parser)]
-#[command(author, version, about)]
+#[command(
+    author,
+    version,
+    about,
+    after_help = "Examples:\n  \
+  yacrypt                                                  Launch interactive 4-in-1 TUI workbench\n  \
+  yacrypt encrypt report.pdf --key alice --sign-key mykey  Hybrid encrypt & sign (.pubenc)\n  \
+  yacrypt encrypt archive.tar -c --auto-password           Symmetric password encrypt (.enc)\n  \
+  yacrypt decrypt <file>.pubenc -p mykey --signer alice    Decrypt & verify signature\n  \
+  yacrypt decrypt <file>.enc --passphrase-fd 3             Non-interactive decrypt via FD\n  \
+  yacrypt inspect <file>.pubenc --json                     Inspect header metadata as JSON\n  \
+  yacrypt key-list --json                                  List local keyring metadata as JSON"
+)]
 pub struct Cli {
     /// Custom keystore directory (overrides YACRYPT_KEYSTORE and ~/.yacrypt/keystore)
     #[arg(long, global = true, value_name = "DIR")]
@@ -31,10 +43,17 @@ pub enum Commands {
     Inspect {
         /// Path to the encrypted file or key backup to inspect
         file: PathBuf,
+        /// Output machine-readable JSON metadata (public header / local index only, never secret keys)
+        #[arg(long)]
+        json: bool,
     },
     /// List all Ed25519 + X25519 keypairs stored in the local keystore directory
     #[command(visible_alias = "keys")]
-    KeyList,
+    KeyList {
+        /// Output machine-readable JSON metadata (public fingerprints/keys and index paths only, never private key material)
+        #[arg(long)]
+        json: bool,
+    },
     /// Show Bech32m public keys (ycxpub1... / ycedpub1...) and SHA-256 fingerprint for a keypair
     #[command(visible_alias = "show-key")]
     KeyShow {
@@ -52,12 +71,18 @@ pub enum Commands {
     KeyVerify {
         /// Key selector: local label, >=16-char fingerprint prefix, or key file path (auto-selects single key or interactive on TTY)
         key: Option<String>,
+        /// Read backup passphrase non-interactively from the given open file descriptor (e.g. 0 or 3)
+        #[arg(long, value_name = "FD")]
+        passphrase_fd: Option<u32>,
     },
     /// Generate a new Ed25519 and X25519 keypair with encrypted private key backup
     GenKeypair {
         /// Optional local petname/alias stored only in local 0600 keystore index (never in ciphertexts)
         #[arg(long)]
         label: Option<String>,
+        /// Read backup passphrase non-interactively from the given open file descriptor (must be >=12 chars)
+        #[arg(long, value_name = "FD")]
+        passphrase_fd: Option<u32>,
     },
     /// Set or clear a local 0600 petname/alias for a keypair in the keystore
     KeyLabel {
@@ -77,6 +102,9 @@ pub enum Commands {
         /// Output bundle file path, or '-' for stdout (default: yacrypt_pubkey_<FP16>.asc)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Read Ed25519 signing key passphrase non-interactively from the given open file descriptor
+        #[arg(long, value_name = "FD")]
+        passphrase_fd: Option<u32>,
         /// Overwrite output file if it already exists
         #[arg(short, long)]
         force: bool,
@@ -97,6 +125,12 @@ pub enum Commands {
     ChangeKeyPassword {
         /// Key selector: local label, >=16-char fingerprint prefix, or key file path (interactive on TTY if omitted)
         key: Option<String>,
+        /// Read current backup passphrase non-interactively from the given open file descriptor
+        #[arg(long, value_name = "FD")]
+        passphrase_fd: Option<u32>,
+        /// Read new backup passphrase non-interactively from the given open file descriptor (may match --passphrase-fd to read line 2)
+        #[arg(long, value_name = "FD")]
+        new_passphrase_fd: Option<u32>,
     },
     /// Generate a strong password (print to stdout)
     GenPassword {
@@ -111,11 +145,15 @@ pub enum Commands {
         /// Output DER file path (default: <stem>.der in the input key's directory, stripping .asc.enc)
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Read backup passphrase non-interactively from the given open file descriptor
+        #[arg(long, value_name = "FD")]
+        passphrase_fd: Option<u32>,
         /// Overwrite output file if it already exists
         #[arg(short, long)]
         force: bool,
     },
-    /// Encrypt a file using an existing X25519 public key (hybrid encryption: X25519 + XChaCha20-Poly1305)
+    /// [compat/advanced] Legacy alias for 'encrypt --key': encrypt a file using an existing X25519 public key
+    #[command(display_order = 90)]
     EncryptFileWithKey {
         /// Input file to encrypt
         #[arg(short, long)]
@@ -129,6 +167,9 @@ pub enum Commands {
         /// Optional Ed25519 signing private key: .asc.enc path, local label, or >=16-char fingerprint prefix (interactive on TTY if flag value omitted)
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         sign_key: Option<String>,
+        /// Read Ed25519 signing key passphrase non-interactively from the given open file descriptor
+        #[arg(long, value_name = "FD", requires = "sign_key")]
+        passphrase_fd: Option<u32>,
         /// Overwrite output file if it already exists
         #[arg(short, long)]
         force: bool,
@@ -156,8 +197,11 @@ pub enum Commands {
         #[arg(short = 'c', long, conflicts_with_all = ["key", "sign_key"])]
         symmetric: bool,
         /// Auto-generate a 64-char high-entropy password for symmetric (-c) encryption (printed once to stdout)
-        #[arg(long, requires = "symmetric")]
+        #[arg(long, requires = "symmetric", conflicts_with = "passphrase_fd")]
         auto_password: bool,
+        /// Read passphrase non-interactively from the given open file descriptor (for -c, --sign-key, or new-key backup)
+        #[arg(long, value_name = "FD")]
+        passphrase_fd: Option<u32>,
         /// Write the companion <output>.decrypt.txt instructions file (disabled by default for privacy)
         #[arg(long, conflicts_with = "symmetric")]
         instructions: bool,
@@ -190,6 +234,9 @@ pub enum Commands {
         /// Force symmetric password decryption mode (auto-detected for SGPGv3 type=file .enc files)
         #[arg(short = 'c', long)]
         symmetric: bool,
+        /// Read decryption passphrase non-interactively from the given open file descriptor
+        #[arg(long, value_name = "FD")]
+        passphrase_fd: Option<u32>,
         /// Overwrite output file if it already exists
         #[arg(short, long)]
         force: bool,

@@ -1,9 +1,10 @@
 //! 密钥环相关弹窗处理（改密、别名设置、导出与导入合并公钥包）
 
 use super::super::{
+    text_edit::{apply_text_edit_key, TextEditResult},
     types::{
-        is_backspace_key, is_clear_line_key, plain_char, pop_secret_char, push_secret_char,
-        reset_secret_buffer,
+        is_backspace_key, is_clear_line_key, is_toggle_reveal_key, plain_char, pop_secret_char,
+        push_secret_char, reset_secret_buffer,
     },
     worker::{BackgroundJobKind, BackgroundJobOutcome},
     FileBrowserTarget, ModalState, StatusKind, TuiApp,
@@ -31,6 +32,11 @@ impl TuiApp {
     ) where
         F: FnMut(&Self),
     {
+        if is_toggle_reveal_key(key) {
+            self.modal_password_reveal = !self.modal_password_reveal;
+            self.modal = ModalState::ChangeKeyPassword { fingerprint, display_name, focus_field };
+            return;
+        }
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = (focus_field + 3) % 4;
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
@@ -76,13 +82,7 @@ impl TuiApp {
         fingerprint: String,
         display_name: String,
     ) {
-        if is_clear_line_key(key) {
-            self.label_input_buf.clear();
-            self.modal_error = None;
-        } else if is_backspace_key(key) {
-            self.label_input_buf.pop();
-            self.modal_error = None;
-        } else if key.code == KeyCode::Enter {
+        if key.code == KeyCode::Enter {
             let desired = if self.label_input_buf.trim().is_empty() {
                 None
             } else {
@@ -91,6 +91,7 @@ impl TuiApp {
             match set_key_label(&self.keystore_dir, &fingerprint, desired.as_deref()) {
                 Ok(()) => {
                     self.label_input_buf.clear();
+                    self.text_cursor_from_end = 0;
                     self.modal_error = None;
                     self.modal = ModalState::None;
                     self.refresh_keyring();
@@ -121,8 +122,12 @@ impl TuiApp {
                     self.set_status(StatusKind::Error, format!("{}", e));
                 }
             }
-        } else if let Some(c) = plain_char(key) {
-            self.label_input_buf.push(c);
+        } else if apply_text_edit_key(
+            &mut self.label_input_buf,
+            &mut self.text_cursor_from_end,
+            key,
+        ) == TextEditResult::Modified
+        {
             self.modal_error = None;
         }
         self.modal = ModalState::SetKeyLabel { fingerprint, display_name };
@@ -162,28 +167,19 @@ impl TuiApp {
         }
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = (focus_field + 3) % 4;
+            self.text_cursor_from_end = 0;
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
             focus_field = (focus_field + 1) % 4;
+            self.text_cursor_from_end = 0;
         } else if plain_char(key) == Some(' ') && focus_field == 2 {
             force = !force;
             self.modal_error = None;
-        } else if is_clear_line_key(key) {
-            if focus_field == 0 {
-                output_path.clear();
-            } else if focus_field == 1 {
-                reset_secret_buffer(&mut self.password_buf);
-            }
-            self.modal_error = None;
-        } else if is_backspace_key(key) {
-            if focus_field == 0 {
-                output_path.pop();
-            } else if focus_field == 1 {
-                pop_secret_char(&mut self.password_buf);
-            }
-            self.modal_error = None;
         } else if key.code == KeyCode::Enter {
             match focus_field {
-                0 => focus_field = 1,
+                0 => {
+                    focus_field = 1;
+                    self.text_cursor_from_end = 0;
+                }
                 2 => {
                     force = !force;
                     self.modal_error = None;
@@ -200,11 +196,20 @@ impl TuiApp {
                 }
                 _ => {}
             }
-        } else if let Some(c) = plain_char(key) {
-            if focus_field == 0 {
-                output_path.push(c);
+        } else if focus_field == 0 {
+            if apply_text_edit_key(&mut output_path, &mut self.text_cursor_from_end, key)
+                == TextEditResult::Modified
+            {
                 self.modal_error = None;
-            } else if focus_field == 1 {
+            }
+        } else if focus_field == 1 {
+            if is_clear_line_key(key) {
+                reset_secret_buffer(&mut self.password_buf);
+                self.modal_error = None;
+            } else if is_backspace_key(key) {
+                pop_secret_char(&mut self.password_buf);
+                self.modal_error = None;
+            } else if let Some(c) = plain_char(key) {
                 push_secret_char(&mut self.password_buf, c);
                 self.modal_error = None;
             }
@@ -297,29 +302,23 @@ impl TuiApp {
         }
         if matches!(key.code, KeyCode::Up | KeyCode::BackTab) {
             focus_field = (focus_field + 3) % 4;
+            self.text_cursor_from_end = 0;
         } else if matches!(key.code, KeyCode::Down | KeyCode::Tab) {
             focus_field = (focus_field + 1) % 4;
+            self.text_cursor_from_end = 0;
         } else if plain_char(key) == Some(' ') && focus_field == 2 {
             force = !force;
             self.modal_error = None;
-        } else if is_clear_line_key(key) {
-            if focus_field == 0 {
-                bundle_path.clear();
-            } else if focus_field == 1 {
-                label.clear();
-            }
-            self.modal_error = None;
-        } else if is_backspace_key(key) {
-            if focus_field == 0 {
-                bundle_path.pop();
-            } else if focus_field == 1 {
-                label.pop();
-            }
-            self.modal_error = None;
         } else if key.code == KeyCode::Enter {
             match focus_field {
-                0 => focus_field = 1,
-                1 => focus_field = 3,
+                0 => {
+                    focus_field = 1;
+                    self.text_cursor_from_end = 0;
+                }
+                1 => {
+                    focus_field = 3;
+                    self.text_cursor_from_end = 0;
+                }
                 2 => {
                     force = !force;
                     self.modal_error = None;
@@ -330,14 +329,17 @@ impl TuiApp {
                 }
                 _ => {}
             }
-        } else if let Some(c) = plain_char(key) {
-            if focus_field == 0 {
-                bundle_path.push(c);
-                self.modal_error = None;
-            } else if focus_field == 1 {
-                label.push(c);
+        } else if focus_field == 0 {
+            if apply_text_edit_key(&mut bundle_path, &mut self.text_cursor_from_end, key)
+                == TextEditResult::Modified
+            {
                 self.modal_error = None;
             }
+        } else if focus_field == 1
+            && apply_text_edit_key(&mut label, &mut self.text_cursor_from_end, key)
+                == TextEditResult::Modified
+        {
+            self.modal_error = None;
         }
         self.modal = ModalState::ImportKeyBundle { bundle_path, label, force, focus_field };
     }
@@ -393,6 +395,7 @@ impl TuiApp {
                     CryptError::Io(ioe) if ioe.kind() == std::io::ErrorKind::AlreadyExists => 2,
                     _ => 0,
                 };
+                self.text_cursor_from_end = 0;
                 self.modal_error = Some(format!("❌ {}", e));
                 self.modal = ModalState::ImportKeyBundle {
                     bundle_path,

@@ -53,9 +53,9 @@ yacrypt tui
 ```
 
 Includes 4 integrated views and global shortcuts (switch views with `1`-`4` or `Tab` / `Shift+Tab`, press `?` / `F1` to open the built-in File Guide explaining every file's role, audience, secrecy level, and cross-machine usage, press `Shift+L` / `F2` to toggle **English / 中文** live with preference persisted, quit safely and zeroize password buffers with `q` / `Ctrl+C`, close modals, exit edit mode, or safely cancel an active background job with `Esc`):
-- **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, canonical Bech32m public keys (`ycxpub1...` / `ycedpub1...`), and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty, with optional local `0600` alias), `y` to open the **borderless plain-text public key copy view** (triple-click or drag to copy full `ycxpub1...` / `ycedpub1...`), `v` to run a **read-only backup integrity & password self-check** (audits `0700`/`0600` permissions and test-unlocks both private keys in memory with zero disk writes), `e` to export a self-signed combined public key bundle (default `yacrypt_pubkey_<FP16>.asc`), `i` to verify & import a peer's public key bundle, `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
-- **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (including inline `ycxpub1...`, optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv3`, whose password dialog supports `Ctrl+G` or field 4 for one-click 64-char high-entropy auto-password generation with confirmation lock)**; fresh `.pubenc` (`SCFv3`) ciphertexts conceal Ed25519 signatures inside the encrypted final trailer, and both `.pubenc` (`SCFv3`) and `.enc` (`SGPGv3`) use 64 KiB STREAM chunking + 32B CTX key commitment with length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
-- **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv3`) or `.enc` (`SGPGv3`) headers without a password as you type or select via `f` / `Ctrl+O` (rejecting retired legacy formats preflight), cross-references local `keystore/` and pins explicit signer trust anchors (supporting inline `ycedpub1...`, 64-char fingerprint, local label, or `.asc` path; never blindly trusting unauthenticated headers to alter key selection), enforces CTX & Ed25519 signature verification by default for `.pubenc` prior to publishing output, and displays a centered completion & verification summary dialog.
+- **`[1] Keyring`**: Automatically scans `keystore/`, displaying keypair fingerprints, local labels, canonical Bech32m public keys (`ycxpub1...` / `ycedpub1...`), and 5 associated key file roles & secrecy tags (right detail pane scrolls via `PgUp`/`PgDn`/`J`/`K`/`[`/`]` on narrow/tmux splits); press `Enter` to use as encryption recipient in `[2] Encrypt`, `d` to select own key as decryption private key in `[3] Decrypt`, `s` to pin peer/own key as Expected Signer in `[3] Decrypt`, `n` to create a keypair, `y` for borderless copy view, `v` for read-only backup integrity self-check, `e`/`i` to export/import bundles, `l` to label, `p` to rotate password, `r` to refresh.
+- **`[2] Encrypt`**: Dual-column layout (form + live preflight panel displaying file size / directory `tar` hint, `SCFv3`/`SGPGv3` protocol, output conflict alerts, and instant Bech32m checksum & algorithm validation for pasted `ycxpub1...`); symmetric mode automatically skips and dims N/A fields 4/5/6; password creation/rotation modals show live char-count badges and default-hidden `Ctrl+R` show/hide; all path/label inputs support `←`/`→`/`Home`/`End`/`Delete`/`Ctrl+W` cursor editing; completion summary supports `[d]` to pre-fill generated `.pubenc`/`.enc` into `[3] Decrypt` (never pre-filling passwords or altering trust anchors); File Browser supports `PgUp`/`PgDn`/`Home`/`End`, `/` live filtering, `~` home jump, contextual extension highlighting, and session directory memory.
+- **`[3] Decrypt & Verify`**: Suppresses red not-found noise while actively editing path 1, displaying live header inspection once a regular file matches or editing finishes; symmetric `.enc` automatically skips and dims N/A fields 3/4/5; enforces CTX & Ed25519 signature verification before publishing `.pubenc` outputs, and shows a lightweight detected file-type hint in the summary for extensionless decrypted outputs.
 - **`[4] Password Gen`**: Adjust password length in real time (`12..=1024`, `←` / `→` ±1, `[` / `]` or `PgDn` / `PgUp` ±16), press `Enter` / `g` to generate rejection-sampled high-entropy passwords without modulo bias (`v` to toggle mask, `p` for borderless plain-text copy view, `c` to wipe memory).
 - **Live Background Progress & Safe Cancel**: Heavy cryptographic & large-file streaming operations run in a background worker with a live stage pipeline (`Argon2id` → `Stream Encrypt/Decrypt` → `Verify CTX/Signature` → `Atomic Publish`), progress bar, and throughput rate; press `Esc` at any time to cooperatively cancel (unwinding cleanly, deleting temporary files, and zeroizing secrets).
 
@@ -111,7 +111,8 @@ Enter the backup password set during encryption to decrypt and automatically enf
 ## All Commands
 
 > Supports global `--keystore-dir <DIR>` and `YACRYPT_KEYSTORE` (defaults to `0700` `~/.yacrypt/keystore` and never implicitly loads an untrusted `./keystore` from the current working directory).
-> On an interactive TTY, streaming large-file operations and Argon2id KDF steps render a single-line progress bar on `stderr` and support safe `SIGINT` (`Ctrl+C`) cooperative cancellation (cleaning temp files, zeroizing secrets, and exiting with code `130`); interactive password prompts allow up to **3 immediate retries** on password mismatch (non-TTY or wrong decryption key / tampered ciphertext fail immediately without misleading retries).
+> For non-interactive scripts, supply passphrases safely via `--passphrase-fd <FD>` (plaintext `--password` flags are strictly prohibited; `change-key-password` also accepts `--new-passphrase-fd <FD>`), and use `inspect --json` / `key-list --json` for machine-readable metadata. Directory inputs include a `tar` archiving hint, and extensionless decrypted files display a lightweight post-decrypt magic file-type hint without altering protocols or filenames.
+> On an interactive TTY, streaming large-file operations and Argon2id KDF steps render a single-line progress bar on `stderr` and support safe `SIGINT` (`Ctrl+C`) cooperative cancellation (cleaning temp files, zeroizing secrets, and exiting with code `130`); interactive password prompts allow up to **3 immediate retries** on password mismatch (non-TTY / `--passphrase-fd` or wrong decryption key / tampered ciphertext fail immediately without misleading retries).
 
 ### 1. `tui` (or run with no arguments) — Launch Interactive Terminal Workbench
 
@@ -163,20 +164,20 @@ yacrypt decrypt <file.enc> [-c] [-o <out>] [--force]
 
 ### 4. `inspect` — Inspect Encrypted File or Key Backup Without a Password
 
-Inspect `.pubenc` (`SCFv3`), `.enc` (`SGPGv3`), or `.asc.enc` (`SGPGv1` key backup) header metadata, algorithm suite, padding status, and Argon2id parameters (`SCFv3` signatures are concealed inside the encrypted final trailer) without a password, cross-referencing local `keystore/`:
+Inspect `.pubenc` (`SCFv3`), `.enc` (`SGPGv3`), or `.asc.enc` (`SGPGv1` key backup) header metadata, algorithm suite, padding status, and Argon2id parameters (`SCFv3` signatures are concealed inside the encrypted final trailer) without a password, cross-referencing local `keystore/` (pass `--json` for structured JSON output):
 
 ```bash
-yacrypt inspect <file.pubenc | file.enc | keystore/private_*.asc.enc>
+yacrypt inspect <file.pubenc | file.enc | keystore/private_*.asc.enc> [--json]
 ```
 
 ### 5. `key-list` (alias `keys`) — List Local Keyring
 
-Scan and display all keypair fingerprints, local labels, and Ed25519 / X25519 key file statuses in `keystore/`:
+Scan and display all keypair fingerprints, local labels, and Ed25519 / X25519 key file statuses in `keystore/` (pass `--json` for structured JSON metadata with public keys/paths only, never private key material):
 
 ```bash
-yacrypt key-list
+yacrypt key-list [--json]
 # or
-yacrypt keys
+yacrypt keys --json
 ```
 
 ### 6. `key-show` (alias `show-key`) — Display or Pipe Bech32m Public Keys

@@ -3,11 +3,13 @@
 use super::{
     cmd_decrypt_workflow,
     helpers::{
-        resolve_optional_signing_key, resolve_optional_signing_key_with, sgpg_non_file_guidance,
+        read_passphrase_from_fd, resolve_optional_signing_key, resolve_optional_signing_key_with,
+        sgpg_non_file_guidance,
     },
-    render_completions_script, Cli, CompletionShell,
+    json::{format_inspect_json, format_key_list_json, json_string},
+    render_completions_script, Cli, CompletionShell, DecryptCliArgs,
 };
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::{path::PathBuf, process::Command};
 
 #[test]
@@ -78,14 +80,17 @@ fn preflight_rejects_swapped_key_backup_types_and_fish_marks_required_values() {
     .unwrap();
     let err_dec = cmd_decrypt_workflow(
         &ks,
-        &pubenc,
-        Some(keys.enc_path.to_str().unwrap()),
-        None,
-        None,
-        true,
-        false,
-        false,
-        false,
+        &DecryptCliArgs {
+            input: &pubenc,
+            private_key: Some(keys.enc_path.to_str().unwrap()),
+            output: None,
+            signer: None,
+            passphrase_fd: None,
+            require_signature: true,
+            allow_unsigned: false,
+            symmetric: false,
+            force: false,
+        },
     )
     .unwrap_err();
     assert!(err_dec.to_string().contains("x25519"), "unexpected error: {}", err_dec);
@@ -378,8 +383,161 @@ fn cli_p0_clap_flags_progress_formatting_and_completions() {
         CompletionShell::PowerShell,
     ] {
         let script = render_completions_script(sh);
-        for token in ["key-show", "key-verify", "new-key", "auto-password"] {
+        for token in ["key-show", "key-verify", "new-key", "auto-password", "passphrase-fd", "json"]
+        {
             assert!(script.contains(token), "shell {:?} missing '{}'", sh, token);
         }
     }
+}
+
+#[test]
+fn cli_p1_clap_passphrase_fd_json_and_help_examples() {
+    // 1. Clap enforces --passphrase-fd & --json flags and rejects forbidden --password plaintext flag
+    assert!(Cli::try_parse_from(["yacrypt", "inspect", "f.pubenc", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "key-list", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "decrypt", "f.enc", "--passphrase-fd", "3"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["yacrypt", "encrypt", "f.txt", "-c", "--passphrase-fd", "3"]).is_ok()
+    );
+    assert!(Cli::try_parse_from([
+        "yacrypt",
+        "encrypt",
+        "f.txt",
+        "-c",
+        "--auto-password",
+        "--passphrase-fd",
+        "3"
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "yacrypt",
+        "encrypt-file-with-key",
+        "-i",
+        "f.txt",
+        "--passphrase-fd",
+        "3"
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "yacrypt",
+        "encrypt-file-with-key",
+        "-i",
+        "f.txt",
+        "--sign-key",
+        "alice",
+        "--passphrase-fd",
+        "3"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "yacrypt",
+        "change-key-password",
+        "alice",
+        "--passphrase-fd",
+        "3",
+        "--new-passphrase-fd",
+        "4"
+    ])
+    .is_ok());
+    // Plaintext --password MUST NEVER exist on any command
+    assert!(Cli::try_parse_from(["yacrypt", "decrypt", "f.enc", "--password", "secret"]).is_err());
+    assert!(
+        Cli::try_parse_from(["yacrypt", "encrypt", "f.txt", "-c", "--password", "secret"]).is_err()
+    );
+
+    // 2. Root --help includes Examples and categorizes encrypt-file-with-key as compat/advanced
+    let help = Cli::command().render_help().to_string();
+    assert!(help.contains("Examples:"), "root --help missing Examples:\n{}", help);
+    assert!(
+        help.contains("--passphrase-fd"),
+        "root --help missing passphrase-fd example:\n{}",
+        help
+    );
+    assert!(
+        help.contains("[compat/advanced]") && help.contains("encrypt-file-with-key"),
+        "root --help should annotate encrypt-file-with-key as compat/advanced:\n{}",
+        help
+    );
+}
+
+#[test]
+fn cli_p1_passphrase_fd_reader_and_json_formatters() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    // 1. read_passphrase_from_fd: refuses stdout/stderr, closed fd, directory fd, NUL, too-short, oversized; reads 2 lines sequentially without over-reading
+    assert!(read_passphrase_from_fd(1, false).is_err());
+    assert!(read_passphrase_from_fd(2, false).is_err());
+    assert!(read_passphrase_from_fd(9999, false).is_err());
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_cli_p1_fd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    #[cfg(unix)]
+    {
+        let dir_handle = std::fs::File::open(&dir).unwrap();
+        assert!(read_passphrase_from_fd(dir_handle.as_raw_fd() as u32, false).is_err());
+
+        let two_lines = dir.join("two_lines.txt");
+        {
+            let mut f = std::fs::File::create(&two_lines).unwrap();
+            f.write_all(b"old-secret-pass-123\r\nnew-secret-pass-456\n").unwrap();
+        }
+        let f = std::fs::File::open(&two_lines).unwrap();
+        let fd = f.as_raw_fd() as u32;
+        let line1 = read_passphrase_from_fd(fd, true).unwrap();
+        let line2 = read_passphrase_from_fd(fd, true).unwrap();
+        assert_eq!(line1.as_str(), "old-secret-pass-123");
+        assert_eq!(line2.as_str(), "new-secret-pass-456");
+
+        let short_file = dir.join("short.txt");
+        std::fs::write(&short_file, b"short\n").unwrap();
+        let sf = std::fs::File::open(&short_file).unwrap();
+        assert!(read_passphrase_from_fd(sf.as_raw_fd() as u32, true).is_err());
+        let sf2 = std::fs::File::open(&short_file).unwrap();
+        assert_eq!(
+            read_passphrase_from_fd(sf2.as_raw_fd() as u32, false).unwrap().as_str(),
+            "short"
+        );
+
+        let nul_file = dir.join("nul.txt");
+        std::fs::write(&nul_file, b"abc\x00def\n").unwrap();
+        let nf = std::fs::File::open(&nul_file).unwrap();
+        assert!(read_passphrase_from_fd(nf.as_raw_fd() as u32, false).is_err());
+
+        let empty_file = dir.join("empty.txt");
+        std::fs::write(&empty_file, b"\n").unwrap();
+        let ef = std::fs::File::open(&empty_file).unwrap();
+        assert!(read_passphrase_from_fd(ef.as_raw_fd() as u32, false).is_err());
+
+        let huge_file = dir.join("huge.txt");
+        std::fs::write(&huge_file, vec![b'A'; 2048]).unwrap();
+        let hf = std::fs::File::open(&huge_file).unwrap();
+        assert!(read_passphrase_from_fd(hf.as_raw_fd() as u32, false).is_err());
+    }
+
+    // 2. JSON string escaping handles quotes, backslashes, C0/DEL/C1 control chars, BiDi RLO, zero-width chars, and non-BMP emojis
+    let escaped = json_string("a\"b\\c\n\x1b\x7f\u{009b}\u{202e}\u{200b}中文🔐");
+    assert_eq!(escaped, "\"a\\\"b\\\\c\\n\\u001b\\u007f\\u009b\\u202e\\u200b中文🔐\"");
+
+    let ks = dir.join("ks");
+    let keys =
+        yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some("json-unit-test-pass-12"))
+            .unwrap();
+    yacrypt_core::keystore::set_key_label(&ks, &keys.fingerprint, Some("work")).unwrap();
+    let entries = yacrypt_core::keystore::scan_keystore(&ks).unwrap();
+    let kl_json = format_key_list_json(&ks, &entries);
+    assert!(kl_json.contains("\"count\": 1"), "kl_json:\n{}", kl_json);
+    assert!(kl_json.contains("\"label\": \"work\""), "kl_json:\n{}", kl_json);
+    assert!(kl_json.contains("\"role\": \"own\""), "kl_json:\n{}", kl_json);
+    assert!(kl_json.contains("ycxpub1") && kl_json.contains("ycedpub1"));
+
+    let backup_info = yacrypt_core::workflow::inspect_file(&keys.enc_path).unwrap();
+    let insp_json = format_inspect_json(&keys.enc_path, &backup_info, &entries);
+    assert!(insp_json.contains("\"format\": \"SGPGv1\""), "insp_json:\n{}", insp_json);
+    assert!(insp_json.contains("\"in_local_keyring\": true"), "insp_json:\n{}", insp_json);
+    assert!(insp_json.contains("\"local_label\": \"work\""), "insp_json:\n{}", insp_json);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

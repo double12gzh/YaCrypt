@@ -25,10 +25,10 @@
 YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
   ├── src/main.rs           — 入口：disable_core_dumps / try_mlockall + CLI/TUI 路由分发（无参或 `tui` 启动 TUI）
   ├── src/lib.rs            — 前端共享库目标（避免二进制与集成测试重复编译及重复执行 TUI 单元测试）
-  ├── src/cli/              — Clap CLI 参数定义、终端交互、进度条/SIGINT 守卫与密钥/加解密/4-Shell 补全子模块（mod/args/helpers/key_cmds/crypto_cmds/completions/progress/tests）
+  ├── src/cli/              — Clap CLI 参数定义、终端交互、进度条/SIGINT 守卫、JSON 序列化、--passphrase-fd 与密钥/加解密/4-Shell 补全子模块（mod/args/helpers/json/key_cmds/crypto_cmds/completions/progress/tests）
   ├── src/tui/              — Ratatui + Crossterm 4 合 1 交互式终端工作台
   │     ├── mod.rs          — Raw Mode 终端守卫、panic 恢复钩子、Bracketed Paste 零化与事件循环（含后台工作线程进度轮询）
-  │     ├── app/            — 4 标签页状态机（mod/types/keyring/browser/encrypt/decrypt/modals/worker/tests）与口令缓冲即时擦除
+  │     ├── app/            — 4 标签页状态机（mod/types/text_edit/keyring/browser/encrypt/decrypt/modals/worker/tests）与口令缓冲即时擦除
   │     ├── ui/             — 响应式布局与弹窗渲染（mod/tabs/modals/tests）与 TestBackend 无头渲染测试
   │     └── i18n.rs         — 双语本地化、语言偏好持久化与内置文件说明手册
   └── crates/yacrypt-core/  — 纯数据驱动核心密码学库（零终端 I/O、零 println!/dialoguer）
@@ -97,20 +97,20 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
 | 子命令 | 对应实现函数 | 功能说明 |
 | :--- | :--- | :--- |
 | *(无参数)* / `tui` | `tui::run` | 启动 4 合 1 交互式终端工作台（非 TTY 无参运行自动回退输出帮助信息） |
-| `inspect` | `cli::cmd_inspect_file` | 流式免口令透视 `.pubenc`（SCFv3）、`.enc`（SGPGv3）与 `.asc.enc`（SGPGv1 私钥备份）容器头、STREAM+CTX/填充/签名隐藏状态及 Argon2 参数 |
-| `key-list` (别名 `keys`) | `cli::cmd_key_list` | 扫描并列出本地 keystore 下所有 Ed25519 + X25519 密钥对指纹、本地别名及完备状态 |
+| `inspect` | `cli::cmd_inspect_file` | 流式免口令透视 `.pubenc`（SCFv3）、`.enc`（SGPGv3）与 `.asc.enc`（SGPGv1 私钥备份）容器头、STREAM+CTX/填充/签名隐藏状态及 Argon2 参数（支持 `--json`） |
+| `key-list` (别名 `keys`) | `cli::cmd_key_list` | 扫描并列出本地 keystore 下所有 Ed25519 + X25519 密钥对指纹、本地别名及完备状态（支持 `--json`） |
 | `key-show` (别名 `show-key`) | `cli::cmd_key_show` | 展示规范 Bech32m 公钥（`ycxpub1...` / `ycedpub1...`）与指纹，支持 `--x25519-only` / `--ed25519-only` 管道输出 |
-| `key-verify` (别名 `verify-key`) | `cli::cmd_key_verify` | 只读备份完好性与口令演练自检：检查 `0700`/`0600` 权限并在内存中解锁核验双私钥与公钥/指纹一致性（零落盘） |
+| `key-verify` (别名 `verify-key`) | `cli::cmd_key_verify` | 只读备份完好性与口令演练自检：检查 `0700`/`0600` 权限并在内存中解锁核验双私钥与公钥/指纹一致性（零落盘，支持 `--passphrase-fd`） |
 | `key-label` | `cli::cmd_key_label` | 设置或清除本地 `0600` 密钥别名（`labels.tsv`，绝不写入密文） |
-| `key-export` (别名 `export-key`) | `cli::cmd_key_export` | 导出附带 Ed25519 自签名绑定的 Ed25519 + X25519 合并公钥包（支持 `-o -` 输出至 stdout） |
+| `key-export` (别名 `export-key`) | `cli::cmd_key_export` | 导出附带 Ed25519 自签名绑定的 Ed25519 + X25519 合并公钥包（支持 `-o -` 输出至 stdout 及 `--passphrase-fd`） |
 | `key-import` (别名 `import-key`) | `cli::cmd_key_import` | 验证自签名与 L-1 低阶点并导入对端合并公钥包（可选 `--label`） |
-| `change-key-password` | `cli::cmd_change_key_password` | 先验证当前旧口令（支持 TTY 最多 3 次重试），再同步轮换本地 Ed25519 + X25519 加密私钥备份的口令 |
-| `encrypt` | `cli::cmd_encrypt_workflow` | 加密流程：裸命令在交互 TTY 已有密钥时提示复用/新建/对称（`--new-key` / 非 TTY 保持确定性）；`--key` 复用公钥/内联 `ycxpub1...`/别名；`-c / --symmetric` 纯口令对称加密（支持 `--auto-password` 与交互一键生成强口令，`SGPGv3`） |
-| `decrypt` | `cli::cmd_decrypt_workflow` | 解密流程：支持 `.pubenc`（`SCFv3`，默认强制验签 + `128 MiB` 双模先验后显，支持内联 `ycedpub1...`/别名/指纹选钥，可选 `--allow-unsigned`）与 `.enc`（自动识别 `SGPGv3` `type=file` 或 `-c` 纯口令解密），交互 TTY 口令错误支持最多 3 次重试 |
-| `gen-keypair` | `cli::cmd_generate_protected_key` | 生成受口令保护的 Ed25519 + X25519 密钥对（可选 `--label`） |
+| `change-key-password` | `cli::cmd_change_key_password` | 先验证当前旧口令（支持 TTY 最多 3 次重试），再同步轮换本地 Ed25519 + X25519 加密私钥备份的口令（支持 `--passphrase-fd` / `--new-passphrase-fd`） |
+| `encrypt` | `cli::cmd_encrypt_workflow` | 加密流程：裸命令在交互 TTY 已有密钥时提示复用/新建/对称（`--new-key` / 非 TTY / `--passphrase-fd` 保持确定性）；`--key` 复用公钥/内联 `ycxpub1...`/别名；`-c / --symmetric` 纯口令对称加密（支持 `--auto-password`、`--passphrase-fd` 与交互一键生成强口令，`SGPGv3`） |
+| `decrypt` | `cli::cmd_decrypt_workflow` | 解密流程：支持 `.pubenc`（`SCFv3`，默认强制验签 + `128 MiB` 双模先验后显，支持内联 `ycedpub1...`/别名/指纹选钥，可选 `--allow-unsigned`）与 `.enc`（自动识别 `SGPGv3` `type=file` 或 `-c` 纯口令解密），支持 `--passphrase-fd`，交互 TTY 口令错误支持最多 3 次重试，无扩展名落盘产物附轻量魔数类型提示 |
+| `gen-keypair` | `cli::cmd_generate_protected_key` | 生成受口令保护的 Ed25519 + X25519 密钥对（可选 `--label` 与 `--passphrase-fd`） |
 | `gen-password` | `cli::cmd_generate_strong_password` | 基于拒绝采样生成无模偏差的高强度随机口令 |
-| `encrypt-file-with-key` | `cli::cmd_encrypt_file_with_key_cli` | 使用已有的 X25519 公钥/内联 `ycxpub1...`/别名直接流式加密文件（`SCFv3`，输出 `<16hex>.pubenc`，可选 `--sign-key`） |
-| `decrypt-private-key` | `cli::cmd_decrypt_backup` | 解密并导出原始 Ed25519 私钥 PKCS#8 DER 数据（默认落于输入密钥所在目录 `<stem>.der`，如 `0700` keystore） |
+| `encrypt-file-with-key` | `cli::cmd_encrypt_file_with_key_cli` | `[compat/advanced]` `encrypt --key` 兼容别名：使用已有 X25519 公钥/内联 `ycxpub1...`/别名直接流式加密文件（`SCFv3`，可选 `--sign-key` 与 `--passphrase-fd`） |
+| `decrypt-private-key` | `cli::cmd_decrypt_backup` | 解密并导出原始 Ed25519 私钥 PKCS#8 DER 数据（默认落于输入密钥所在目录 `<stem>.der`，支持 `--passphrase-fd`） |
 | `completions` | `cli::cmd_completions` | 生成 `bash` / `zsh` / `fish` / `powershell` 自动补全脚本 |
 
 ---

@@ -1,4 +1,5 @@
 use super::{
+    text_edit::{apply_text_edit_key, TextEditResult},
     types::{is_backspace_key, is_clear_line_key, plain_char},
     FileBrowserTarget, ModalState, PasswordAction, StatusKind, TuiApp,
 };
@@ -6,6 +7,7 @@ use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 use yacrypt_core::{
+    error::CryptError,
     utils::{
         default_decrypt_output_path, preflight_check_input_file, preflight_check_output_path,
         preflight_check_output_path_against,
@@ -16,6 +18,10 @@ use yacrypt_core::{
     },
 };
 
+fn is_clear_or_back(key: KeyEvent) -> bool {
+    is_clear_line_key(key) || is_backspace_key(key)
+}
+
 impl TuiApp {
     /// 当 `dec_input_path` 发生变化时立即清除旧的验签成功徽章并流式刷新头部透视（绝不自动篡改私钥或信任锚选择）
     pub fn update_decrypt_inspection(&mut self) {
@@ -23,14 +29,23 @@ impl TuiApp {
         let trimmed = self.dec_input_path.trim();
         if trimmed.is_empty() {
             self.dec_inspected = None;
+            self.dec_inspect_is_not_found = false;
+            self.dec_inspect_is_dir = false;
             return;
         }
         let path = Path::new(trimmed);
         match inspect_file(path) {
             Ok(info) => {
                 self.dec_inspected = Some(Ok(info));
+                self.dec_inspect_is_not_found = false;
+                self.dec_inspect_is_dir = false;
+                if !self.dec_editing && self.is_decrypt_field_na(self.dec_focus) {
+                    self.dec_focus = 0;
+                }
             }
             Err(e) => {
+                self.dec_inspect_is_not_found = matches!(e, CryptError::NotFound(_));
+                self.dec_inspect_is_dir = std::fs::metadata(path).is_ok_and(|m| m.is_dir());
                 self.dec_inspected = Some(Err(e.to_string()));
             }
         }
@@ -57,58 +72,54 @@ impl TuiApp {
 
         if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
             self.dec_editing = false;
+            self.text_cursor_from_end = 0;
             if self.dec_focus == 0 {
                 self.update_decrypt_inspection();
+            } else if self.is_decrypt_field_na(self.dec_focus) {
+                self.dec_focus = 5;
             }
             return;
         }
-        if is_clear_line_key(key) {
-            match self.dec_focus {
-                0 => {
-                    self.dec_input_path.clear();
-                    self.update_decrypt_inspection();
-                }
-                1 => self.dec_output_path.clear(),
-                _ => {
-                    self.dec_signer_arg.clear();
-                    self.dec_signer_choice = 0;
-                }
+
+        let focus = self.dec_focus;
+        let res = match focus {
+            0 => apply_text_edit_key(&mut self.dec_input_path, &mut self.text_cursor_from_end, key),
+            1 => {
+                apply_text_edit_key(&mut self.dec_output_path, &mut self.text_cursor_from_end, key)
             }
-            return;
-        }
-        if is_backspace_key(key) {
-            match self.dec_focus {
-                0 => {
-                    self.dec_input_path.pop();
-                    self.update_decrypt_inspection();
-                }
-                1 => {
-                    self.dec_output_path.pop();
-                }
-                _ => {
-                    self.dec_signer_arg.pop();
+            _ => {
+                let had_choice = self.dec_signer_choice != 0;
+                let r = apply_text_edit_key(
+                    &mut self.dec_signer_arg,
+                    &mut self.text_cursor_from_end,
+                    key,
+                );
+                if matches!(r, TextEditResult::Modified) || (had_choice && is_clear_or_back(key)) {
                     self.dec_signer_choice = 0;
                 }
+                r
             }
-            return;
+        };
+        if focus == 0 && res == TextEditResult::Modified {
+            self.update_decrypt_inspection();
         }
-        if let Some(c) = plain_char(key) {
-            match self.dec_focus {
-                0 => {
-                    self.dec_input_path.push(c);
-                    self.update_decrypt_inspection();
-                }
-                1 => self.dec_output_path.push(c),
-                _ => {
-                    self.dec_signer_choice = 0;
-                    self.dec_signer_arg.push(c);
-                }
+    }
+
+    fn step_decrypt_focus(&mut self, forward: bool) {
+        const FIELD_COUNT: usize = 7;
+        for _ in 0..FIELD_COUNT {
+            self.dec_focus = if forward {
+                (self.dec_focus + 1) % FIELD_COUNT
+            } else {
+                (self.dec_focus + FIELD_COUNT - 1) % FIELD_COUNT
+            };
+            if !self.is_decrypt_field_na(self.dec_focus) {
+                break;
             }
         }
     }
 
     pub(super) fn handle_decrypt_key(&mut self, key: KeyEvent) {
-        const FIELD_COUNT: usize = 7;
         let ch = plain_char(key);
         let own_dec_len = self.own_decrypt_keys().len();
         let signer_choices = self.verifiable_signer_keys().len() + 1;
@@ -131,38 +142,50 @@ impl TuiApp {
         }
 
         if key.code == KeyCode::Up || ch == Some('k') {
-            self.dec_focus = (self.dec_focus + FIELD_COUNT - 1) % FIELD_COUNT;
+            self.step_decrypt_focus(false);
             return;
         }
         if key.code == KeyCode::Down || ch == Some('j') {
-            self.dec_focus = (self.dec_focus + 1) % FIELD_COUNT;
+            self.step_decrypt_focus(true);
             return;
         }
-        if (key.code == KeyCode::Left || ch == Some('h')) && self.dec_focus == 2 {
+        if (key.code == KeyCode::Left || ch == Some('h'))
+            && self.dec_focus == 2
+            && !self.is_decrypt_field_na(2)
+        {
             if own_dec_len > 0 {
                 self.dec_key_idx = (self.dec_key_idx + own_dec_len - 1) % own_dec_len;
             }
             return;
         }
-        if (key.code == KeyCode::Right || ch == Some('l')) && self.dec_focus == 2 {
+        if (key.code == KeyCode::Right || ch == Some('l'))
+            && self.dec_focus == 2
+            && !self.is_decrypt_field_na(2)
+        {
             if own_dec_len > 0 {
                 self.dec_key_idx = (self.dec_key_idx + 1) % own_dec_len;
             }
             return;
         }
-        if (key.code == KeyCode::Left || ch == Some('h')) && self.dec_focus == 3 {
+        if (key.code == KeyCode::Left || ch == Some('h'))
+            && self.dec_focus == 3
+            && !self.is_decrypt_field_na(3)
+        {
             self.dec_signer_arg.clear();
             self.dec_signer_choice = (self.dec_signer_choice + signer_choices - 1) % signer_choices;
             return;
         }
-        if (key.code == KeyCode::Right || ch == Some('l')) && self.dec_focus == 3 {
+        if (key.code == KeyCode::Right || ch == Some('l'))
+            && self.dec_focus == 3
+            && !self.is_decrypt_field_na(3)
+        {
             self.dec_signer_arg.clear();
             self.dec_signer_choice = (self.dec_signer_choice + 1) % signer_choices;
             return;
         }
         if ch == Some(' ') {
             match self.dec_focus {
-                4 => self.dec_require_sig = !self.dec_require_sig,
+                4 if !self.is_decrypt_field_na(4) => self.dec_require_sig = !self.dec_require_sig,
                 5 => self.dec_force = !self.dec_force,
                 _ => {}
             }
@@ -170,13 +193,20 @@ impl TuiApp {
         }
         if key.code == KeyCode::Enter || ch == Some('e') {
             match self.dec_focus {
-                0 | 1 | 3 => self.dec_editing = true,
-                2 => {
+                0 | 1 => {
+                    self.dec_editing = true;
+                    self.text_cursor_from_end = 0;
+                }
+                3 if !self.is_decrypt_field_na(3) => {
+                    self.dec_editing = true;
+                    self.text_cursor_from_end = 0;
+                }
+                2 if !self.is_decrypt_field_na(2) => {
                     if own_dec_len > 0 {
                         self.dec_key_idx = (self.dec_key_idx + 1) % own_dec_len;
                     }
                 }
-                4 => self.dec_require_sig = !self.dec_require_sig,
+                4 if !self.is_decrypt_field_na(4) => self.dec_require_sig = !self.dec_require_sig,
                 5 => self.dec_force = !self.dec_force,
                 6 => self.trigger_decrypt_action(),
                 _ => {}

@@ -4,12 +4,14 @@ mod modals;
 mod tabs;
 
 pub(crate) use modals::help_guide_max_scroll;
+pub(crate) use tabs::keyring_detail_max_scroll;
 
 #[cfg(test)]
 mod tests;
 
 use crate::tui::app::{
-    ActiveJobView, ActiveTab, BackgroundJobKind, ModalState, StatusKind, TuiApp,
+    split_text_at_cursor, ActiveJobView, ActiveTab, BackgroundJobKind, ModalState, StatusKind,
+    TuiApp,
 };
 use crate::tui::i18n::UiLang;
 use ratatui::{
@@ -465,6 +467,34 @@ pub(super) fn pad_display_width(text: &str, target_cols: usize) -> String {
     } else {
         format!("{}{}", text, " ".repeat(target_cols - w))
     }
+}
+
+/// 将处于编辑态的单行文本按光标拆分为终端安全 `Span` 列表，并以反色高亮光标所在字符（不插入伪字符污染正文）
+pub(super) fn editable_text_spans(
+    text: &str,
+    cursor_from_end: usize,
+    base_style: Style,
+) -> Vec<Span<'static>> {
+    let (before, at_cursor, after) = split_text_at_cursor(text, cursor_from_end);
+    let cursor_style = base_style.add_modifier(Modifier::REVERSED);
+    let mut spans = Vec::with_capacity(3);
+    if !before.is_empty() {
+        spans.push(Span::styled(sanitize_for_terminal(before), base_style));
+    }
+    match at_cursor {
+        Some(ch) => {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            spans.push(Span::styled(sanitize_for_terminal(s), cursor_style));
+        }
+        None => {
+            spans.push(Span::styled(" ".to_string(), cursor_style));
+        }
+    }
+    if !after.is_empty() {
+        spans.push(Span::styled(sanitize_for_terminal(after), base_style));
+    }
+    spans
 }
 
 pub(super) fn push_modal_error<'a>(lines: &mut Vec<Line<'a>>, modal_error: &Option<String>) {

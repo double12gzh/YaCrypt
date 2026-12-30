@@ -4,6 +4,7 @@ mod args;
 mod completions;
 mod crypto_cmds;
 mod helpers;
+mod json;
 mod key_cmds;
 mod progress;
 
@@ -13,8 +14,8 @@ mod tests;
 pub use args::{Cli, Commands, CompletionShell};
 pub use completions::{cmd_completions, render_completions_script};
 pub use crypto_cmds::{
-    cmd_decrypt_workflow, cmd_encrypt_file_with_key_cli, cmd_encrypt_workflow, EncryptCliArgs,
-    EncryptCliMode,
+    cmd_decrypt_workflow, cmd_encrypt_file_with_key_cli, cmd_encrypt_workflow, DecryptCliArgs,
+    EncryptCliArgs, EncryptCliMode,
 };
 pub use helpers::prompt_password_confirm;
 pub use key_cmds::{

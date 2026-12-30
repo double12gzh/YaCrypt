@@ -67,41 +67,64 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             tui::run(keystore_dir)
         }
-        Some(Commands::Inspect { file }) => cli::cmd_inspect_file(file, &keystore_dir),
-        Some(Commands::KeyList) => cli::cmd_key_list(&keystore_dir),
+        Some(Commands::Inspect { file, json }) => cli::cmd_inspect_file(file, &keystore_dir, *json),
+        Some(Commands::KeyList { json }) => cli::cmd_key_list(&keystore_dir, *json),
         Some(Commands::KeyShow { key, x25519_only, ed25519_only }) => {
             cli::cmd_key_show(&keystore_dir, key.as_deref(), *x25519_only, *ed25519_only)
         }
-        Some(Commands::KeyVerify { key }) => cli::cmd_key_verify(&keystore_dir, key.as_deref()),
+        Some(Commands::KeyVerify { key, passphrase_fd }) => {
+            cli::cmd_key_verify(&keystore_dir, key.as_deref(), *passphrase_fd)
+        }
         Some(Commands::GenPassword { length }) => cli::cmd_generate_strong_password(*length),
-        Some(Commands::GenKeypair { label }) => {
-            cli::cmd_generate_protected_key(&keystore_dir, label.as_deref())
+        Some(Commands::GenKeypair { label, passphrase_fd }) => {
+            cli::cmd_generate_protected_key(&keystore_dir, label.as_deref(), *passphrase_fd)
         }
         Some(Commands::KeyLabel { key, label, clear }) => {
             cli::cmd_key_label(&keystore_dir, key, label.as_deref(), *clear)
         }
-        Some(Commands::KeyExport { key, output, force }) => {
-            cli::cmd_key_export(&keystore_dir, key.as_deref(), output.as_deref(), *force)
-        }
+        Some(Commands::KeyExport { key, output, passphrase_fd, force }) => cli::cmd_key_export(
+            &keystore_dir,
+            key.as_deref(),
+            output.as_deref(),
+            *passphrase_fd,
+            *force,
+        ),
         Some(Commands::KeyImport { bundle, label, force }) => {
             cli::cmd_key_import(&keystore_dir, bundle, label.as_deref(), *force)
         }
-        Some(Commands::ChangeKeyPassword { key }) => {
-            cli::cmd_change_key_password(&keystore_dir, key.as_deref())
-        }
-        Some(Commands::DecryptPrivateKey { enc_path, out, force }) => {
-            cli::cmd_decrypt_backup(&keystore_dir, enc_path.as_deref(), out.as_deref(), *force)
-        }
-        Some(Commands::EncryptFileWithKey { input, public_key, output, sign_key, force }) => {
-            cli::cmd_encrypt_file_with_key_cli(
+        Some(Commands::ChangeKeyPassword { key, passphrase_fd, new_passphrase_fd }) => {
+            cli::cmd_change_key_password(
                 &keystore_dir,
-                input,
-                public_key.as_deref(),
-                output.as_deref(),
-                sign_key.as_deref(),
+                key.as_deref(),
+                *passphrase_fd,
+                *new_passphrase_fd,
+            )
+        }
+        Some(Commands::DecryptPrivateKey { enc_path, out, passphrase_fd, force }) => {
+            cli::cmd_decrypt_backup(
+                &keystore_dir,
+                enc_path.as_deref(),
+                out.as_deref(),
+                *passphrase_fd,
                 *force,
             )
         }
+        Some(Commands::EncryptFileWithKey {
+            input,
+            public_key,
+            output,
+            sign_key,
+            passphrase_fd,
+            force,
+        }) => cli::cmd_encrypt_file_with_key_cli(
+            &keystore_dir,
+            input,
+            public_key.as_deref(),
+            output.as_deref(),
+            sign_key.as_deref(),
+            *passphrase_fd,
+            *force,
+        ),
         Some(Commands::Encrypt {
             input,
             output,
@@ -111,6 +134,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             new_key,
             symmetric,
             auto_password,
+            passphrase_fd,
             instructions,
             no_instructions: _,
             force,
@@ -128,6 +152,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     input,
                     output: output.as_deref(),
                     mode,
+                    passphrase_fd: *passphrase_fd,
                     write_instructions: *instructions,
                     force: *force,
                 },
@@ -141,17 +166,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             require_signature,
             allow_unsigned,
             symmetric,
+            passphrase_fd,
             force,
         }) => cli::cmd_decrypt_workflow(
             &keystore_dir,
-            input,
-            private_key.as_deref(),
-            output.as_deref(),
-            signer.as_deref(),
-            *require_signature,
-            *allow_unsigned,
-            *symmetric,
-            *force,
+            &cli::DecryptCliArgs {
+                input,
+                private_key: private_key.as_deref(),
+                output: output.as_deref(),
+                signer: signer.as_deref(),
+                passphrase_fd: *passphrase_fd,
+                require_signature: *require_signature,
+                allow_unsigned: *allow_unsigned,
+                symmetric: *symmetric,
+                force: *force,
+            },
         ),
         Some(Commands::Completions { shell }) => cli::cmd_completions(*shell),
     }

@@ -2,7 +2,7 @@
 
 use crate::tui::app::{FileBrowserEntry, FileBrowserTarget, TuiApp};
 use crate::tui::i18n::UiLang;
-use crate::tui::ui::{centered_rect, file_browser_single_line, format_bytes};
+use crate::tui::ui::{centered_rect, editable_text_spans, file_browser_single_line, format_bytes};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -35,39 +35,73 @@ fn file_browser_title(target: &FileBrowserTarget, lang: UiLang) -> &'static str 
     }
 }
 
+fn is_highlighted_for_target(target: &FileBrowserTarget, entry: &FileBrowserEntry) -> bool {
+    if entry.is_dir || entry.is_parent {
+        return false;
+    }
+    let lower = entry.name.to_ascii_lowercase();
+    match target {
+        FileBrowserTarget::DecryptInput => {
+            lower.ends_with(".pubenc") || (lower.ends_with(".enc") && !lower.ends_with(".asc.enc"))
+        }
+        FileBrowserTarget::KeyImportBundle | FileBrowserTarget::EncryptExternalPubKey => {
+            lower.ends_with(".asc") && !lower.ends_with(".asc.enc")
+        }
+        _ => false,
+    }
+}
+
 fn build_file_browser_items(
+    target: &FileBrowserTarget,
     entries: &[FileBrowserEntry],
+    visible_indices: &[usize],
     selected_idx: usize,
+    filter_active: bool,
     list_area: Rect,
     lang: UiLang,
 ) -> Vec<ListItem<'static>> {
     let visible_count = usize::from(list_area.height);
     let available_width = usize::from(list_area.width);
-    let start = selected_idx.saturating_add(1).saturating_sub(visible_count);
-    let end = start.saturating_add(visible_count).min(entries.len());
+    let clamped_sel =
+        if visible_indices.is_empty() { 0 } else { selected_idx.min(visible_indices.len() - 1) };
+    let start = clamped_sel.saturating_add(1).saturating_sub(visible_count);
+    let end = start.saturating_add(visible_count).min(visible_indices.len());
 
-    if entries.is_empty() {
-        return vec![ListItem::new(lang.pick("    (Empty directory)", "    (空目录)"))];
+    if visible_indices.is_empty() {
+        let empty_msg = if filter_active {
+            lang.pick(
+                "    (No files match filter — press Esc to clear)",
+                "    (无匹配文件 — 按 Esc 清除过滤条件)",
+            )
+        } else {
+            lang.pick("    (Empty directory)", "    (空目录)")
+        };
+        return vec![ListItem::new(empty_msg)];
     }
 
-    entries
+    visible_indices
         .iter()
         .enumerate()
         .take(end)
         .skip(start)
-        .map(|(i, entry)| {
-            let is_sel = i == selected_idx;
+        .map(|(vis_i, &entry_idx)| {
+            let entry = &entries[entry_idx];
+            let is_sel = vis_i == clamped_sel;
             let cursor = if is_sel { "▶ " } else { "  " };
+            let lower = entry.name.to_ascii_lowercase();
+            let highlighted = is_highlighted_for_target(target, entry);
             let icon = if entry.is_parent {
                 "⬆️ "
             } else if entry.is_symlink {
                 "🔗 "
             } else if entry.is_dir {
                 "📁 "
-            } else if entry.name.ends_with(".pubenc") {
+            } else if lower.ends_with(".pubenc") {
                 "🔒 "
-            } else if entry.name.ends_with(".enc") {
+            } else if lower.ends_with(".enc") {
                 "🔐 "
+            } else if lower.ends_with(".asc") {
+                "🔑 "
             } else {
                 "📄 "
             };
@@ -90,6 +124,8 @@ fn build_file_browser_items(
                 Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
             } else if entry.is_dir {
                 Style::default().fg(Color::Cyan)
+            } else if highlighted {
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -126,12 +162,19 @@ pub(super) fn render_file_browser_modal(
     let fb_area = centered_rect(76, 72, frame.area());
     frame.render_widget(Clear, fb_area);
 
+    let visible_indices = app.browser_visible_indices(entries);
+    let filter_active = !app.browser_filter.trim().is_empty();
     let title_label = file_browser_title(target, app.lang);
     let items_word = app.lang.pick("items", "项");
+    let count_str = if filter_active {
+        format!("{}/{} {}", visible_indices.len(), entries.len(), items_word)
+    } else {
+        format!("{} {}", entries.len(), items_word)
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .style(Style::default().fg(Color::Cyan))
-        .title(format!(" 🗂️  {} ({} {}) ", title_label, entries.len(), items_word));
+        .title(format!(" 🗂️  {} ({}) ", title_label, count_str));
     let inner_area = block.inner(fb_area);
     frame.render_widget(block, fb_area);
     if inner_area.width == 0 || inner_area.height == 0 {
@@ -157,23 +200,50 @@ pub(super) fn render_file_browser_modal(
         )),
         Line::from(match (app.lang, allow_dir_space) {
             (UiLang::En, true) => format!(
-                "  [↑/↓] Move [Enter] Open [Space] Use Dir [←] Up [.] Hidden: {} [Esc]",
+                "  [↑/↓/Pg] Move [Enter] Open [Space] Dir [/] Filter [~] Home [.] Hidden:{}",
                 hidden_label
             ),
             (UiLang::Zh, true) => format!(
-                "  [↑/↓] 移动 [Enter] 打开 [空格] 选目录 [←] 上级 [.] 隐藏: {} [Esc] 取消",
+                "  [↑/↓/翻页] 移动 [空格] 选目录 [/] 过滤 [~] 主目录 [.] 隐藏:{}",
                 hidden_label
             ),
             (UiLang::En, false) => format!(
-                "  [↑/↓] Move  [Enter] Open/Select  [Backspace/←] Parent  [.] Hidden: {}  [Esc] Cancel",
+                "  [↑/↓/Pg/Home/End] Move [Enter] Open [/] Filter [~] Home [.] Hidden:{} [Esc]",
                 hidden_label
             ),
             (UiLang::Zh, false) => format!(
-                "  [↑/↓] 移动  [Enter] 打开/选定  [退格/←] 上级目录  [.] 隐藏文件: {}  [Esc] 取消",
+                "  [↑/↓/翻页/首尾] 移动 [Enter] 打开 [/] 过滤 [~] 主目录 [.] 隐藏:{} [Esc]",
                 hidden_label
             ),
         }),
     ];
+    if app.browser_filter_editing || !app.browser_filter.is_empty() {
+        let mut filter_spans = vec![Span::styled(
+            format!("  🔎 {} /", app.lang.pick("Filter:", "过滤:")),
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        )];
+        if app.browser_filter_editing {
+            filter_spans.extend(editable_text_spans(
+                &app.browser_filter,
+                app.browser_filter_cursor_from_end,
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            ));
+            filter_spans.push(Span::styled(
+                app.lang.pick("  (Enter: Apply | Esc: Clear)", "  (Enter 确认 | Esc 清空)"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        } else {
+            filter_spans.push(Span::styled(
+                file_browser_single_line(&app.browser_filter),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ));
+            filter_spans.push(Span::styled(
+                app.lang.pick("  (/ Edit | Esc Clear)", "  (/ 编辑 | Esc 清除)"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        header_lines.push(Line::from(filter_spans));
+    }
     if let Some(ref err) = app.modal_error {
         header_lines.push(Line::from(Span::styled(
             format!("  {}", file_browser_single_line(err)),
@@ -194,6 +264,14 @@ pub(super) fn render_file_browser_modal(
     };
     frame.render_widget(Paragraph::new(header_lines), header_area);
 
-    let items = build_file_browser_items(entries, selected_idx, list_area, app.lang);
+    let items = build_file_browser_items(
+        target,
+        entries,
+        &visible_indices,
+        selected_idx,
+        filter_active,
+        list_area,
+        app.lang,
+    );
     frame.render_widget(List::new(items), list_area);
 }
