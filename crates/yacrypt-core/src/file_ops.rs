@@ -1,4 +1,7 @@
 /// 文件加密/解密操作模块（`SCFv3` / `SGPGv3` STREAM 分块认证加密 + CTX 密钥承诺）
+use crate::archive::{
+    collect_keystore_protected_paths, preflight_extract_dir, ArchivePlan, ExtractOutcome,
+};
 use crate::constants::{
     DECRYPT_IN_MEMORY_THRESHOLD_BYTES, DEFAULT_ARGON_M_COST_KIB, DEFAULT_ARGON_P_COST,
     DEFAULT_ARGON_T_COST, LEGACY_SGPGV2_MAGIC, MAGIC, MAGIC_V3, MAX_KEY_TEXT_BYTES, SALT_LEN,
@@ -179,35 +182,16 @@ pub fn encrypt_file_with_pubkey_bytes(
     )
 }
 
-/// 直接使用已校验的 32 字节接收方 X25519 公钥流式加密文件（支持进度上报与 `AtomicBool` 协作取消）
-pub fn encrypt_file_with_pubkey_bytes_with_control(
-    input: &Path,
+#[allow(clippy::too_many_arguments)]
+fn encrypt_reader_scfv3_with_control<R: Read>(
+    reader: &mut R,
+    total_input_bytes: u64,
     recipient_pub_bytes: &[u8; 32],
-    extra_protected_paths: &[&Path],
-    output: Option<&Path>,
+    out_path: &Path,
     signing_key: Option<&SigningKey>,
     force: bool,
     ctrl: &mut OperationControl<'_>,
 ) -> Result<PathBuf, CryptError> {
-    ctrl.check_cancelled()?;
-    if !is_contributory_x25519_pubkey(recipient_pub_bytes) {
-        return Err(CryptError::Key(
-            "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
-        ));
-    }
-
-    let (in_file, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
-
-    // 确定输出路径并执行前置冲突与输入/关联密钥同文件自覆盖预检
-    let out_path = match output {
-        Some(p) => p.to_path_buf(),
-        None => default_pubenc_output_path(input),
-    };
-    let mut protected: Vec<&Path> = Vec::with_capacity(1 + extra_protected_paths.len());
-    protected.push(input);
-    protected.extend_from_slice(extra_protected_paths);
-    preflight_check_output_path_against(&protected, &out_path, force)?;
-
     let pub_bytes_array = *recipient_pub_bytes;
     let recipient_public = X25519PublicKey::from(pub_bytes_array);
 
@@ -237,19 +221,18 @@ pub fn encrypt_file_with_pubkey_bytes_with_control(
 
     let trailer_base_len =
         if signing_key.is_some() { 1 + 8 + 8 + 1 + 32 + 64 } else { 1 + 8 + 8 + 1 };
-    let mut reader = BufReader::with_capacity(128 * 1024, in_file);
 
-    write_file_strict_stream::<CryptError, _>(&out_path, force, |out_file| {
+    write_file_strict_stream::<CryptError, _>(out_path, force, |out_file| {
         let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
         writer.write_all(&header_bytes)?;
         encrypt_stream_chunks_with_control(
-            &mut reader,
+            reader,
             &mut writer,
             &stream_keys,
             &nonce_prefix,
             &header_hash,
             trailer_base_len,
-            file_len,
+            total_input_bytes,
             ctrl,
             |total_pt_len, data_chunks, pt_sha256, tail_pad| {
                 let sig_opt = signing_key.map(|sk| {
@@ -270,7 +253,7 @@ pub fn encrypt_file_with_pubkey_bytes_with_control(
             },
         )?;
         ctrl.check_cancelled()?;
-        ctrl.report(ProgressStage::Committing, file_len, file_len);
+        ctrl.report(ProgressStage::Committing, total_input_bytes, total_input_bytes);
         writer.flush()?;
         let inner_file = writer.into_inner().map_err(|e| CryptError::Io(e.into_error()))?;
         inner_file.sync_all()?;
@@ -278,7 +261,104 @@ pub fn encrypt_file_with_pubkey_bytes_with_control(
     })?;
     drop(stream_keys);
 
-    Ok(out_path)
+    Ok(out_path.to_path_buf())
+}
+
+/// 直接使用已校验的 32 字节接收方 X25519 公钥流式加密文件（支持进度上报与 `AtomicBool` 协作取消）
+pub fn encrypt_file_with_pubkey_bytes_with_control(
+    input: &Path,
+    recipient_pub_bytes: &[u8; 32],
+    extra_protected_paths: &[&Path],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    ctrl.check_cancelled()?;
+    if !is_contributory_x25519_pubkey(recipient_pub_bytes) {
+        return Err(CryptError::Key(
+            "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
+        ));
+    }
+
+    let (in_file, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
+
+    // 确定输出路径并执行前置冲突与输入/关联密钥同文件自覆盖预检
+    let out_path = match output {
+        Some(p) => p.to_path_buf(),
+        None => default_pubenc_output_path(input),
+    };
+    let mut protected: Vec<&Path> = Vec::with_capacity(1 + extra_protected_paths.len());
+    protected.push(input);
+    protected.extend_from_slice(extra_protected_paths);
+    preflight_check_output_path_against(&protected, &out_path, force)?;
+
+    let mut reader = BufReader::with_capacity(128 * 1024, in_file);
+    encrypt_reader_scfv3_with_control(
+        &mut reader,
+        file_len,
+        recipient_pub_bytes,
+        &out_path,
+        signing_key,
+        force,
+        ctrl,
+    )
+}
+
+/// 直接使用已校验的 32 字节接收方 X25519 公钥流式加密目录/多文件 PAX/USTAR 归档（零明文临时 `.tar`，支持进度与取消）
+pub fn encrypt_archive_with_pubkey_bytes_with_control(
+    plan: &ArchivePlan,
+    recipient_pub_bytes: &[u8; 32],
+    extra_protected_paths: &[&Path],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    ctrl.check_cancelled()?;
+    if !is_contributory_x25519_pubkey(recipient_pub_bytes) {
+        return Err(CryptError::Key(
+            "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
+        ));
+    }
+    let out_path = match output {
+        Some(p) => p.to_path_buf(),
+        None => plan.default_output_path("pubenc"),
+    };
+    plan.check_output_path(&out_path, extra_protected_paths, force)?;
+
+    let mut tar_reader = plan.open_reader();
+    encrypt_reader_scfv3_with_control(
+        &mut tar_reader,
+        plan.stats().total_tar_bytes,
+        recipient_pub_bytes,
+        &out_path,
+        signing_key,
+        force,
+        ctrl,
+    )
+}
+
+/// 在指定密钥环目录上下文中使用 X25519 公钥流式加密目录/多文件 PAX/USTAR 归档
+pub fn encrypt_archive_with_key_in_dir_with_control(
+    plan: &ArchivePlan,
+    public_key_path: &Path,
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    force: bool,
+    keystore_dir: Option<&Path>,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    let pub_bytes_array = preflight_validate_recipient_pubkey(public_key_path, keystore_dir)?;
+    encrypt_archive_with_pubkey_bytes_with_control(
+        plan,
+        &pub_bytes_array,
+        &[public_key_path],
+        output,
+        signing_key,
+        force,
+        ctrl,
+    )
 }
 
 /// 在指定密钥环目录上下文中使用 X25519 公钥加密文件（支持使用自定义 keystore_dir 检测误传的 Ed25519 公钥）
@@ -324,6 +404,66 @@ pub fn encrypt_file_with_key_in_dir_with_control(
     )
 }
 
+fn encrypt_reader_sgpgv3_with_control<R: Read>(
+    reader: &mut R,
+    total_input_bytes: u64,
+    password: &str,
+    out_path: &Path,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    ctrl.check_cancelled()?;
+    validate_password_length(password)?;
+
+    let mem_kib = DEFAULT_ARGON_M_COST_KIB;
+    let t_cost = DEFAULT_ARGON_T_COST;
+    let p_cost = DEFAULT_ARGON_P_COST;
+
+    let mut salt = [0u8; SALT_LEN];
+    OsRng.fill_bytes(&mut salt);
+    let mut nonce_prefix = [0u8; STREAM_NONCE_PREFIX_LEN];
+    OsRng.fill_bytes(&mut nonce_prefix);
+
+    ctrl.report(ProgressStage::DerivingKey, 0, total_input_bytes);
+    // 先完成 Argon2id 派生并立即释放 64 MiB 工作内存，再扩展 64B 页隔离流密钥
+    let argon_key = derive_key_locked(password, &salt, mem_kib, t_cost, p_cost)?;
+    ctrl.check_cancelled()?;
+    let stream_keys = derive_sgpgv3_stream_keys(&argon_key, &salt)?;
+    drop(argon_key);
+
+    // AAD 仅绑定 `type=file|v=3` 实现与私钥备份 (`type=ed25519` / `type=x25519`) 的严格域分离，不泄漏文件名 (M-3)
+    let aad_bytes = b"type=file|v=3";
+    let (header_bytes, header_hash) =
+        encode_sgpgv3_header(mem_kib, t_cost, p_cost, &salt, &nonce_prefix, aad_bytes)?;
+
+    write_file_strict_stream::<CryptError, _>(out_path, force, |out_file| {
+        let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
+        writer.write_all(&header_bytes)?;
+        encrypt_stream_chunks_with_control(
+            reader,
+            &mut writer,
+            &stream_keys,
+            &nonce_prefix,
+            &header_hash,
+            1 + 8 + 8,
+            total_input_bytes,
+            ctrl,
+            |total_pt_len, data_chunks, _sha, tail_pad| {
+                pack_sgpgv3_trailer(total_pt_len, data_chunks, tail_pad)
+            },
+        )?;
+        ctrl.check_cancelled()?;
+        ctrl.report(ProgressStage::Committing, total_input_bytes, total_input_bytes);
+        writer.flush()?;
+        let inner_file = writer.into_inner().map_err(|e| CryptError::Io(e.into_error()))?;
+        inner_file.sync_all()?;
+        Ok(())
+    })?;
+    drop(stream_keys);
+
+    Ok(out_path.to_path_buf())
+}
+
 /// 两阶段纯口令对称加密事务句柄（`SGPGv3` STREAM + CTX）：
 /// - 阶段 1 (`prepare`) 在提示口令前打开单句柄普通文件、锁定输出路径并预检冲突/自覆盖（无 512 MiB 上限）；
 /// - 阶段 2 (`execute`) 消费句柄，在校验口令长度并派生锁页流密钥后按 64 KiB 分块流式加密落盘。
@@ -361,59 +501,75 @@ impl PreparedSymmetricEncrypt {
         password: &str,
         ctrl: &mut OperationControl<'_>,
     ) -> Result<PathBuf, CryptError> {
-        ctrl.check_cancelled()?;
-        validate_password_length(password)?;
-
-        let mem_kib = DEFAULT_ARGON_M_COST_KIB;
-        let t_cost = DEFAULT_ARGON_T_COST;
-        let p_cost = DEFAULT_ARGON_P_COST;
-
-        let mut salt = [0u8; SALT_LEN];
-        OsRng.fill_bytes(&mut salt);
-        let mut nonce_prefix = [0u8; STREAM_NONCE_PREFIX_LEN];
-        OsRng.fill_bytes(&mut nonce_prefix);
-
-        ctrl.report(ProgressStage::DerivingKey, 0, self.file_len);
-        // 先完成 Argon2id 派生并立即释放 64 MiB 工作内存，再扩展 64B 页隔离流密钥
-        let argon_key = derive_key_locked(password, &salt, mem_kib, t_cost, p_cost)?;
-        ctrl.check_cancelled()?;
-        let stream_keys = derive_sgpgv3_stream_keys(&argon_key, &salt)?;
-        drop(argon_key);
-
-        // AAD 仅绑定 `type=file|v=3` 实现与私钥备份 (`type=ed25519` / `type=x25519`) 的严格域分离，不泄漏文件名 (M-3)
-        let aad_bytes = b"type=file|v=3";
-        let (header_bytes, header_hash) =
-            encode_sgpgv3_header(mem_kib, t_cost, p_cost, &salt, &nonce_prefix, aad_bytes)?;
-
-        let file_len = self.file_len;
         let mut reader = BufReader::with_capacity(128 * 1024, self.input_file);
-        write_file_strict_stream::<CryptError, _>(&self.out_path, self.force, |out_file| {
-            let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
-            writer.write_all(&header_bytes)?;
-            encrypt_stream_chunks_with_control(
-                &mut reader,
-                &mut writer,
-                &stream_keys,
-                &nonce_prefix,
-                &header_hash,
-                1 + 8 + 8,
-                file_len,
-                ctrl,
-                |total_pt_len, data_chunks, _sha, tail_pad| {
-                    pack_sgpgv3_trailer(total_pt_len, data_chunks, tail_pad)
-                },
-            )?;
-            ctrl.check_cancelled()?;
-            ctrl.report(ProgressStage::Committing, file_len, file_len);
-            writer.flush()?;
-            let inner_file = writer.into_inner().map_err(|e| CryptError::Io(e.into_error()))?;
-            inner_file.sync_all()?;
-            Ok(())
-        })?;
-        drop(stream_keys);
-
-        Ok(self.out_path)
+        encrypt_reader_sgpgv3_with_control(
+            &mut reader,
+            self.file_len,
+            password,
+            &self.out_path,
+            self.force,
+            ctrl,
+        )
     }
+}
+
+/// 两阶段纯口令对称归档加密事务句柄（零明文临时 `.tar`，直接流式喂入 `SGPGv3` STREAM + CTX）
+pub struct PreparedSymmetricArchiveEncrypt {
+    plan: ArchivePlan,
+    out_path: PathBuf,
+    force: bool,
+}
+
+impl PreparedSymmetricArchiveEncrypt {
+    pub fn prepare(
+        plan: ArchivePlan,
+        output: Option<&Path>,
+        force: bool,
+    ) -> Result<Self, CryptError> {
+        let out_path = match output {
+            Some(p) => p.to_path_buf(),
+            None => plan.default_output_path("enc"),
+        };
+        plan.check_output_path(&out_path, &[], force)?;
+        Ok(Self { plan, out_path, force })
+    }
+
+    pub fn output_path(&self) -> &Path {
+        &self.out_path
+    }
+
+    pub fn plan(&self) -> &ArchivePlan {
+        &self.plan
+    }
+
+    pub fn execute_with_control(
+        self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<PathBuf, CryptError> {
+        let total_tar_bytes = self.plan.stats().total_tar_bytes;
+        let mut tar_reader = self.plan.open_reader();
+        encrypt_reader_sgpgv3_with_control(
+            &mut tar_reader,
+            total_tar_bytes,
+            password,
+            &self.out_path,
+            self.force,
+            ctrl,
+        )
+    }
+}
+
+/// 使用口令直接对称流式加密目录/多文件归档（`SGPGv3` STREAM + CTX，支持进度上报与协作取消）
+pub fn encrypt_archive_symmetric_with_control(
+    plan: ArchivePlan,
+    password: &str,
+    output: Option<&Path>,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<PathBuf, CryptError> {
+    PreparedSymmetricArchiveEncrypt::prepare(plan, output, force)?
+        .execute_with_control(password, ctrl)
 }
 
 /// 使用口令直接对称加密文件（Argon2id + XChaCha20-Poly1305 STREAM + CTX，`SGPGv3` 容器，AAD 绑定 `type=file|v=3`）
@@ -439,67 +595,101 @@ pub fn encrypt_file_symmetric_with_control(
     prepared.execute_with_control(password, ctrl)
 }
 
+fn open_and_validate_sgpgv3_input(input: &Path) -> Result<(File, u64, Sgpgv3Header), CryptError> {
+    let (mut f, file_len) = open_regular_file_nonblocking(input, "Encrypted file not found")?;
+
+    let mut magic_buf = [0u8; 6];
+    match f.read_exact(&mut magic_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            return Err(CryptError::Format("blob too small".into()));
+        }
+        Err(e) => return Err(CryptError::Io(e)),
+    }
+
+    if &magic_buf == MAGIC {
+        // 识别 SGPGv1 子类型：私钥备份给出域分离指引，已退役的 SGPGv1 type=file 明确报错
+        let hdr = read_sgpg_header_after_magic(&mut f, file_len, 1)?;
+        let aad_map = parse_aad_map(&hdr.aad)
+            .map_err(|e| CryptError::Format(format!("Invalid SGPGv1 AAD: {}", e)))?;
+        return match aad_map.get("type").map(String::as_str) {
+            Some("file") => Err(CryptError::Format(
+                "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv3"
+                    .into(),
+            )),
+            Some(other) => Err(CryptError::Key(format!(
+                "Refusing to decrypt key backup (type='{}') as a regular file — use 'decrypt-private-key' instead",
+                sanitize_for_terminal(other)
+            ))),
+            None => Err(CryptError::Format("Missing 'type=file' in SGPGv1 AAD".into())),
+        };
+    }
+    if &magic_buf == LEGACY_SGPGV2_MAGIC {
+        return Err(CryptError::Format(
+            "Legacy SGPGv2 (.enc) container format has been retired in v3.0; decrypt with YaCrypt v2.1 and re-encrypt with SGPGv3"
+                .into(),
+        ));
+    }
+    if &magic_buf != MAGIC_V3 {
+        return Err(CryptError::Format("bad magic — not a valid SGPGv3 file".into()));
+    }
+
+    let hdr = read_sgpgv3_header_after_magic(&mut f, file_len)?;
+    validate_argon2_params(hdr.mem_kib, hdr.t_cost, hdr.p_cost).map_err(CryptError::Key)?;
+    Ok((f, file_len, hdr))
+}
+
 /// 两阶段纯口令对称解密事务句柄（`SGPGv3` STREAM + CTX + `128 MiB` 双模先验后显）：
-/// - 阶段 1 (`prepare`) 在提示口令前单句柄打开密文、流式校验头部/Argon2 成本边界/封闭 AAD 及输出路径，前置拒绝已退役的 `SGPGv1 type=file` / `SGPGv2` 与私钥备份；
-/// - 阶段 2 (`execute`) 消费已打开句柄，派生锁页流密钥并按 `128 MiB` 阈值执行纯内存或隐藏暂存文件解密，仅在全部 CTX 与末尾帧认证通过后发布。
+/// - 阶段 1 (`prepare` / `prepare_extract_in_dir`) 在提示口令前单句柄打开密文、流式校验头部/Argon2 成本边界/封闭 AAD 及输出目标；
+/// - 阶段 2 (`execute` / `execute_extract_with_control`) 消费句柄，仅在全部 CTX 与末尾帧认证通过后发布文件或安全解包目录。
 pub struct PreparedSymmetricDecrypt {
     input_file: File,
     file_len: u64,
     header: Sgpgv3Header,
     out_path: PathBuf,
+    protected_paths: Vec<PathBuf>,
     force: bool,
 }
 
 impl PreparedSymmetricDecrypt {
     pub fn prepare(input: &Path, output: Option<&Path>, force: bool) -> Result<Self, CryptError> {
-        let (mut f, file_len) = open_regular_file_nonblocking(input, "Encrypted file not found")?;
-
         let out_path = match output {
             Some(p) => p.to_path_buf(),
             None => default_decrypt_output_path(input, "enc"),
         };
+        let (f, file_len, hdr) = open_and_validate_sgpgv3_input(input)?;
         preflight_check_output_path(Some(input), &out_path, force)?;
 
-        let mut magic_buf = [0u8; 6];
-        match f.read_exact(&mut magic_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
-                return Err(CryptError::Format("blob too small".into()));
-            }
-            Err(e) => return Err(CryptError::Io(e)),
-        }
+        Ok(Self {
+            input_file: f,
+            file_len,
+            header: hdr,
+            out_path,
+            protected_paths: vec![input.to_path_buf()],
+            force,
+        })
+    }
 
-        if &magic_buf == MAGIC {
-            // 识别 SGPGv1 子类型：私钥备份给出域分离指引，已退役的 SGPGv1 type=file 明确报错
-            let hdr = read_sgpg_header_after_magic(&mut f, file_len, 1)?;
-            let aad_map = parse_aad_map(&hdr.aad)
-                .map_err(|e| CryptError::Format(format!("Invalid SGPGv1 AAD: {}", e)))?;
-            return match aad_map.get("type").map(String::as_str) {
-                Some("file") => Err(CryptError::Format(
-                    "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv3"
-                        .into(),
-                )),
-                Some(other) => Err(CryptError::Key(format!(
-                    "Refusing to decrypt key backup (type='{}') as a regular file — use 'decrypt-private-key' instead",
-                    sanitize_for_terminal(other)
-                ))),
-                None => Err(CryptError::Format("Missing 'type=file' in SGPGv1 AAD".into())),
-            };
-        }
-        if &magic_buf == LEGACY_SGPGV2_MAGIC {
-            return Err(CryptError::Format(
-                "Legacy SGPGv2 (.enc) container format has been retired in v3.0; decrypt with YaCrypt v2.1 and re-encrypt with SGPGv3"
-                    .into(),
-            ));
-        }
-        if &magic_buf != MAGIC_V3 {
-            return Err(CryptError::Format("bad magic — not a valid SGPGv3 file".into()));
-        }
+    /// 预检 `SGPGv3` 对称归档解密并安全解包到 `extract_dir`（绝不自动解包普通文件，保护输入与本地 keystore 文件）
+    pub fn prepare_extract_in_dir(
+        keystore_dir: &Path,
+        input: &Path,
+        extract_dir: &Path,
+        force: bool,
+    ) -> Result<Self, CryptError> {
+        let (f, file_len, hdr) = open_and_validate_sgpgv3_input(input)?;
+        preflight_extract_dir(extract_dir)?;
 
-        let hdr = read_sgpgv3_header_after_magic(&mut f, file_len)?;
-        validate_argon2_params(hdr.mem_kib, hdr.t_cost, hdr.p_cost).map_err(CryptError::Key)?;
-
-        Ok(Self { input_file: f, file_len, header: hdr, out_path, force })
+        let mut protected_paths = vec![input.to_path_buf()];
+        protected_paths.extend(collect_keystore_protected_paths(keystore_dir));
+        Ok(Self {
+            input_file: f,
+            file_len,
+            header: hdr,
+            out_path: extract_dir.to_path_buf(),
+            protected_paths,
+            force,
+        })
     }
 
     pub fn output_path(&self) -> &Path {
@@ -542,6 +732,32 @@ impl PreparedSymmetricDecrypt {
         )
     }
 
+    /// 可重试单次 `SGPGv3` 归档解密并安全解包尝试（仅在全部 STREAM 分块与 32B CTX 认证通过后执行两阶段解包）
+    pub fn execute_extract_attempt_with_control(
+        &mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<ExtractOutcome, CryptError> {
+        self.execute_extract_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
+    /// 消费已预检句柄执行 `SGPGv3` 归档解密并安全解包（支持进度上报与协作取消）
+    pub fn execute_extract_with_control(
+        mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<ExtractOutcome, CryptError> {
+        self.execute_extract_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn execute_with_threshold(
         mut self,
@@ -552,12 +768,26 @@ impl PreparedSymmetricDecrypt {
         self.execute_attempt_with_threshold_and_control(password, in_memory_threshold, &mut ctrl)
     }
 
-    pub(crate) fn execute_attempt_with_threshold_and_control(
+    #[cfg(test)]
+    pub(crate) fn execute_extract_with_threshold(
+        mut self,
+        password: &str,
+        in_memory_threshold: u64,
+    ) -> Result<ExtractOutcome, CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_extract_attempt_with_threshold_and_control(
+            password,
+            in_memory_threshold,
+            &mut ctrl,
+        )
+    }
+
+    fn decrypt_to_verified_sink(
         &mut self,
         password: &str,
         in_memory_threshold: u64,
         ctrl: &mut OperationControl<'_>,
-    ) -> Result<PathBuf, CryptError> {
+    ) -> Result<DecryptSink, CryptError> {
         ctrl.check_cancelled()?;
         ctrl.report(ProgressStage::DerivingKey, 0, self.header.payload_len);
         let argon_key = derive_key_locked(
@@ -586,11 +816,32 @@ impl PreparedSymmetricDecrypt {
             ctrl,
         )?;
         drop(stream_keys);
+        Ok(sink)
+    }
 
+    pub(crate) fn execute_attempt_with_threshold_and_control(
+        &mut self,
+        password: &str,
+        in_memory_threshold: u64,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<PathBuf, CryptError> {
+        let sink = self.decrypt_to_verified_sink(password, in_memory_threshold, ctrl)?;
         ctrl.check_cancelled()?;
         ctrl.report(ProgressStage::Committing, self.header.payload_len, self.header.payload_len);
         sink.commit(&self.out_path, self.force)?;
         Ok(self.out_path.clone())
+    }
+
+    pub(crate) fn execute_extract_attempt_with_threshold_and_control(
+        &mut self,
+        password: &str,
+        in_memory_threshold: u64,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<ExtractOutcome, CryptError> {
+        let sink = self.decrypt_to_verified_sink(password, in_memory_threshold, ctrl)?;
+        ctrl.check_cancelled()?;
+        let prot_refs: Vec<&Path> = self.protected_paths.iter().map(PathBuf::as_path).collect();
+        sink.extract_tar(&self.out_path, &prot_refs, self.force, ctrl)
     }
 }
 
@@ -613,6 +864,19 @@ pub fn decrypt_file_symmetric_with_control(
     ctrl: &mut OperationControl<'_>,
 ) -> Result<PathBuf, CryptError> {
     PreparedSymmetricDecrypt::prepare(input, output, force)?.execute_with_control(password, ctrl)
+}
+
+/// 解密 `SGPGv3` 对称归档并执行两阶段 Verify-Before-Visible 安全解包（零明文中间 `.tar`）
+pub fn decrypt_and_extract_symmetric_in_dir_with_control(
+    keystore_dir: &Path,
+    input: &Path,
+    password: &str,
+    extract_dir: &Path,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExtractOutcome, CryptError> {
+    PreparedSymmetricDecrypt::prepare_extract_in_dir(keystore_dir, input, extract_dir, force)?
+        .execute_extract_with_control(password, ctrl)
 }
 
 #[cfg(test)]
@@ -913,6 +1177,69 @@ mod tests {
             .execute(pw)
             .unwrap();
         change_keypair_password(&ks_dir, &keys.fingerprint, pw, "rotated-step3b-pass-999").unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn symmetric_archive_roundtrip_dual_mode_ram_and_staged_tempfile() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_sym_arch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ks = dir.join("ks");
+        let src = dir.join("bundle_dir");
+        std::fs::create_dir_all(&ks).unwrap();
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        let big: Vec<u8> = (0..130_000).map(|i| ((i * 29) % 251) as u8).collect();
+        std::fs::write(src.join("nested/data.bin"), &big).unwrap();
+        std::fs::write(src.join(".secret"), b"dotfile").unwrap();
+
+        let plan = ArchivePlan::prepare(&[&src], false).unwrap();
+        let pw = "Strong-Sym-Archive-Pass-2026";
+        let mut ctrl = OperationControl::none();
+        let enc_path =
+            encrypt_archive_symmetric_with_control(plan, pw, None, false, &mut ctrl).unwrap();
+        assert_eq!(enc_path.parent(), Some(dir.as_path()));
+        assert_eq!(enc_path.extension().and_then(|s| s.to_str()), Some("enc"));
+
+        // 1. RAM mode extraction (default 128 MiB threshold)
+        let out_ram = dir.join("out_ram");
+        let res_ram = decrypt_and_extract_symmetric_in_dir_with_control(
+            &ks, &enc_path, pw, &out_ram, false, &mut ctrl,
+        )
+        .unwrap();
+        assert_eq!(res_ram.file_count, 2);
+        assert_eq!(std::fs::read(out_ram.join("bundle_dir/nested/data.bin")).unwrap(), big);
+        assert_eq!(std::fs::read(out_ram.join("bundle_dir/.secret")).unwrap(), b"dotfile");
+
+        // 2. StagedTempFile mode extraction (threshold = 512 bytes forces hidden 0600 temp file + cleanup)
+        let out_staged = dir.join("out_staged");
+        let res_staged =
+            PreparedSymmetricDecrypt::prepare_extract_in_dir(&ks, &enc_path, &out_staged, false)
+                .unwrap()
+                .execute_extract_with_threshold(pw, 512)
+                .unwrap();
+        assert_eq!(res_staged.file_count, 2);
+        assert_eq!(std::fs::read(out_staged.join("bundle_dir/nested/data.bin")).unwrap(), big);
+        // Ensure zero hidden .yacrypt_dec_* temp files remain in parent dir
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".yacrypt_dec_"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover staged temp files: {:?}", leftover);
+
+        // 3. Wrong password leaves zero directory/files created
+        let out_bad = dir.join("out_bad");
+        assert!(decrypt_and_extract_symmetric_in_dir_with_control(
+            &ks,
+            &enc_path,
+            "wrong-sym-archive-pass",
+            &out_bad,
+            false,
+            &mut ctrl,
+        )
+        .is_err());
+        assert!(!out_bad.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

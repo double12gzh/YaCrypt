@@ -15,11 +15,12 @@ use ratatui::{
 };
 use std::path::Path;
 use yacrypt_core::{
+    archive::{normalize_path_for_nofollow, preflight_extract_dir, ArchivePlan},
     constants::DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
     file_ops::preflight_validate_recipient_pubkey,
     keystore::KeyringEntry,
     pubkey::{decode_x25519_pubkey_str, is_inline_bech32_pubkey},
-    utils::{preflight_check_output_path, sanitize_for_terminal},
+    utils::{default_decrypt_output_path, preflight_check_output_path, sanitize_for_terminal},
     workflow::{InspectedFile, PubencInfo, SgpgInfo},
 };
 
@@ -805,6 +806,36 @@ pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
     render_encrypt_preflight(frame, app, cols[1]);
 }
 
+fn encrypt_skip_special_desc(app: &TuiApp, compact: bool) -> String {
+    if app.is_encrypt_field_na(8) {
+        if compact {
+            app.lang.pick("N/A (file)", "不适用 (单文件)").to_string()
+        } else {
+            app.lang.pick("N/A (regular file)", "不适用（仅目录归档生效）").to_string()
+        }
+    } else if app.enc_skip_special {
+        if compact {
+            app.lang.pick("[x] Skip links/FIFO", "[x] 跳过链接/FIFO").to_string()
+        } else {
+            app.lang
+                .pick(
+                    "[x] Skip symlinks/FIFOs/sockets (--skip-special)",
+                    "[x] 跳过符号链接/FIFO/套接字 (--skip-special)",
+                )
+                .to_string()
+        }
+    } else if compact {
+        app.lang.pick("[ ] Fail-closed", "[ ] 遇特即拒 (安全)").to_string()
+    } else {
+        app.lang
+            .pick(
+                "[ ] Fail-closed (reject symlinks/FIFOs/devices)",
+                "[ ] 默认遇特殊文件即中止（安全防泄密）",
+            )
+            .to_string()
+    }
+}
+
 fn render_encrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect) {
     let compact = area.width < 56 || area.height < 19;
     let label_width = if compact { 14 } else { 26 };
@@ -846,9 +877,9 @@ fn render_encrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect) {
         field_line(
             0,
             if compact {
-                app.lang.pick("1. Input:", "1. 源文件:")
+                app.lang.pick("1. Input:", "1. 源文件/目录:")
             } else {
-                app.lang.pick("1. Input File:", "1. 待加密文件:")
+                app.lang.pick("1. Input File/Dir:", "1. 待加密文件/目录:")
             },
             &app.enc_input_path,
             if app.enc_input_path.is_empty() {
@@ -857,8 +888,8 @@ fn render_encrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 } else {
                     app.lang
                         .pick(
-                            "<Enter to type, or 'f'/Ctrl+O to browse>",
-                            "<按 Enter 输入路径，或 'f'/Ctrl+O 浏览>",
+                            "<Enter to type, or 'f'/Ctrl+O to browse file/dir>",
+                            "<按 Enter 输入路径，或 'f'/Ctrl+O 浏览文件/目录>",
                         )
                         .into()
                 }
@@ -953,6 +984,16 @@ fn render_encrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect) {
                 app.lang.pick("[ ] No (Safe create_new)", "[ ] 否（安全禁止覆盖）").into()
             },
         ),
+        field_line(
+            8,
+            if compact {
+                app.lang.pick("8. Skip Spec:", "8. 跳过特殊:")
+            } else {
+                app.lang.pick("8. Skip Special Files:", "8. 跳过特殊文件:")
+            },
+            "",
+            encrypt_skip_special_desc(app, compact),
+        ),
         Line::from(""),
         field_line(
             7,
@@ -973,11 +1014,111 @@ fn render_encrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect) {
             .pick(" File Encryption (SCFv3 / SGPGv3) ", " 文件加密（非对称 .pubenc / 对称 .enc） "),
     );
     let inner = block.inner(area);
-    let focused_line_idx =
-        if app.enc_focus == 7 { first_field_line + 8 } else { first_field_line + app.enc_focus };
+    let focused_line_idx = match app.enc_focus {
+        8 => first_field_line + 7,
+        7 => first_field_line + 9,
+        other => first_field_line + other,
+    };
     let scroll_y = compute_focused_scroll(&lines, focused_line_idx, inner);
     let panel = Paragraph::new(lines).block(block).wrap(Wrap { trim: false }).scroll((scroll_y, 0));
     frame.render_widget(panel, area);
+}
+
+fn push_dir_archive_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, compact: bool) {
+    if app.enc_editing && app.enc_focus == 0 {
+        lines.push(Line::from(Span::styled(
+            app.lang.pick(
+                "  • Input:   … directory (Enter to archive dir, or Tab/file)",
+                "  • 源目标:  … 目录前缀（Enter 归档目录，或 Tab/继续输入）",
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+        return;
+    }
+
+    let cached = app.cached_encrypt_dir_preflight();
+    match cached.as_ref() {
+        Some(Ok(stats)) => {
+            let hidden = if stats.hidden_file_count > 0 {
+                match app.lang {
+                    UiLang::En => format!(" ({} hidden)", stats.hidden_file_count),
+                    UiLang::Zh => format!(" (含 {} 隐藏)", stats.hidden_file_count),
+                }
+            } else {
+                String::new()
+            };
+            let lbl = if compact {
+                app.lang.pick("Dir:    ", "目录:   ")
+            } else {
+                app.lang.pick("Directory:  ", "目录归档:   ")
+            };
+            lines.push(Line::from(Span::styled(
+                match app.lang {
+                    UiLang::En => format!(
+                        "  • {} ✅ {} file(s){}, {} dir(s), {}",
+                        lbl,
+                        stats.file_count,
+                        hidden,
+                        stats.dir_count,
+                        format_bytes(stats.total_file_bytes),
+                    ),
+                    UiLang::Zh => format!(
+                        "  • {} ✅ {} 文件{}, {} 目录, {}",
+                        lbl,
+                        stats.file_count,
+                        hidden,
+                        stats.dir_count,
+                        format_bytes(stats.total_file_bytes),
+                    ),
+                },
+                Style::default().fg(Color::Green),
+            )));
+            lines.push(Line::from(Span::styled(
+                if compact {
+                    app.lang.pick(
+                        "    Stream: PAX/USTAR tar (zero temp)",
+                        "    流式: PAX/USTAR 归档 (零临时文件)",
+                    )
+                } else {
+                    app.lang.pick(
+                        "    Archive Stream: Uncompressed PAX/USTAR tar (zero plaintext temp .tar)",
+                        "    归档模式: 无压缩 PAX/USTAR 流式打包（零明文临时 .tar 文件）",
+                    )
+                },
+                Style::default().fg(Color::Cyan),
+            )));
+            if !stats.skipped_special.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    match app.lang {
+                        UiLang::En => format!(
+                            "    ⚠️ Skipped {} special file(s) (--skip-special)",
+                            stats.skipped_special.len()
+                        ),
+                        UiLang::Zh => format!(
+                            "    ⚠️ 已跳过 {} 个特殊文件 (--skip-special)",
+                            stats.skipped_special.len()
+                        ),
+                    },
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
+        }
+        Some(Err(err)) => {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  • {} ❌ {}",
+                    if compact {
+                        app.lang.pick("Dir:    ", "目录:   ")
+                    } else {
+                        app.lang.pick("Directory:  ", "目录归档:   ")
+                    },
+                    sanitize_for_terminal(err)
+                ),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )));
+        }
+        None => {}
+    }
 }
 
 fn push_encrypt_input_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, compact: bool) {
@@ -988,8 +1129,8 @@ fn push_encrypt_input_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, co
                 app.lang.pick("  • Input:   <none>", "  • 源文件:  <未填写>")
             } else {
                 app.lang.pick(
-                    "  • Input File:  <none — select or type a file>",
-                    "  • 源文件状态:  <未填写 — 请选择或输入文件路径>",
+                    "  • Input:       <none — select or type a file or directory>",
+                    "  • 源目标状态:  <未填写 — 请选择或输入文件/目录路径>",
                 )
             },
             Style::default().fg(Color::DarkGray),
@@ -998,37 +1139,12 @@ fn push_encrypt_input_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, co
     }
 
     let path = Path::new(trimmed);
+    if ArchivePlan::is_archive_inputs(&[path]) {
+        push_dir_archive_preflight(lines, app, compact);
+        return;
+    }
+
     match std::fs::metadata(path) {
-        Ok(meta) if meta.file_type().is_dir() => {
-            if app.enc_editing && app.enc_focus == 0 {
-                lines.push(Line::from(Span::styled(
-                    app.lang.pick(
-                        "  • Input:   … directory (type file or Tab)",
-                        "  • 源文件:  … 目录前缀（继续输入或 Tab）",
-                    ),
-                    Style::default().fg(Color::Gray),
-                )));
-            } else {
-                lines.push(Line::from(Span::styled(
-                    if compact {
-                        app.lang.pick("  • Input:   ❌ Directory", "  • 源文件:  ❌ 目标是目录")
-                    } else {
-                        app.lang.pick(
-                            "  • Input File:  ❌ Directory (single files only)",
-                            "  • 源文件状态:  ❌ 目标是目录（当前仅支持单文件）",
-                        )
-                    },
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )));
-                lines.push(Line::from(Span::styled(
-                    app.lang.pick(
-                        "    Hint: `tar -cf archive.tar <dir>`",
-                        "    建议：tar -cf archive.tar <目录>",
-                    ),
-                    Style::default().fg(Color::Yellow),
-                )));
-            }
-        }
         Ok(meta) if meta.file_type().is_file() => {
             let len = meta.len();
             let stream_note = if len > DECRYPT_IN_MEMORY_THRESHOLD_BYTES {
@@ -1089,7 +1205,30 @@ fn push_encrypt_input_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, co
 
 fn push_encrypt_output_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, compact: bool) {
     let out_trimmed = app.enc_output_path.trim();
+    let in_trimmed = app.enc_input_path.trim();
+    let input_opt = (!in_trimmed.is_empty()).then(|| Path::new(in_trimmed));
     if out_trimmed.is_empty() {
+        if let Some(in_p) = input_opt {
+            let (norm_in, _) = normalize_path_for_nofollow(in_p);
+            if norm_in.file_name().is_none()
+                && std::fs::symlink_metadata(&norm_in).is_ok_and(|m| m.file_type().is_dir())
+            {
+                if let (Ok(canon_in), Ok(canon_cwd)) =
+                    (std::fs::canonicalize(&norm_in), std::fs::canonicalize("."))
+                {
+                    if canon_cwd == canon_in || canon_cwd.starts_with(&canon_in) {
+                        lines.push(Line::from(Span::styled(
+                            app.lang.pick(
+                                "  • Output:      ❌ Default output falls inside input dir — specify Output path outside it",
+                                "  • 输出目标:    ❌ 默认输出将落于待加密目录内部 — 请在第 2 项指定外部输出路径",
+                            ),
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        )));
+                        return;
+                    }
+                }
+            }
+        }
         let ext = if app.enc_key_choice == 1 { ".enc" } else { ".pubenc" };
         lines.push(Line::from(Span::styled(
             match (compact, app.lang) {
@@ -1107,9 +1246,30 @@ fn push_encrypt_output_preflight(lines: &mut Vec<Line<'static>>, app: &TuiApp, c
         return;
     }
 
-    let in_trimmed = app.enc_input_path.trim();
-    let input_opt = (!in_trimmed.is_empty()).then(|| Path::new(in_trimmed));
     let out_path = Path::new(out_trimmed);
+    if let Some(in_p) = input_opt {
+        let (norm_in, _) = normalize_path_for_nofollow(in_p);
+        if std::fs::symlink_metadata(&norm_in).is_ok_and(|m| m.file_type().is_dir()) {
+            let parent = out_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if let (Ok(canon_in), Ok(canon_out_p)) =
+                (std::fs::canonicalize(&norm_in), std::fs::canonicalize(parent))
+            {
+                if canon_out_p == canon_in || canon_out_p.starts_with(&canon_in) {
+                    lines.push(Line::from(Span::styled(
+                        app.lang.pick(
+                            "  • Output:      ❌ Output path must be outside input directory",
+                            "  • 输出目标:    ❌ 输出路径不能位于待加密目录内部",
+                        ),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    )));
+                    return;
+                }
+            }
+        }
+    }
     match preflight_check_output_path(input_opt, out_path, false) {
         Ok(()) => {
             lines.push(Line::from(Span::styled(
@@ -1563,14 +1723,31 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
         ),
         field_line(
             1,
-            if compact {
+            if app.dec_extract_archive {
+                if compact {
+                    app.lang.pick("2. Extract Dir:", "2. 解包目录:")
+                } else {
+                    app.lang.pick("2. Extract Dir (-x):", "2. 解包目录 (-x):")
+                }
+            } else if compact {
                 app.lang.pick("2. Output:", "2. 输出(可选):")
             } else {
                 app.lang.pick("2. Output File (opt):", "2. 输出路径 (可选):")
             },
             &app.dec_output_path,
             if app.dec_output_path.is_empty() {
-                if compact {
+                if app.dec_extract_archive {
+                    if compact {
+                        app.lang.pick("<dir: strip ext>", "<默认: 去后缀目录>").into()
+                    } else {
+                        app.lang
+                            .pick(
+                                "<default dir: strip .pubenc / .enc>",
+                                "<默认目录: 去除 .pubenc / .enc 后缀>",
+                            )
+                            .into()
+                    }
+                } else if compact {
                     app.lang.pick("<strip .pubenc/.enc>", "<默认: 去后缀>").into()
                 } else {
                     app.lang
@@ -1625,12 +1802,43 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
                 app.lang.pick("[ ] No", "[ ] 否").into()
             },
         ),
+        field_line(
+            7,
+            if compact {
+                app.lang.pick("7. Extract -x:", "7. 安全解包:")
+            } else {
+                app.lang.pick("7. Extract Archive (-x):", "7. 安全解包归档 (-x):")
+            },
+            "",
+            if app.dec_extract_archive {
+                if compact {
+                    app.lang.pick("[x] Safe PAX dir", "[x] 先验后解目录").into()
+                } else {
+                    app.lang
+                        .pick(
+                            "[x] Verify & safe extract to dir (zero temp .tar)",
+                            "[x] 先验签后安全解包到目录（零中间 .tar）",
+                        )
+                        .into()
+                }
+            } else if compact {
+                app.lang.pick("[ ] Single file", "[ ] 否 (单文件)").into()
+            } else {
+                app.lang
+                    .pick("[ ] No (write single decrypted file)", "[ ] 否（按单文件输出）")
+                    .into()
+            },
+        ),
         Line::from(""),
         field_line(
             6,
             app.lang.pick("Action:", "执行操作:"),
             "",
-            app.lang.pick("[ 🔓 Decrypt & Verify ]", "[ 🔓 解密并验签 ]").into(),
+            if app.dec_extract_archive {
+                app.lang.pick("[ 📦 Decrypt & Extract ]", "[ 📦 解密验签并解包 ]").into()
+            } else {
+                app.lang.pick("[ 🔓 Decrypt & Verify ]", "[ 🔓 解密并验签 ]").into()
+            },
         ),
     ]);
 
@@ -1638,8 +1846,11 @@ fn render_decrypt_form(frame: &mut Frame, app: &TuiApp, area: Rect, is_sym_file:
         app.lang.pick(" Decrypt & Verify (Verify-Before-Write) ", " 解密与验签（先验签后落盘） "),
     );
     let inner = block.inner(area);
-    let focused_line_idx =
-        if app.dec_focus == 6 { first_field_line + 7 } else { first_field_line + app.dec_focus };
+    let focused_line_idx = match app.dec_focus {
+        7 => first_field_line + 6,
+        6 => first_field_line + 8,
+        other => first_field_line + other,
+    };
     let scroll_y = compute_focused_scroll(&form_lines, focused_line_idx, inner);
     let form =
         Paragraph::new(form_lines).block(block).wrap(Wrap { trim: false }).scroll((scroll_y, 0));
@@ -1831,6 +2042,47 @@ fn render_decrypt_inspector(
             } else {
                 inspect_lines.push(Line::from(Span::styled(
                     format!("  ❌ {}", sanitize_for_terminal(err)),
+                    Style::default().fg(Color::Red),
+                )));
+            }
+        }
+    }
+
+    if app.dec_extract_archive {
+        inspect_lines.push(Line::from(""));
+        inspect_lines.push(Line::from(Span::styled(
+            app.lang.pick(
+                "  📦 Extract Mode (-x): Verify-Before-Visible PAX/USTAR extract (0700/0600, zero temp .tar)",
+                "  📦 解包模式 (-x): 全量验证通过后再安全解包 PAX/USTAR 归档（0700/0600，零中间 .tar）",
+            ),
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )));
+        let out_trimmed = app.dec_output_path.trim();
+        let effective_extract_dir = if !out_trimmed.is_empty() {
+            (!(app.dec_editing && app.dec_focus == 1))
+                .then(|| std::path::PathBuf::from(out_trimmed))
+        } else {
+            let in_trimmed = app.dec_input_path.trim();
+            if in_trimmed.is_empty() {
+                None
+            } else {
+                match app.dec_inspected {
+                    Some(Ok(InspectedFile::Pubenc(_))) => {
+                        Some(default_decrypt_output_path(Path::new(in_trimmed), "pubenc"))
+                    }
+                    Some(Ok(InspectedFile::Sgpg(ref s)))
+                        if s.blob_type.as_deref() == Some("file") =>
+                    {
+                        Some(default_decrypt_output_path(Path::new(in_trimmed), "enc"))
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(ref ext_dir) = effective_extract_dir {
+            if let Err(e) = preflight_extract_dir(ext_dir) {
+                inspect_lines.push(Line::from(Span::styled(
+                    format!("     ❌ {}", sanitize_for_terminal(&e.to_string())),
                     Style::default().fg(Color::Red),
                 )));
             }

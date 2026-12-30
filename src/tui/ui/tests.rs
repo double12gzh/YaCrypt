@@ -1162,10 +1162,14 @@ fn p1_renders_encrypt_preflight_decrypt_edit_noise_reduction_and_na_dimming() {
     let out_typo = render_logical_text(&mut term, &app);
     assert!(out_typo.contains("Invalid Bech32m"), "missing Bech32m checksum error:\n{}", out_typo);
 
-    // Directory input shows friendly tar archiving hint in preflight
+    // Empty directory input shows live directory archive empty warning in preflight (P2 native directory streaming)
     app.enc_input_path = subdir.to_string_lossy().to_string();
     let out_dir = render_logical_text(&mut term, &app);
-    assert!(out_dir.contains("tar -cf"), "missing directory tar hint:\n{}", out_dir);
+    assert!(
+        out_dir.contains("Directory:") && out_dir.contains("no regular files found"),
+        "expected live empty-archive directory preflight:\n{}",
+        out_dir
+    );
 
     // 2. [3] Decrypt path editing noise reduction: muted gray typing hint while NotFound in edit mode,
     //    then full red error once edit mode finishes
@@ -1560,6 +1564,148 @@ fn p1_edit_dir_noise_fifo_preflight_and_browser_asc_highlight() {
     assert!(
         !row_has_green_bold(term.backend().buffer(), "private_AAAA.asc.enc"),
         "DecryptInput must NOT highlight .asc.enc private key backups"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_renders_dir_archive_preflight_extract_mode_progress_and_summary_in_en_and_zh() {
+    use std::sync::{atomic::AtomicBool, mpsc, Arc};
+    use std::time::Instant;
+    use yacrypt_core::progress::{ProgressStage, ProgressUpdate};
+
+    let dir = std::env::temp_dir().join(format!("yacrypt_ui_p2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("project");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+    std::fs::write(src.join(".hidden"), b"secret").unwrap();
+    std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src.join("a.txt"), src.join("link.txt")).unwrap();
+
+    let mut term = Terminal::new(TestBackend::new(136, 28)).unwrap();
+    let mut app = TuiApp::new(dir.join("ks"));
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_input_path = src.to_string_lossy().to_string();
+    app.refresh_encrypt_preflight();
+
+    // 1. Default fail-closed shows special file error in preflight
+    let fail_closed_out = render_logical_text(&mut term, &app);
+    assert!(
+        fail_closed_out.contains("--skip-special") && fail_closed_out.contains("Fail-closed"),
+        "expected fail-closed symlink error and Skip Special toggle:\n{}",
+        fail_closed_out
+    );
+
+    // 2. Enabling skip_special displays file/dir/hidden counts, PAX/USTAR stream mode, and skipped count
+    app.enc_skip_special = true;
+    app.refresh_encrypt_preflight();
+    let ok_en = render_logical_text(&mut term, &app);
+    assert!(ok_en.contains("3 file(s) (1 hidden), 2 dir(s), 15 B"), "ok_en:\n{}", ok_en);
+    assert!(ok_en.contains("PAX/USTAR"), "ok_en:\n{}", ok_en);
+    assert!(ok_en.contains("Skipped 1 special"), "ok_en:\n{}", ok_en);
+
+    // Output inside input dir triggers live red warning
+    app.enc_output_path = src.join("inside.pubenc").to_string_lossy().to_string();
+    let inside_out = render_logical_text(&mut term, &app);
+    assert!(
+        inside_out.contains("outside input"),
+        "expected output-inside-dir live warning:\n{}",
+        inside_out
+    );
+    app.enc_output_path.clear();
+
+    // 3. [3] Decrypt Extract Archive (-x) toggle updates field 2, Action button, and inspector in En & Zh
+    app.switch_tab(ActiveTab::Decrypt);
+    app.dec_extract_archive = true;
+    let dec_en = render_logical_text(&mut term, &app);
+    assert!(dec_en.contains("2. Extract Dir (-x):"), "dec_en:\n{}", dec_en);
+    assert!(dec_en.contains("[ 📦 Decrypt & Extract ]"), "dec_en:\n{}", dec_en);
+    assert!(dec_en.contains("Extract Mode (-x):"), "dec_en:\n{}", dec_en);
+
+    app.lang = UiLang::Zh;
+    let dec_zh = render_logical_text(&mut term, &app);
+    assert!(dec_zh.contains("2. 解包目录 (-x):"), "dec_zh:\n{}", dec_zh);
+    assert!(dec_zh.contains("[ 📦 解密验签并解包 ]"), "dec_zh:\n{}", dec_zh);
+    assert!(dec_zh.contains("解包模式 (-x):"), "dec_zh:\n{}", dec_zh);
+
+    // 4. OperationSummary renders archive extraction stats in En & Zh
+    app.last_archive_summary = Some(crate::tui::app::ArchiveSummaryInfo {
+        file_count: 3,
+        dir_count: 2,
+        hidden_file_count: 0,
+        total_bytes: 2048,
+        skipped_special_count: 0,
+        is_extract: true,
+    });
+    app.modal = ModalState::OperationSummary {
+        kind: SummaryKind::DecryptPubenc,
+        output_path: dir.join("restored"),
+        key_fingerprint: Some("A".repeat(64)),
+        verified_signer_fp: Some("A".repeat(64)),
+        companion_instr: CompanionInstrStatus::None,
+    };
+    let sum_zh = render_logical_text(&mut term, &app);
+    assert!(sum_zh.contains("3 文件, 2 目录"), "sum_zh:\n{}", sum_zh);
+    app.lang = UiLang::En;
+    let sum_en = render_logical_text(&mut term, &app);
+    assert!(sum_en.contains("3 file(s), 2 dir(s)"), "sum_en:\n{}", sum_en);
+    app.modal = ModalState::None;
+
+    // 5. Progress overlay renders DecryptPubencExtract with Safe Extract stage bar
+    let (_tx, rx) = mpsc::channel();
+    let progress = Arc::new(crate::tui::app::worker_test_progress(ProgressUpdate {
+        stage: ProgressStage::Extracting,
+        processed_bytes: 512 * 1024,
+        total_bytes: 1024 * 1024,
+    }));
+    app.install_test_active_job(
+        crate::tui::app::BackgroundJobKind::DecryptPubencExtract,
+        "Extracting archive...",
+        Instant::now(),
+        Arc::new(AtomicBool::new(false)),
+        progress,
+        rx,
+    );
+    let prog_en = render_logical_text(&mut term, &app);
+    assert!(prog_en.contains("Safe Extract") && prog_en.contains("50%"), "prog_en:\n{}", prog_en);
+
+    // 6. Review regressions:
+    //    - `.` with empty Output in [2] Encrypt shows red outside-dir alert (not false-green Anonymous)
+    //    - [3] Decrypt Extract mode with empty Output warns when default stripped target conflicts with existing file
+    let mut app2 = TuiApp::new(dir.join("ks"));
+    app2.switch_tab(ActiveTab::Encrypt);
+    app2.enc_input_path = ".".into();
+    app2.enc_output_path.clear();
+    let dot_render = render_logical_text(&mut term, &app2);
+    assert!(
+        dot_render.contains("outside it"),
+        "expected red default-output-inside-dir alert for '.':\n{}",
+        dot_render
+    );
+
+    let enc_file = dir.join("sample_arch.enc");
+    let conflict_file = dir.join("sample_arch");
+    std::fs::write(&conflict_file, b"existing regular file").unwrap();
+    yacrypt_core::file_ops::encrypt_file_symmetric(
+        &conflict_file,
+        "Strong-Ui-Conflict-Pass-2026",
+        Some(&enc_file),
+        true,
+    )
+    .unwrap();
+    app2.switch_tab(ActiveTab::Decrypt);
+    app2.dec_input_path = enc_file.to_string_lossy().to_string();
+    app2.dec_output_path.clear();
+    app2.dec_extract_archive = true;
+    app2.update_decrypt_inspection();
+    let conflict_render = render_logical_text(&mut term, &app2);
+    assert!(
+        conflict_render.contains("Extract target exists") && conflict_render.contains("directory:"),
+        "expected default extract dir conflict alert when Output is empty:\n{}",
+        conflict_render
     );
 
     let _ = std::fs::remove_dir_all(&dir);

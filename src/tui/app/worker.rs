@@ -1,6 +1,9 @@
 //! TUI 后台密码学工作线程、无锁进度快照与协作取消状态机
 
-use super::{CompanionInstrStatus, ModalState, PasswordAction, StatusKind, SummaryKind, TuiApp};
+use super::{
+    ArchiveSummaryInfo, CompanionInstrStatus, ModalState, PasswordAction, StatusKind, SummaryKind,
+    TuiApp,
+};
 use crate::tui::i18n::UiLang;
 use std::{
     path::PathBuf,
@@ -12,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use yacrypt_core::{
+    archive::ExtractOutcome,
     error::CryptError,
     keystore::{GeneratedKeys, KeyVerifyReport},
     progress::{OperationControl, ProgressStage, ProgressUpdate},
@@ -33,12 +37,14 @@ pub(crate) struct AtomicProgress {
 impl AtomicProgress {
     pub(crate) fn new(initial_stage: ProgressStage) -> Self {
         let now = Instant::now();
-        let initial_transfer =
-            if matches!(initial_stage, ProgressStage::Encrypting | ProgressStage::Decrypting) {
-                1
-            } else {
-                0
-            };
+        let initial_transfer = if matches!(
+            initial_stage,
+            ProgressStage::Encrypting | ProgressStage::Decrypting | ProgressStage::Extracting
+        ) {
+            1
+        } else {
+            0
+        };
         Self {
             started_at: now,
             stage: AtomicU8::new(initial_stage as u8),
@@ -49,15 +55,23 @@ impl AtomicProgress {
     }
 
     pub(crate) fn store(&self, ev: ProgressUpdate) {
-        if matches!(ev.stage, ProgressStage::Encrypting | ProgressStage::Decrypting) {
+        let prev_stage = ProgressStage::from_u8(self.stage.load(Ordering::Relaxed));
+        if matches!(
+            ev.stage,
+            ProgressStage::Encrypting | ProgressStage::Decrypting | ProgressStage::Extracting
+        ) {
             let offset_plus_one =
                 (self.started_at.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64) + 1;
-            let _ = self.transfer_start_offset_ms.compare_exchange(
-                0,
-                offset_plus_one,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            if prev_stage != ev.stage {
+                self.transfer_start_offset_ms.store(offset_plus_one, Ordering::Relaxed);
+            } else {
+                let _ = self.transfer_start_offset_ms.compare_exchange(
+                    0,
+                    offset_plus_one,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
         }
         self.stage.store(ev.stage as u8, Ordering::Relaxed);
         self.processed.store(ev.processed_bytes, Ordering::Relaxed);
@@ -97,7 +111,9 @@ pub enum BackgroundJobKind {
     EncryptNewKeypair,
     GenerateKeypair,
     DecryptSymmetric,
+    DecryptSymmetricExtract,
     DecryptPubenc,
+    DecryptPubencExtract,
     KeyExport,
     ChangeKeyPassword,
     VerifyKeypair,
@@ -119,18 +135,22 @@ pub(crate) enum BackgroundJobOutcome {
     EncryptSymmetric {
         result: Result<PathBuf, CryptError>,
         auto_password: Option<Zeroizing<String>>,
+        archive_summary: Option<ArchiveSummaryInfo>,
     },
     EncryptExistingUnsigned {
         result: Result<ExistingKeyEncryptOutcome, CryptError>,
         recipient_fp: Option<String>,
+        archive_summary: Option<ArchiveSummaryInfo>,
     },
     EncryptExistingSigned {
         result: Result<ExistingKeyEncryptOutcome, CryptError>,
         recipient_fp: Option<String>,
         retry_title: String,
+        archive_summary: Option<ArchiveSummaryInfo>,
     },
     EncryptNewKeypair {
         result: Result<NewKeyEncryptOutcome, CryptError>,
+        archive_summary: Option<ArchiveSummaryInfo>,
     },
     GenerateKeypair {
         result: Result<GeneratedKeys, CryptError>,
@@ -139,8 +159,17 @@ pub(crate) enum BackgroundJobOutcome {
         result: Result<PathBuf, CryptError>,
         retry_title: String,
     },
+    DecryptSymmetricExtract {
+        result: Result<ExtractOutcome, CryptError>,
+        retry_title: String,
+    },
     DecryptPubenc {
         result: Result<DecryptOutcome, CryptError>,
+        key_fp: String,
+        retry_title: String,
+    },
+    DecryptPubencExtract {
+        result: Result<ExtractOutcome, CryptError>,
         key_fp: String,
         retry_title: String,
     },
@@ -371,17 +400,31 @@ impl TuiApp {
 
     fn apply_job_outcome(&mut self, outcome: BackgroundJobOutcome) {
         match outcome {
-            BackgroundJobOutcome::EncryptSymmetric { result, auto_password } => {
-                self.apply_encrypt_symmetric_outcome(result, auto_password);
+            BackgroundJobOutcome::EncryptSymmetric { result, auto_password, archive_summary } => {
+                self.apply_encrypt_symmetric_outcome(result, auto_password, archive_summary);
             }
-            BackgroundJobOutcome::EncryptExistingUnsigned { result, recipient_fp } => {
-                self.apply_encrypt_existing_unsigned_outcome(result, recipient_fp);
+            BackgroundJobOutcome::EncryptExistingUnsigned {
+                result,
+                recipient_fp,
+                archive_summary,
+            } => {
+                self.apply_encrypt_existing_unsigned_outcome(result, recipient_fp, archive_summary);
             }
-            BackgroundJobOutcome::EncryptExistingSigned { result, recipient_fp, retry_title } => {
-                self.apply_encrypt_existing_signed_outcome(result, recipient_fp, retry_title);
+            BackgroundJobOutcome::EncryptExistingSigned {
+                result,
+                recipient_fp,
+                retry_title,
+                archive_summary,
+            } => {
+                self.apply_encrypt_existing_signed_outcome(
+                    result,
+                    recipient_fp,
+                    retry_title,
+                    archive_summary,
+                );
             }
-            BackgroundJobOutcome::EncryptNewKeypair { result } => {
-                self.apply_encrypt_new_keypair_outcome(result);
+            BackgroundJobOutcome::EncryptNewKeypair { result, archive_summary } => {
+                self.apply_encrypt_new_keypair_outcome(result, archive_summary);
             }
             BackgroundJobOutcome::GenerateKeypair { result } => {
                 self.apply_generate_keypair_outcome(result);
@@ -389,8 +432,14 @@ impl TuiApp {
             BackgroundJobOutcome::DecryptSymmetric { result, retry_title } => {
                 self.apply_decrypt_symmetric_outcome(result, retry_title);
             }
+            BackgroundJobOutcome::DecryptSymmetricExtract { result, retry_title } => {
+                self.apply_decrypt_symmetric_extract_outcome(result, retry_title);
+            }
             BackgroundJobOutcome::DecryptPubenc { result, key_fp, retry_title } => {
                 self.apply_decrypt_pubenc_outcome(result, key_fp, retry_title);
+            }
+            BackgroundJobOutcome::DecryptPubencExtract { result, key_fp, retry_title } => {
+                self.apply_decrypt_pubenc_extract_outcome(result, key_fp, retry_title);
             }
             BackgroundJobOutcome::ExportKeyBundle {
                 result,
@@ -420,10 +469,13 @@ impl TuiApp {
         &mut self,
         res: Result<PathBuf, CryptError>,
         auto_password: Option<Zeroizing<String>>,
+        archive_summary: Option<ArchiveSummaryInfo>,
     ) {
         self.last_decrypted_file_hint = None;
+        self.last_archive_summary = None;
         match res {
             Ok(out_path) => {
+                self.last_archive_summary = archive_summary;
                 let status = match self.lang {
                     UiLang::En => {
                         format!("✅ Symmetrically encrypted (SGPGv3) -> {}", out_path.display())
@@ -465,10 +517,13 @@ impl TuiApp {
         &mut self,
         res: Result<ExistingKeyEncryptOutcome, CryptError>,
         rec_fp: Option<String>,
+        archive_summary: Option<ArchiveSummaryInfo>,
     ) {
         self.last_decrypted_file_hint = None;
+        self.last_archive_summary = None;
         match res {
             Ok(outcome) => {
+                self.last_archive_summary = archive_summary;
                 if !outcome.instructions_skipped && !outcome.instructions_written {
                     let reason = outcome.instructions_error.as_deref().unwrap_or(
                         self.lang.pick("already exists; not overwritten", "已存在，未覆盖"),
@@ -531,10 +586,13 @@ impl TuiApp {
         res: Result<ExistingKeyEncryptOutcome, CryptError>,
         rec_fp: Option<String>,
         retry_title: String,
+        archive_summary: Option<ArchiveSummaryInfo>,
     ) {
         self.last_decrypted_file_hint = None;
+        self.last_archive_summary = None;
         match res {
             Ok(outcome) => {
+                self.last_archive_summary = archive_summary;
                 self.pending_encrypt_output = None;
                 if !outcome.instructions_skipped && !outcome.instructions_written {
                     let reason = outcome.instructions_error.as_deref().unwrap_or(
@@ -612,10 +670,16 @@ impl TuiApp {
         }
     }
 
-    fn apply_encrypt_new_keypair_outcome(&mut self, res: Result<NewKeyEncryptOutcome, CryptError>) {
+    fn apply_encrypt_new_keypair_outcome(
+        &mut self,
+        res: Result<NewKeyEncryptOutcome, CryptError>,
+        archive_summary: Option<ArchiveSummaryInfo>,
+    ) {
         self.last_decrypted_file_hint = None;
+        self.last_archive_summary = None;
         match res {
             Ok(outcome) => {
+                self.last_archive_summary = archive_summary;
                 let fp = outcome.keys.fingerprint.clone();
                 let auto_pw = outcome.keys.auto_generated_password.clone();
                 self.refresh_keyring();
@@ -732,6 +796,7 @@ impl TuiApp {
         res: Result<PathBuf, CryptError>,
         retry_title: String,
     ) {
+        self.last_archive_summary = None;
         match res {
             Ok(out_path) => {
                 self.dec_last_verified_fp = None;
@@ -777,12 +842,84 @@ impl TuiApp {
         }
     }
 
+    fn apply_decrypt_symmetric_extract_outcome(
+        &mut self,
+        res: Result<ExtractOutcome, CryptError>,
+        retry_title: String,
+    ) {
+        self.last_decrypted_file_hint = None;
+        self.last_archive_summary = None;
+        match res {
+            Ok(outcome) => {
+                self.dec_last_verified_fp = None;
+                self.last_archive_summary = Some(ArchiveSummaryInfo {
+                    file_count: outcome.file_count,
+                    dir_count: outcome.dir_count,
+                    hidden_file_count: 0,
+                    total_bytes: outcome.total_bytes,
+                    skipped_special_count: 0,
+                    is_extract: true,
+                });
+                let msg = match self.lang {
+                    UiLang::En => format!(
+                        "✅ Symmetric archive extracted ({} files, {} dirs) -> {}",
+                        outcome.file_count,
+                        outcome.dir_count,
+                        outcome.extract_dir.display()
+                    ),
+                    UiLang::Zh => format!(
+                        "✅ 对称归档安全解包完成 ({} 文件, {} 目录) -> {}",
+                        outcome.file_count,
+                        outcome.dir_count,
+                        outcome.extract_dir.display()
+                    ),
+                };
+                self.set_status(StatusKind::Success, msg);
+                self.modal = ModalState::OperationSummary {
+                    kind: SummaryKind::DecryptSymmetric,
+                    output_path: outcome.extract_dir,
+                    key_fingerprint: None,
+                    verified_signer_fp: None,
+                    companion_instr: CompanionInstrStatus::None,
+                };
+            }
+            Err(CryptError::AuthenticationFailed(msg)) => {
+                self.clear_secret_buffers();
+                let modal_err = match self.lang {
+                    UiLang::En => format!(
+                        "❌ Wrong password or authentication failed ({}) — try again or Esc",
+                        msg
+                    ),
+                    UiLang::Zh => {
+                        format!("❌ 口令错误或密文认证失败 ({}) — 请重输或按 Esc 取消", msg)
+                    }
+                };
+                self.modal_error = Some(modal_err);
+                self.modal = ModalState::PasswordPrompt {
+                    title: retry_title,
+                    action: PasswordAction::DecryptSymmetricFile,
+                };
+                let prefix =
+                    self.lang.pick("❌ Symmetric archive extraction failed", "❌ 对称归档解包失败");
+                self.set_status(StatusKind::Error, format!("{}: {}", prefix, msg));
+            }
+            Err(CryptError::Cancelled(_)) => self.set_cancelled_status(),
+            Err(e) => {
+                self.modal = ModalState::None;
+                let prefix =
+                    self.lang.pick("❌ Symmetric archive extraction failed", "❌ 对称归档解包失败");
+                self.set_status(StatusKind::Error, format!("{}: {}", prefix, e));
+            }
+        }
+    }
+
     fn apply_decrypt_pubenc_outcome(
         &mut self,
         res: Result<DecryptOutcome, CryptError>,
         key_fp: String,
         retry_title: String,
     ) {
+        self.last_archive_summary = None;
         match res {
             Ok(outcome) => {
                 self.dec_last_verified_fp = outcome.verified_signer_fingerprint.clone();
@@ -820,6 +957,95 @@ impl TuiApp {
                 self.modal = ModalState::OperationSummary {
                     kind: SummaryKind::DecryptPubenc,
                     output_path: outcome.decrypted_file,
+                    key_fingerprint: Some(key_fp),
+                    verified_signer_fp: outcome.verified_signer_fingerprint,
+                    companion_instr: CompanionInstrStatus::None,
+                };
+            }
+            Err(CryptError::PrivateKeyUnlockFailed(msg)) => {
+                self.clear_secret_buffers();
+                self.dec_last_verified_fp = None;
+                let modal_err = match self.lang {
+                    UiLang::En => format!("❌ {} — try again or Esc", msg),
+                    UiLang::Zh => format!("❌ {} — 请重试或按 Esc 取消", msg),
+                };
+                self.modal_error = Some(modal_err);
+                self.modal = ModalState::PasswordPrompt {
+                    title: retry_title,
+                    action: PasswordAction::DecryptFile,
+                };
+                self.set_status(StatusKind::Error, format!("❌ {}", msg));
+            }
+            Err(CryptError::Cancelled(_)) => {
+                self.dec_last_verified_fp = None;
+                self.set_cancelled_status();
+            }
+            Err(e) => {
+                self.modal = ModalState::None;
+                self.dec_last_verified_fp = None;
+                self.set_status(StatusKind::Error, format!("{}", e));
+            }
+        }
+    }
+
+    fn apply_decrypt_pubenc_extract_outcome(
+        &mut self,
+        res: Result<ExtractOutcome, CryptError>,
+        key_fp: String,
+        retry_title: String,
+    ) {
+        self.last_decrypted_file_hint = None;
+        self.last_archive_summary = None;
+        match res {
+            Ok(outcome) => {
+                self.dec_last_verified_fp = outcome.verified_signer_fingerprint.clone();
+                self.last_archive_summary = Some(ArchiveSummaryInfo {
+                    file_count: outcome.file_count,
+                    dir_count: outcome.dir_count,
+                    hidden_file_count: 0,
+                    total_bytes: outcome.total_bytes,
+                    skipped_special_count: 0,
+                    is_extract: true,
+                });
+                let msg = match (&outcome.verified_signer_fingerprint, self.lang) {
+                    (Some(fp), UiLang::En) => format!(
+                        "✅ Verified ({}…) & extracted ({} files, {} dirs) -> {}",
+                        &fp[..12],
+                        outcome.file_count,
+                        outcome.dir_count,
+                        outcome.extract_dir.display()
+                    ),
+                    (Some(fp), UiLang::Zh) => format!(
+                        "✅ 验签通过 ({}…) 并安全解包 ({} 文件, {} 目录) -> {}",
+                        &fp[..12],
+                        outcome.file_count,
+                        outcome.dir_count,
+                        outcome.extract_dir.display()
+                    ),
+                    (None, UiLang::En) => format!(
+                        "ℹ️ Extracted (no signature, {} files, {} dirs) -> {}",
+                        outcome.file_count,
+                        outcome.dir_count,
+                        outcome.extract_dir.display()
+                    ),
+                    (None, UiLang::Zh) => format!(
+                        "ℹ️ 已安全解包（无内嵌签名，{} 文件, {} 目录）-> {}",
+                        outcome.file_count,
+                        outcome.dir_count,
+                        outcome.extract_dir.display()
+                    ),
+                };
+                self.set_status(
+                    if outcome.verified_signer_fingerprint.is_some() {
+                        StatusKind::Success
+                    } else {
+                        StatusKind::Warning
+                    },
+                    msg,
+                );
+                self.modal = ModalState::OperationSummary {
+                    kind: SummaryKind::DecryptPubenc,
+                    output_path: outcome.extract_dir,
                     key_fingerprint: Some(key_fp),
                     verified_signer_fp: outcome.verified_signer_fingerprint,
                     companion_instr: CompanionInstrStatus::None,

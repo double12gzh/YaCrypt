@@ -89,9 +89,12 @@ pub(crate) fn format_progress_line_with_sig(
             }
         }
         ProgressStage::Committing => "⏳ Syncing & finalizing output...".to_string(),
-        ProgressStage::Encrypting | ProgressStage::Decrypting => {
-            let label =
-                if ev.stage == ProgressStage::Encrypting { "Encrypting" } else { "Decrypting" };
+        ProgressStage::Encrypting | ProgressStage::Decrypting | ProgressStage::Extracting => {
+            let label = match ev.stage {
+                ProgressStage::Encrypting => "Encrypting",
+                ProgressStage::Decrypting => "Decrypting",
+                _ => "Extracting",
+            };
             if ev.total_bytes == 0 {
                 return format!("⏳ {}...", label);
             }
@@ -150,12 +153,14 @@ impl CliProgressBar {
         if !self.enabled {
             return;
         }
-        if matches!(ev.stage, ProgressStage::Encrypting | ProgressStage::Decrypting)
-            && self.transfer_started_at.is_none()
+        let stage_changed = self.last_stage != Some(ev.stage);
+        if matches!(
+            ev.stage,
+            ProgressStage::Encrypting | ProgressStage::Decrypting | ProgressStage::Extracting
+        ) && (self.transfer_started_at.is_none() || stage_changed)
         {
             self.transfer_started_at = Some(Instant::now());
         }
-        let stage_changed = self.last_stage != Some(ev.stage);
         let at_end = ev.total_bytes > 0 && ev.processed_bytes >= ev.total_bytes;
         let throttle_elapsed =
             self.last_draw.is_none_or(|last| last.elapsed() >= Duration::from_millis(50));

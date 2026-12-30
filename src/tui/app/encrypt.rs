@@ -2,12 +2,13 @@ use super::{
     text_edit::apply_text_edit_key,
     types::plain_char,
     worker::{BackgroundJobKind, BackgroundJobOutcome},
-    FileBrowserTarget, ModalState, PasswordAction, StatusKind, TuiApp,
+    ArchiveSummaryInfo, FileBrowserTarget, ModalState, PasswordAction, StatusKind, TuiApp,
 };
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use yacrypt_core::{
+    archive::ArchivePlan,
     file_ops::preflight_validate_recipient_pubkey,
     keystore::ResolvedRecipientKey,
     progress::ProgressStage,
@@ -18,10 +19,14 @@ use yacrypt_core::{
         preflight_check_output_path_against,
     },
     workflow::{
+        encrypt_archive_workflow_with_existing_key_in_dir_with_control,
+        encrypt_archive_workflow_with_inline_pubkey_with_control,
         encrypt_workflow_with_existing_key_in_dir_with_control,
         encrypt_workflow_with_inline_pubkey_with_control, preflight_expect_key_backup_type,
     },
 };
+
+const ENCRYPT_FOCUS_ORDER: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 8, 7];
 
 impl TuiApp {
     pub(super) fn handle_encrypt_edit_key(&mut self, key: KeyEvent) {
@@ -47,6 +52,9 @@ impl TuiApp {
         if matches!(key.code, KeyCode::Enter | KeyCode::Esc) {
             self.enc_editing = false;
             self.text_cursor_from_end = 0;
+            if self.enc_focus == 0 {
+                self.refresh_encrypt_preflight();
+            }
             return;
         }
 
@@ -59,14 +67,13 @@ impl TuiApp {
     }
 
     fn step_encrypt_focus(&mut self, forward: bool) {
-        const FIELD_COUNT: usize = 8;
-        for _ in 0..FIELD_COUNT {
-            self.enc_focus = if forward {
-                (self.enc_focus + 1) % FIELD_COUNT
-            } else {
-                (self.enc_focus + FIELD_COUNT - 1) % FIELD_COUNT
-            };
-            if !self.is_encrypt_field_na(self.enc_focus) {
+        let len = ENCRYPT_FOCUS_ORDER.len();
+        let mut pos = ENCRYPT_FOCUS_ORDER.iter().position(|&f| f == self.enc_focus).unwrap_or(0);
+        for _ in 0..len {
+            pos = if forward { (pos + 1) % len } else { (pos + len - 1) % len };
+            let next = ENCRYPT_FOCUS_ORDER[pos];
+            if !self.is_encrypt_field_na(next) {
+                self.enc_focus = next;
                 break;
             }
         }
@@ -155,6 +162,10 @@ impl TuiApp {
                     self.enc_no_instructions = !self.enc_no_instructions
                 }
                 6 => self.enc_force = !self.enc_force,
+                8 if !self.is_encrypt_field_na(8) => {
+                    self.enc_skip_special = !self.enc_skip_special;
+                    self.refresh_encrypt_preflight();
+                }
                 _ => {}
             }
             return;
@@ -176,6 +187,10 @@ impl TuiApp {
                     self.enc_no_instructions = !self.enc_no_instructions
                 }
                 6 => self.enc_force = !self.enc_force,
+                8 if !self.is_encrypt_field_na(8) => {
+                    self.enc_skip_special = !self.enc_skip_special;
+                    self.refresh_encrypt_preflight();
+                }
                 7 => self.trigger_encrypt_action_with_hook(pre_heavy_op),
                 _ => {}
             }
@@ -227,31 +242,46 @@ impl TuiApp {
         let input_trimmed = self.enc_input_path.trim();
         if input_trimmed.is_empty() {
             let msg = self.lang.pick(
-                "Please enter an Input File path to encrypt.",
-                "请先输入或选择要加密的源文件路径。",
+                "Please enter an Input File or Directory path to encrypt.",
+                "请先输入或选择要加密的文件或目录路径。",
             );
             self.set_status(StatusKind::Error, msg);
             return;
         }
         let input_path = PathBuf::from(input_trimmed);
-        if let Err(e) = preflight_check_input_file(&input_path, "Input file not found") {
-            self.set_status(StatusKind::Error, format!("❌ {}", e));
-            return;
-        }
+        let archive_plan: Option<ArchivePlan> = if ArchivePlan::is_archive_inputs(&[&input_path]) {
+            match ArchivePlan::prepare(&[&input_path], self.enc_skip_special) {
+                Ok(plan) => Some(plan),
+                Err(e) => {
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
+            }
+        } else {
+            if let Err(e) = preflight_check_input_file(&input_path, "Input file not found") {
+                self.set_status(StatusKind::Error, format!("❌ {}", e));
+                return;
+            }
+            None
+        };
 
-        // 前置输出冲突与 (dev, ino) 同文件自覆盖拦截（在弹窗输口令前立即反馈），并锁定单次解析出的输出路径
+        // 前置输出冲突与 (dev, ino) 同文件/输入目录内自覆盖拦截（在弹窗输口令前立即反馈），并锁定单次解析出的输出路径
         self.pending_encrypt_output = None;
         let planned_out = if self.enc_output_path.trim().is_empty() {
-            if self.enc_key_choice == 1 {
-                default_symmetric_output_path(&input_path)
-            } else {
-                default_pubenc_output_path(&input_path)
+            let ext = if self.enc_key_choice == 1 { "enc" } else { "pubenc" };
+            match &archive_plan {
+                Some(plan) => plan.default_output_path(ext),
+                None if self.enc_key_choice == 1 => default_symmetric_output_path(&input_path),
+                None => default_pubenc_output_path(&input_path),
             }
         } else {
             PathBuf::from(self.enc_output_path.trim())
         };
-        if let Err(e) = preflight_check_output_path(Some(&input_path), &planned_out, self.enc_force)
-        {
+        let check_out_res = match &archive_plan {
+            Some(plan) => plan.check_output_path(&planned_out, &[], self.enc_force),
+            None => preflight_check_output_path(Some(&input_path), &planned_out, self.enc_force),
+        };
+        if let Err(e) = check_out_res {
             self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }
@@ -291,11 +321,17 @@ impl TuiApp {
                     self.set_status(StatusKind::Error, format!("❌ {}", e));
                     return;
                 }
-                if let Err(e) = preflight_check_output_path_against(
-                    &[input_path.as_path(), x_pub.as_path()],
-                    &planned_out,
-                    self.enc_force,
-                ) {
+                let out_res = match &archive_plan {
+                    Some(plan) => {
+                        plan.check_output_path(&planned_out, &[x_pub.as_path()], self.enc_force)
+                    }
+                    None => preflight_check_output_path_against(
+                        &[input_path.as_path(), x_pub.as_path()],
+                        &planned_out,
+                        self.enc_force,
+                    ),
+                };
+                if let Err(e) = out_res {
                     self.set_status(StatusKind::Error, format!("❌ {}", e));
                     return;
                 }
@@ -353,18 +389,60 @@ impl TuiApp {
                 let ks_dir = self.keystore_dir.clone();
                 let write_instr = !self.enc_no_instructions;
                 let force = self.enc_force;
-                let busy_msg = self.lang.pick(
-                    "⏳ Encrypting file with recipient X25519 public key (SCFv3 STREAM)...",
-                    "⏳ 正在使用接收方 X25519 公钥流式加密文件（SCFv3）...",
-                );
+                let is_archive = archive_plan.is_some();
+                let archive_summary = archive_plan.as_ref().map(|p| {
+                    let s = p.stats();
+                    ArchiveSummaryInfo {
+                        file_count: s.file_count,
+                        dir_count: s.dir_count,
+                        hidden_file_count: s.hidden_file_count,
+                        total_bytes: s.total_file_bytes,
+                        skipped_special_count: s.skipped_special.len(),
+                        is_extract: false,
+                    }
+                });
+                let busy_msg = if is_archive {
+                    self.lang.pick(
+                        "⏳ Streaming directory archive with recipient X25519 key (PAX -> SCFv3)...",
+                        "⏳ 正在使用接收方 X25519 公钥流式归档加密目录（PAX -> SCFv3）...",
+                    )
+                } else {
+                    self.lang.pick(
+                        "⏳ Encrypting file with recipient X25519 public key (SCFv3 STREAM)...",
+                        "⏳ 正在使用接收方 X25519 公钥流式加密文件（SCFv3）...",
+                    )
+                };
                 self.dispatch_heavy_job(
                     BackgroundJobKind::EncryptPubenc,
                     ProgressStage::Encrypting,
                     busy_msg,
                     pre_heavy_op,
                     move |ctrl| {
-                        let result = match &rec_target {
-                            ResolvedRecipientKey::File(x_pub) => {
+                        let result = match (&archive_plan, &rec_target) {
+                            (Some(plan), ResolvedRecipientKey::File(x_pub)) => {
+                                encrypt_archive_workflow_with_existing_key_in_dir_with_control(
+                                    Some(&ks_dir),
+                                    plan,
+                                    x_pub,
+                                    Some(planned_out.as_path()),
+                                    None,
+                                    write_instr,
+                                    force,
+                                    ctrl,
+                                )
+                            }
+                            (Some(plan), ResolvedRecipientKey::Inline(pub_bytes)) => {
+                                encrypt_archive_workflow_with_inline_pubkey_with_control(
+                                    plan,
+                                    pub_bytes,
+                                    Some(planned_out.as_path()),
+                                    None,
+                                    write_instr,
+                                    force,
+                                    ctrl,
+                                )
+                            }
+                            (None, ResolvedRecipientKey::File(x_pub)) => {
                                 encrypt_workflow_with_existing_key_in_dir_with_control(
                                     Some(&ks_dir),
                                     &input_path,
@@ -376,7 +454,7 @@ impl TuiApp {
                                     ctrl,
                                 )
                             }
-                            ResolvedRecipientKey::Inline(pub_bytes) => {
+                            (None, ResolvedRecipientKey::Inline(pub_bytes)) => {
                                 encrypt_workflow_with_inline_pubkey_with_control(
                                     &input_path,
                                     pub_bytes,
@@ -391,6 +469,7 @@ impl TuiApp {
                         BackgroundJobOutcome::EncryptExistingUnsigned {
                             result,
                             recipient_fp: rec_fp,
+                            archive_summary,
                         }
                     },
                 );

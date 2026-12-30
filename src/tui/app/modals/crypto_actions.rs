@@ -2,13 +2,15 @@
 
 use super::super::{
     worker::{BackgroundJobKind, BackgroundJobOutcome},
-    ModalState, PasswordAction, StatusKind, TuiApp,
+    ArchiveSummaryInfo, ModalState, PasswordAction, StatusKind, TuiApp,
 };
 use crate::tui::i18n::UiLang;
 use std::path::PathBuf;
 use yacrypt_core::{
+    archive::ArchivePlan,
     file_ops::{
-        decrypt_file_symmetric_with_control, encrypt_file_symmetric_with_control,
+        decrypt_and_extract_symmetric_in_dir_with_control, decrypt_file_symmetric_with_control,
+        encrypt_archive_symmetric_with_control, encrypt_file_symmetric_with_control,
         preflight_validate_recipient_pubkey,
     },
     keystore::{
@@ -23,13 +25,29 @@ use yacrypt_core::{
         preflight_check_output_path, preflight_check_output_path_against,
     },
     workflow::{
+        decrypt_and_extract_workflow_with_password_in_dir_with_control,
         decrypt_workflow_with_password_in_dir_with_control,
+        encrypt_archive_workflow_with_existing_key_in_dir_with_control,
+        encrypt_archive_workflow_with_inline_pubkey_with_control,
+        encrypt_archive_workflow_with_new_keys_opts_with_control,
         encrypt_workflow_with_existing_key_in_dir_with_control,
         encrypt_workflow_with_inline_pubkey_with_control,
         encrypt_workflow_with_new_keys_opts_with_control, verify_signer_pubkey_file,
     },
 };
 use zeroize::Zeroizing;
+
+fn archive_summary_from_plan(plan: &ArchivePlan) -> ArchiveSummaryInfo {
+    let s = plan.stats();
+    ArchiveSummaryInfo {
+        file_count: s.file_count,
+        dir_count: s.dir_count,
+        hidden_file_count: s.hidden_file_count,
+        total_bytes: s.total_file_bytes,
+        skipped_special_count: s.skipped_special.len(),
+        is_extract: false,
+    }
+}
 
 impl TuiApp {
     pub(super) fn submit_symmetric_encrypt<F>(&mut self, pre_heavy_op: &mut F)
@@ -89,26 +107,55 @@ impl TuiApp {
             }
         });
         let force = self.enc_force;
+        let skip_special = self.enc_skip_special;
+        let archive_plan = if ArchivePlan::is_archive_inputs(&[&input_path]) {
+            match ArchivePlan::prepare(&[&input_path], skip_special) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let archive_summary = archive_plan.as_ref().map(archive_summary_from_plan);
 
-        let busy_msg = self.lang.pick(
-            "⏳ Deriving Argon2id key (64 MiB) & encrypting file...",
-            "⏳ 正在派生 Argon2id 密钥（64 MiB）并加密文件...",
-        );
+        let busy_msg = if archive_plan.is_some() {
+            self.lang.pick(
+                "⏳ Deriving Argon2id key (64 MiB) & streaming directory archive (PAX -> SGPGv3)...",
+                "⏳ 正在派生 Argon2id 密钥（64 MiB）并流式归档加密目录（PAX -> SGPGv3）...",
+            )
+        } else {
+            self.lang.pick(
+                "⏳ Deriving Argon2id key (64 MiB) & encrypting file...",
+                "⏳ 正在派生 Argon2id 密钥（64 MiB）并加密文件...",
+            )
+        };
         self.dispatch_heavy_job(
             BackgroundJobKind::EncryptSymmetric,
             ProgressStage::DerivingKey,
             busy_msg,
             pre_heavy_op,
             move |ctrl| {
-                let result = encrypt_file_symmetric_with_control(
-                    &input_path,
-                    &pw,
-                    out_opt.as_deref(),
-                    force,
-                    ctrl,
-                );
+                let result = match archive_plan {
+                    Some(plan) => encrypt_archive_symmetric_with_control(
+                        plan,
+                        &pw,
+                        out_opt.as_deref(),
+                        force,
+                        ctrl,
+                    ),
+                    None => encrypt_file_symmetric_with_control(
+                        &input_path,
+                        &pw,
+                        out_opt.as_deref(),
+                        force,
+                        ctrl,
+                    ),
+                };
                 let auto_password = if auto_generated && result.is_ok() { Some(pw) } else { None };
-                BackgroundJobOutcome::EncryptSymmetric { result, auto_password }
+                BackgroundJobOutcome::EncryptSymmetric { result, auto_password, archive_summary }
             },
         );
     }
@@ -189,28 +236,60 @@ impl TuiApp {
             });
             let write_instr = !self.enc_no_instructions;
             let force = self.enc_force;
+            let skip_special = self.enc_skip_special;
+            let archive_plan = if ArchivePlan::is_archive_inputs(&[&input_path]) {
+                match ArchivePlan::prepare(&[&input_path], skip_special) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        self.set_status(StatusKind::Error, format!("❌ {}", e));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let archive_summary = archive_plan.as_ref().map(archive_summary_from_plan);
 
-            let busy_msg = self.lang.pick(
-                "⏳ Generating Ed25519+X25519 keys (Argon2id 2×64 MiB) & encrypting file...",
-                "⏳ 正在生成 Ed25519+X25519 密钥对（Argon2id 2×64 MiB）并加密文件...",
-            );
+            let busy_msg = if archive_plan.is_some() {
+                self.lang.pick(
+                    "⏳ Generating Ed25519+X25519 keys & streaming directory archive (PAX -> SCFv3)...",
+                    "⏳ 正在生成 Ed25519+X25519 密钥对并流式归档加密目录（PAX -> SCFv3）...",
+                )
+            } else {
+                self.lang.pick(
+                    "⏳ Generating Ed25519+X25519 keys (Argon2id 2×64 MiB) & encrypting file...",
+                    "⏳ 正在生成 Ed25519+X25519 密钥对（Argon2id 2×64 MiB）并加密文件...",
+                )
+            };
             self.dispatch_heavy_job(
                 BackgroundJobKind::EncryptNewKeypair,
                 ProgressStage::DerivingKey,
                 busy_msg,
                 pre_heavy_op,
                 move |ctrl| {
-                    let result = encrypt_workflow_with_new_keys_opts_with_control(
-                        &ks_dir,
-                        &input_path,
-                        user_pw.as_deref().map(|s| s.as_str()),
-                        out_opt.as_deref(),
-                        label_opt.as_deref(),
-                        write_instr,
-                        force,
-                        ctrl,
-                    );
-                    BackgroundJobOutcome::EncryptNewKeypair { result }
+                    let result = match &archive_plan {
+                        Some(plan) => encrypt_archive_workflow_with_new_keys_opts_with_control(
+                            &ks_dir,
+                            plan,
+                            user_pw.as_deref().map(|s| s.as_str()),
+                            out_opt.as_deref(),
+                            label_opt.as_deref(),
+                            write_instr,
+                            force,
+                            ctrl,
+                        ),
+                        None => encrypt_workflow_with_new_keys_opts_with_control(
+                            &ks_dir,
+                            &input_path,
+                            user_pw.as_deref().map(|s| s.as_str()),
+                            out_opt.as_deref(),
+                            label_opt.as_deref(),
+                            write_instr,
+                            force,
+                            ctrl,
+                        ),
+                    };
+                    BackgroundJobOutcome::EncryptNewKeypair { result, archive_summary }
                 },
             );
         } else {
@@ -269,6 +348,7 @@ impl TuiApp {
     ) where
         F: FnMut(&Self),
     {
+        let ks_dir = self.keystore_dir.clone();
         let input_path = PathBuf::from(self.dec_input_path.trim());
         let out_opt = if self.dec_output_path.trim().is_empty() {
             None
@@ -276,7 +356,36 @@ impl TuiApp {
             Some(PathBuf::from(self.dec_output_path.trim()))
         };
         let force = self.dec_force;
+        let extract_mode = self.dec_extract_archive;
         let pw = Zeroizing::new(password.to_owned());
+
+        if extract_mode {
+            let extract_dir =
+                out_opt.unwrap_or_else(|| default_decrypt_output_path(&input_path, "enc"));
+            let busy_msg = self.lang.pick(
+                "⏳ Deriving Argon2id key, verifying CTX & safely extracting archive...",
+                "⏳ 正在派生 Argon2id 密钥、校验 CTX 并安全解包归档...",
+            );
+            self.dispatch_heavy_job(
+                BackgroundJobKind::DecryptSymmetricExtract,
+                ProgressStage::DerivingKey,
+                busy_msg,
+                pre_heavy_op,
+                move |ctrl| {
+                    let result = decrypt_and_extract_symmetric_in_dir_with_control(
+                        &ks_dir,
+                        &input_path,
+                        &pw,
+                        &extract_dir,
+                        force,
+                        ctrl,
+                    );
+                    BackgroundJobOutcome::DecryptSymmetricExtract { result, retry_title: title }
+                },
+            );
+            return;
+        }
+
         let busy_msg = self.lang.pick(
             "⏳ Deriving Argon2id key (64 MiB) & decrypting file...",
             "⏳ 正在派生 Argon2id 密钥（64 MiB）并解密文件...",
@@ -340,21 +449,44 @@ impl TuiApp {
         };
 
         let input_path = PathBuf::from(self.enc_input_path.trim());
+        let archive_plan = if ArchivePlan::is_archive_inputs(&[&input_path]) {
+            match ArchivePlan::prepare(&[&input_path], self.enc_skip_special) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    self.modal = ModalState::None;
+                    self.pending_encrypt_output = None;
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let archive_summary = archive_plan.as_ref().map(archive_summary_from_plan);
         let planned_out = self.pending_encrypt_output.clone().unwrap_or_else(|| {
             if self.enc_output_path.trim().is_empty() {
-                default_pubenc_output_path(&input_path)
+                match &archive_plan {
+                    Some(plan) => plan.default_output_path("pubenc"),
+                    None => default_pubenc_output_path(&input_path),
+                }
             } else {
                 PathBuf::from(self.enc_output_path.trim())
             }
         });
-        let mut protected_paths: Vec<&std::path::Path> =
-            vec![input_path.as_path(), ed_enc.as_path()];
+        let mut extra_protected: Vec<&std::path::Path> = vec![ed_enc.as_path()];
         if let ResolvedRecipientKey::File(ref x_pub) = rec_target {
-            protected_paths.push(x_pub.as_path());
+            extra_protected.push(x_pub.as_path());
         }
-        if let Err(e) =
-            preflight_check_output_path_against(&protected_paths, &planned_out, self.enc_force)
-        {
+        let check_res = match &archive_plan {
+            Some(plan) => plan.check_output_path(&planned_out, &extra_protected, self.enc_force),
+            None => {
+                let mut protected_paths = Vec::with_capacity(1 + extra_protected.len());
+                protected_paths.push(input_path.as_path());
+                protected_paths.extend_from_slice(&extra_protected);
+                preflight_check_output_path_against(&protected_paths, &planned_out, self.enc_force)
+            }
+        };
+        if let Err(e) = check_res {
             self.modal = ModalState::None;
             self.pending_encrypt_output = None;
             self.set_status(StatusKind::Error, format!("❌ {}", e));
@@ -374,10 +506,17 @@ impl TuiApp {
         let write_instr = !self.enc_no_instructions;
         let force = self.enc_force;
         let pw = Zeroizing::new(password.to_owned());
-        let busy_msg = self.lang.pick(
-            "⏳ Unlocking Ed25519 key (Argon2id 64 MiB), signing & encrypting (SCFv3)...",
-            "⏳ 正在解锁 Ed25519 签名私钥（Argon2id 64 MiB）并流式签名加密（SCFv3）...",
-        );
+        let busy_msg = if archive_plan.is_some() {
+            self.lang.pick(
+                "⏳ Unlocking Ed25519 key, signing & streaming directory archive (PAX -> SCFv3)...",
+                "⏳ 正在解锁 Ed25519 签名私钥并流式签名归档加密目录（PAX -> SCFv3）...",
+            )
+        } else {
+            self.lang.pick(
+                "⏳ Unlocking Ed25519 key (Argon2id 64 MiB), signing & encrypting (SCFv3)...",
+                "⏳ 正在解锁 Ed25519 签名私钥（Argon2id 64 MiB）并流式签名加密（SCFv3）...",
+            )
+        };
         self.dispatch_heavy_job(
             BackgroundJobKind::EncryptPubenc,
             ProgressStage::DerivingKey,
@@ -385,8 +524,31 @@ impl TuiApp {
             pre_heavy_op,
             move |ctrl| {
                 let result = load_signing_key_with_password_with_control(&ed_enc, &pw, ctrl)
-                    .and_then(|sk| match &rec_target {
-                        ResolvedRecipientKey::File(x_pub) => {
+                    .and_then(|sk| match (&archive_plan, &rec_target) {
+                        (Some(plan), ResolvedRecipientKey::File(x_pub)) => {
+                            encrypt_archive_workflow_with_existing_key_in_dir_with_control(
+                                Some(&ks_dir),
+                                plan,
+                                x_pub,
+                                Some(planned_out.as_path()),
+                                Some(&sk),
+                                write_instr,
+                                force,
+                                ctrl,
+                            )
+                        }
+                        (Some(plan), ResolvedRecipientKey::Inline(pub_bytes)) => {
+                            encrypt_archive_workflow_with_inline_pubkey_with_control(
+                                plan,
+                                pub_bytes,
+                                Some(planned_out.as_path()),
+                                Some(&sk),
+                                write_instr,
+                                force,
+                                ctrl,
+                            )
+                        }
+                        (None, ResolvedRecipientKey::File(x_pub)) => {
                             encrypt_workflow_with_existing_key_in_dir_with_control(
                                 Some(&ks_dir),
                                 &input_path,
@@ -398,7 +560,7 @@ impl TuiApp {
                                 ctrl,
                             )
                         }
-                        ResolvedRecipientKey::Inline(pub_bytes) => {
+                        (None, ResolvedRecipientKey::Inline(pub_bytes)) => {
                             encrypt_workflow_with_inline_pubkey_with_control(
                                 &input_path,
                                 pub_bytes,
@@ -414,6 +576,7 @@ impl TuiApp {
                     result,
                     recipient_fp: rec_fp,
                     retry_title: title,
+                    archive_summary,
                 }
             },
         );
@@ -492,15 +655,17 @@ impl TuiApp {
                         return;
                     }
                 };
-            let effective_out = out_opt
-                .clone()
-                .unwrap_or_else(|| default_decrypt_output_path(&input_path, "pubenc"));
-            if let Err(e) =
-                preflight_check_output_path(Some(ed_pub), &effective_out, self.dec_force)
-            {
-                self.modal = ModalState::None;
-                self.set_status(StatusKind::Error, format!("❌ {}", e));
-                return;
+            if !self.dec_extract_archive {
+                let effective_out = out_opt
+                    .clone()
+                    .unwrap_or_else(|| default_decrypt_output_path(&input_path, "pubenc"));
+                if let Err(e) =
+                    preflight_check_output_path(Some(ed_pub), &effective_out, self.dec_force)
+                {
+                    self.modal = ModalState::None;
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
             }
             Some(ed_pub.to_str().map(str::to_string).unwrap_or(verified_fp))
         } else {
@@ -508,8 +673,43 @@ impl TuiApp {
         };
         let require_sig = self.dec_require_sig;
         let force = self.dec_force;
+        let extract_mode = self.dec_extract_archive;
         let key_fp = entry.fingerprint;
         let pw = Zeroizing::new(password.to_owned());
+
+        if extract_mode {
+            let extract_dir =
+                out_opt.unwrap_or_else(|| default_decrypt_output_path(&input_path, "pubenc"));
+            let busy_msg = self.lang.pick(
+                "⏳ Unlocking X25519 key, verifying Ed25519 & safely extracting archive...",
+                "⏳ 正在解锁 X25519 私钥、验签并安全解包归档...",
+            );
+            self.dispatch_heavy_job(
+                BackgroundJobKind::DecryptPubencExtract,
+                ProgressStage::DerivingKey,
+                busy_msg,
+                pre_heavy_op,
+                move |ctrl| {
+                    let result = decrypt_and_extract_workflow_with_password_in_dir_with_control(
+                        &ks_dir,
+                        &input_path,
+                        &x_enc_path,
+                        &pw,
+                        &extract_dir,
+                        signer_owned.as_deref(),
+                        require_sig,
+                        force,
+                        ctrl,
+                    );
+                    BackgroundJobOutcome::DecryptPubencExtract {
+                        result,
+                        key_fp,
+                        retry_title: title,
+                    }
+                },
+            );
+            return;
+        }
 
         let busy_msg = self.lang.pick(
             "⏳ Unlocking X25519 key (Argon2id 64 MiB), verifying & decrypting...",

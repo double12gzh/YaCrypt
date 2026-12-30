@@ -255,11 +255,23 @@ fn stage_pipeline_for_job(
             (ProgressStage::Verifying, "Verify CTX & Ed25519", "校验 CTX 与 Ed25519 签名"),
             (ProgressStage::Committing, "Atomic Publish", "原子发布"),
         ],
+        BackgroundJobKind::DecryptPubencExtract => &[
+            (ProgressStage::DerivingKey, "Argon2id Unlock", "Argon2id 解锁"),
+            (ProgressStage::Decrypting, "Stream Decrypt", "流式解密"),
+            (ProgressStage::Verifying, "Verify CTX & Ed25519", "校验 CTX 与 Ed25519 签名"),
+            (ProgressStage::Extracting, "Safe Extract", "安全解包"),
+        ],
         BackgroundJobKind::DecryptSymmetric => &[
             (ProgressStage::DerivingKey, "Argon2id KDF", "Argon2id 派生"),
             (ProgressStage::Decrypting, "Stream Decrypt", "流式解密"),
             (ProgressStage::Verifying, "Verify CTX", "校验 CTX 承诺"),
             (ProgressStage::Committing, "Atomic Publish", "原子发布"),
+        ],
+        BackgroundJobKind::DecryptSymmetricExtract => &[
+            (ProgressStage::DerivingKey, "Argon2id KDF", "Argon2id 派生"),
+            (ProgressStage::Decrypting, "Stream Decrypt", "流式解密"),
+            (ProgressStage::Verifying, "Verify CTX", "校验 CTX 承诺"),
+            (ProgressStage::Extracting, "Safe Extract", "安全解包"),
         ],
         BackgroundJobKind::EncryptSymmetric | BackgroundJobKind::EncryptNewKeypair => &[
             (ProgressStage::DerivingKey, "Argon2id KDF", "Argon2id 派生"),
@@ -310,8 +322,10 @@ fn render_live_progress_overlay(frame: &mut Frame, lang: UiLang, view: &ActiveJo
     }
 
     let progress_line = if view.progress.total_bytes > 0
-        && matches!(view.progress.stage, ProgressStage::Encrypting | ProgressStage::Decrypting)
-    {
+        && matches!(
+            view.progress.stage,
+            ProgressStage::Encrypting | ProgressStage::Decrypting | ProgressStage::Extracting
+        ) {
         let clamped = view.progress.processed_bytes.min(view.progress.total_bytes);
         let pct = ((clamped as u128 * 100) / view.progress.total_bytes as u128) as usize;
         let secs = view.transfer_elapsed.as_secs_f64();

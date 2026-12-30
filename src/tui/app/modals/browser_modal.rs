@@ -7,7 +7,7 @@ use super::super::{
 };
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 impl TuiApp {
     fn file_browser_page_step(&self) -> usize {
@@ -77,6 +77,7 @@ impl TuiApp {
             }
             FileBrowserTarget::EncryptInput => {
                 self.enc_input_path = formatted.clone();
+                self.refresh_encrypt_preflight();
                 let msg = match self.lang {
                     UiLang::En => format!("Selected input file: {}", formatted),
                     UiLang::Zh => format!("已选择待加密文件: {}", formatted),
@@ -145,6 +146,113 @@ impl TuiApp {
                 self.set_status(StatusKind::Info, msg);
             }
         }
+    }
+
+    fn handle_file_browser_space_dir(
+        &mut self,
+        target: FileBrowserTarget,
+        current_dir: &Path,
+        chosen_entry: Option<&FileBrowserEntry>,
+    ) -> bool {
+        let dir_path = chosen_entry
+            .filter(|e| e.is_dir && !e.is_parent)
+            .map(|e| e.path.as_path())
+            .unwrap_or(current_dir);
+        if target == FileBrowserTarget::EncryptInput {
+            let formatted = Self::format_selected_path(dir_path);
+            self.reset_browser_filter();
+            self.text_cursor_from_end = 0;
+            self.modal_error = None;
+            self.modal = ModalState::None;
+            self.enc_input_path = formatted.clone();
+            self.refresh_encrypt_preflight();
+            let msg = match self.lang {
+                UiLang::En => format!("Selected directory to archive & encrypt: {}", formatted),
+                UiLang::Zh => format!("已选择待归档加密目录: {}", formatted),
+            };
+            self.set_status(StatusKind::Info, msg);
+            return true;
+        }
+        if target == FileBrowserTarget::DecryptOutput && self.dec_extract_archive {
+            let (norm_dir, _) = yacrypt_core::archive::normalize_path_for_nofollow(dir_path);
+            let is_symlink = chosen_entry.is_some_and(|e| e.is_dir && !e.is_parent && e.is_symlink)
+                || std::fs::symlink_metadata(&norm_dir).is_ok_and(|m| m.file_type().is_symlink());
+            if is_symlink {
+                let msg = match self.lang {
+                    UiLang::En => format!(
+                        "❌ Refusing to select symlink as extract directory: {}",
+                        dir_path.display()
+                    ),
+                    UiLang::Zh => format!(
+                        "❌ 拒绝选择符号链接作为解包目标目录（O_NOFOLLOW 保护）：{}",
+                        dir_path.display()
+                    ),
+                };
+                self.modal_error = Some(msg.clone());
+                self.set_status(StatusKind::Error, msg);
+                return false;
+            }
+            let formatted = Self::format_selected_path(dir_path);
+            self.reset_browser_filter();
+            self.text_cursor_from_end = 0;
+            self.modal_error = None;
+            self.modal = ModalState::None;
+            self.dec_output_path = formatted.clone();
+            let msg = match self.lang {
+                UiLang::En => format!("Selected extraction directory: {}", formatted),
+                UiLang::Zh => format!("已选择安全解包目标目录: {}", formatted),
+            };
+            self.set_status(StatusKind::Info, msg);
+            return true;
+        }
+        let mut formatted = Self::format_selected_path(dir_path);
+        if !formatted.ends_with('/') {
+            formatted.push('/');
+        }
+        self.apply_file_browser_dir_prefix(target, formatted);
+        true
+    }
+
+    fn handle_file_browser_enter_file(
+        &mut self,
+        target: FileBrowserTarget,
+        chosen: &FileBrowserEntry,
+    ) -> bool {
+        if target == FileBrowserTarget::DecryptOutput && self.dec_extract_archive {
+            let msg = self.lang.pick(
+                "❌ Extract mode (-x) requires a directory — press [Space] to select a directory.",
+                "❌ 安全解包模式 (-x) 必须选择目标目录 — 请按 [Space] 选定目录（不能选普通文件）。",
+            );
+            self.modal_error = Some(msg.into());
+            self.set_status(StatusKind::Error, msg);
+            return false;
+        }
+        let is_output_target = matches!(
+            target,
+            FileBrowserTarget::EncryptOutput
+                | FileBrowserTarget::DecryptOutput
+                | FileBrowserTarget::KeyExportOutput
+        );
+        let is_symlink = chosen.is_symlink
+            || std::fs::symlink_metadata(&chosen.path).is_ok_and(|m| m.file_type().is_symlink());
+        if is_output_target && is_symlink {
+            let msg = match self.lang {
+                UiLang::En => format!(
+                    "❌ Refusing to select symlink as output path: {}",
+                    chosen.path.display()
+                ),
+                UiLang::Zh => format!(
+                    "❌ 拒绝选择符号链接作为输出目标（O_NOFOLLOW 保护）：{}",
+                    chosen.path.display()
+                ),
+            };
+            self.modal_error = Some(msg.clone());
+            self.set_status(StatusKind::Error, msg);
+            return false;
+        }
+        let formatted = Self::format_selected_path(&chosen.path);
+        self.apply_file_browser_selected_file(target, formatted);
+        true
     }
 
     pub(super) fn handle_file_browser_modal(
@@ -249,22 +357,16 @@ impl TuiApp {
         } else if ch == Some(' ')
             && matches!(
                 target,
-                FileBrowserTarget::EncryptOutput
+                FileBrowserTarget::EncryptInput
+                    | FileBrowserTarget::EncryptOutput
                     | FileBrowserTarget::DecryptOutput
                     | FileBrowserTarget::KeyExportOutput
             )
         {
             let chosen_entry = visible_indices.get(selected_idx).and_then(|&idx| entries.get(idx));
-            let dir_path = chosen_entry
-                .filter(|e| e.is_dir && !e.is_parent)
-                .map(|e| e.path.as_path())
-                .unwrap_or(current_dir.as_path());
-            let mut formatted = Self::format_selected_path(dir_path);
-            if !formatted.ends_with('/') {
-                formatted.push('/');
+            if self.handle_file_browser_space_dir(target, &current_dir, chosen_entry) {
+                return;
             }
-            self.apply_file_browser_dir_prefix(target, formatted);
-            return;
         } else if matches!(key.code, KeyCode::Enter | KeyCode::Right) || ch == Some('l') {
             if let Some(chosen) =
                 visible_indices.get(selected_idx).and_then(|&idx| entries.get(idx))
@@ -273,34 +375,10 @@ impl TuiApp {
                     let next_dir = chosen.path.clone();
                     self.open_file_browser_in_dir(target, next_dir, show_hidden);
                     return;
-                } else if key.code == KeyCode::Enter {
-                    let is_output_target = matches!(
-                        target,
-                        FileBrowserTarget::EncryptOutput
-                            | FileBrowserTarget::DecryptOutput
-                            | FileBrowserTarget::KeyExportOutput
-                    );
-                    let is_symlink = chosen.is_symlink
-                        || std::fs::symlink_metadata(&chosen.path)
-                            .is_ok_and(|m| m.file_type().is_symlink());
-                    if is_output_target && is_symlink {
-                        let msg = match self.lang {
-                            UiLang::En => format!(
-                                "❌ Refusing to select symlink as output path: {}",
-                                chosen.path.display()
-                            ),
-                            UiLang::Zh => format!(
-                                "❌ 拒绝选择符号链接作为输出目标（O_NOFOLLOW 保护）：{}",
-                                chosen.path.display()
-                            ),
-                        };
-                        self.modal_error = Some(msg.clone());
-                        self.set_status(StatusKind::Error, msg);
-                    } else {
-                        let formatted = Self::format_selected_path(&chosen.path);
-                        self.apply_file_browser_selected_file(target, formatted);
-                        return;
-                    }
+                } else if key.code == KeyCode::Enter
+                    && self.handle_file_browser_enter_file(target, chosen)
+                {
+                    return;
                 }
             }
         }

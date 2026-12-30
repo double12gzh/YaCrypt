@@ -19,6 +19,8 @@ pub enum ProgressStage {
     Verifying = 4,
     /// 正在同步落盘并原子发布最终目标文件
     Committing = 5,
+    /// 正在校验并安全解包 PAX/USTAR 归档到目标目录
+    Extracting = 6,
 }
 
 impl ProgressStage {
@@ -31,6 +33,7 @@ impl ProgressStage {
             3 => Self::Decrypting,
             4 => Self::Verifying,
             5 => Self::Committing,
+            6 => Self::Extracting,
             _ => Self::DerivingKey,
         }
     }

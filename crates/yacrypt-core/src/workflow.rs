@@ -1,4 +1,7 @@
 /// 工作流模块（`SCFv3` / `SGPGv3` STREAM 分块认证加密 + CTX 密钥承诺 + 双模先验后显）
+use crate::archive::{
+    collect_keystore_protected_paths, preflight_extract_dir, ArchivePlan, ExtractOutcome,
+};
 use crate::constants::{
     DECRYPT_IN_MEMORY_THRESHOLD_BYTES, LEGACY_SCFV1_MAGIC, LEGACY_SCFV2_MAGIC, LEGACY_SGPGV2_MAGIC,
     MAGIC, MAGIC_V3, MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES, PUBENC_V3_MAGIC,
@@ -9,6 +12,7 @@ use crate::crypto::{
 };
 use crate::error::CryptError;
 use crate::file_ops::{
+    encrypt_archive_with_key_in_dir_with_control, encrypt_archive_with_pubkey_bytes_with_control,
     encrypt_file_with_pubkey_bytes_with_control, preflight_validate_recipient_pubkey,
 };
 use crate::keystore::{
@@ -407,6 +411,70 @@ pub fn encrypt_workflow_with_pubkey_bytes(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_existing_key_outcome(
+    out_path: PathBuf,
+    key_display_name: &str,
+    signing_key: Option<&SigningKey>,
+    archive_plan: Option<&ArchivePlan>,
+    write_instructions: bool,
+    force: bool,
+    protected_for_instr: &[&Path],
+) -> ExistingKeyEncryptOutcome {
+    let signed_fingerprint =
+        signing_key.map(|sk| compute_fingerprint(&sk.verifying_key().to_bytes()));
+    let sig_note = match signed_fingerprint {
+        Some(ref fp) => format!("Signed with key fingerprint: {}\n", fp),
+        None => "Note: This file was encrypted without a signature.\n".to_string(),
+    };
+    let enc_name = display_file_name_only(&out_path, "encrypted.pubenc");
+    let extract_hint =
+        if archive_plan.is_some() { " \\\n              --extract <output_dir>" } else { "" };
+    let decrypt_instructions = format!(
+        "Decryption Instructions\n\
+        =======================\n\n\
+        Encrypted file: {enc}\n\
+        Encrypted with key: {key}\n\n\
+        To decrypt this file, run:\n\n\
+          yacrypt decrypt {enc} \\\n\
+              --private-key <corresponding x25519_private_*.asc.enc>{extract}\n\n\
+        You will be prompted for the encryption password.\n\n\
+        {sig_note}",
+        enc = enc_name,
+        key = key_display_name,
+        extract = extract_hint,
+        sig_note = sig_note,
+    );
+    let instr_path = companion_instructions_path(&out_path);
+    let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
+        let mut protected: Vec<&Path> = Vec::with_capacity(1 + protected_for_instr.len());
+        protected.extend_from_slice(protected_for_instr);
+        protected.push(&out_path);
+        let preflight_res = match archive_plan {
+            Some(plan) => plan.check_output_path(&instr_path, &protected, force),
+            None => preflight_check_output_path_against(&protected, &instr_path, force),
+        };
+        match preflight_res.and_then(|()| {
+            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
+                .map_err(CryptError::Io)
+        }) {
+            Ok(()) => (true, false, None),
+            Err(e) => (false, false, Some(e.to_string())),
+        }
+    } else {
+        (false, true, None)
+    };
+
+    ExistingKeyEncryptOutcome {
+        encrypted_file: out_path,
+        instructions_file: instr_path,
+        instructions_written,
+        instructions_skipped,
+        instructions_error,
+        signed_fingerprint,
+    }
+}
+
 /// 使用已校验的 32 字节接收方 X25519 公钥执行文件加密工作流（支持进度回调与协作取消）
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_workflow_with_pubkey_bytes_with_control(
@@ -432,53 +500,103 @@ pub fn encrypt_workflow_with_pubkey_bytes_with_control(
         ctrl,
     )?;
 
-    let signed_fingerprint =
-        signing_key.map(|sk| compute_fingerprint(&sk.verifying_key().to_bytes()));
-    let sig_note = match signed_fingerprint {
-        Some(ref fp) => format!("Signed with key fingerprint: {}\n", fp),
-        None => "Note: This file was encrypted without a signature.\n".to_string(),
-    };
+    let mut protected: Vec<&Path> = Vec::with_capacity(1 + extra_protected_paths.len());
+    protected.push(input);
+    protected.extend_from_slice(extra_protected_paths);
+    Ok(finalize_existing_key_outcome(
+        out_path,
+        key_display_name,
+        signing_key,
+        None,
+        write_instructions,
+        force,
+        &protected,
+    ))
+}
 
-    let enc_name = display_file_name_only(&out_path, "encrypted.pubenc");
-    let decrypt_instructions = format!(
-        "Decryption Instructions\n\
-        =======================\n\n\
-        Encrypted file: {enc}\n\
-        Encrypted with key: {key}\n\n\
-        To decrypt this file, run:\n\n\
-          yacrypt decrypt {enc} \\\n\
-              --private-key <corresponding x25519_private_*.asc.enc>\n\n\
-        You will be prompted for the encryption password.\n\n\
-        {sig_note}",
-        enc = enc_name,
-        key = key_display_name,
-        sig_note = sig_note,
-    );
-    let instr_path = companion_instructions_path(&out_path);
-    let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
-        let mut protected: Vec<&Path> = Vec::with_capacity(2 + extra_protected_paths.len());
-        protected.push(input);
-        protected.extend_from_slice(extra_protected_paths);
-        protected.push(&out_path);
-        match preflight_check_output_path_against(&protected, &instr_path, force).and_then(|()| {
-            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
-                .map_err(CryptError::Io)
-        }) {
-            Ok(()) => (true, false, None),
-            Err(e) => (false, false, Some(e.to_string())),
-        }
-    } else {
-        (false, true, None)
-    };
+/// 使用已校验的 32 字节接收方 X25519 公钥流式加密目录/多文件归档工作流（支持进度回调与协作取消）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_archive_workflow_with_pubkey_bytes_with_control(
+    plan: &ArchivePlan,
+    recipient_pub: &[u8; 32],
+    key_display_name: &str,
+    extra_protected_paths: &[&Path],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    let out_path = encrypt_archive_with_pubkey_bytes_with_control(
+        plan,
+        recipient_pub,
+        extra_protected_paths,
+        output,
+        signing_key,
+        force,
+        ctrl,
+    )?;
+    Ok(finalize_existing_key_outcome(
+        out_path,
+        key_display_name,
+        signing_key,
+        Some(plan),
+        write_instructions,
+        force,
+        extra_protected_paths,
+    ))
+}
 
-    Ok(ExistingKeyEncryptOutcome {
-        encrypted_file: out_path,
-        instructions_file: instr_path,
-        instructions_written,
-        instructions_skipped,
-        instructions_error,
-        signed_fingerprint,
-    })
+/// 在指定密钥环目录上下文中使用已有公钥流式加密目录/多文件归档（支持进度回调与协作取消）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_archive_workflow_with_existing_key_in_dir_with_control(
+    keystore_dir: Option<&Path>,
+    plan: &ArchivePlan,
+    key_path: &Path,
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    let pub_bytes = preflight_validate_recipient_pubkey(key_path, keystore_dir)?;
+    let key_name = display_file_name_only(key_path, "x25519_public.asc");
+    encrypt_archive_workflow_with_pubkey_bytes_with_control(
+        plan,
+        &pub_bytes,
+        &key_name,
+        &[key_path],
+        output,
+        signing_key,
+        write_instructions,
+        force,
+        ctrl,
+    )
+}
+
+/// 使用内联 Bech32m X25519 公钥 (`ycxpub1...`) 流式加密目录/多文件归档工作流（支持进度回调与协作取消）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_archive_workflow_with_inline_pubkey_with_control(
+    plan: &ArchivePlan,
+    recipient_pub: &[u8; 32],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    let encoded = encode_x25519_pubkey(recipient_pub);
+    encrypt_archive_workflow_with_pubkey_bytes_with_control(
+        plan,
+        recipient_pub,
+        &encoded,
+        &[],
+        output,
+        signing_key,
+        write_instructions,
+        force,
+        ctrl,
+    )
 }
 
 /// 在指定密钥环目录上下文中使用已有公钥执行文件加密
@@ -663,6 +781,76 @@ fn rollback_generated_keys(keystore_dir: &Path, keys: &GeneratedKeys, label: Opt
     }
 }
 
+fn finalize_new_key_outcome(
+    out_path: PathBuf,
+    keys: GeneratedKeys,
+    extra_protected: Option<&Path>,
+    archive_plan: Option<&ArchivePlan>,
+    write_instructions: bool,
+    force: bool,
+) -> NewKeyEncryptOutcome {
+    let enc_name = display_file_name_only(&out_path, "encrypted.pubenc");
+    let priv_name = display_file_name_only(&keys.x25519_enc_path, "x25519_private.asc.enc");
+    let extract_hint =
+        if archive_plan.is_some() { " \\\n              --extract <output_dir>" } else { "" };
+    let decrypt_instructions = format!(
+        "Decryption Instructions\n\
+        =======================\n\n\
+        Encrypted file: {enc}\n\
+        Fingerprint:    {fp}\n\
+        Private key:    {priv_key}\n\n\
+        To decrypt this file, run:\n\n\
+          yacrypt decrypt {enc} \\\n\
+              --private-key {priv_key}{extract}\n\n\
+        You will be prompted for the backup password\n\
+        from key generation (auto-generated or user-set).\n\n\
+        ⚠️  IMPORTANT:\n\
+        - Keep your encryption password safe\n\
+        - Do NOT store the password with this file\n\
+        - The encrypted private key file is also required\n",
+        enc = enc_name,
+        fp = keys.fingerprint,
+        priv_key = priv_name,
+        extract = extract_hint,
+    );
+    let instr_path = companion_instructions_path(&out_path);
+    let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
+        let mut protected: Vec<&Path> = vec![
+            out_path.as_path(),
+            keys.pub_path.as_path(),
+            keys.x25519_pub_path.as_path(),
+            keys.enc_path.as_path(),
+            keys.x25519_enc_path.as_path(),
+            keys.instr_path.as_path(),
+        ];
+        if let Some(p) = extra_protected {
+            protected.push(p);
+        }
+        let preflight_res = match archive_plan {
+            Some(plan) => plan.check_output_path(&instr_path, &protected, force),
+            None => preflight_check_output_path_against(&protected, &instr_path, force),
+        };
+        match preflight_res.and_then(|()| {
+            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
+                .map_err(CryptError::Io)
+        }) {
+            Ok(()) => (true, false, None),
+            Err(e) => (false, false, Some(e.to_string())),
+        }
+    } else {
+        (false, true, None)
+    };
+
+    NewKeyEncryptOutcome {
+        encrypted_file: out_path,
+        instructions_file: instr_path,
+        instructions_written,
+        instructions_skipped,
+        instructions_error,
+        keys,
+    }
+}
+
 /// 生成全新密钥对（含可选本地别名）、签名并加密文件（支持进度回调与协作取消；步骤 2 失败或取消自动回滚密钥与别名）
 #[allow(clippy::too_many_arguments)]
 pub fn encrypt_workflow_with_new_keys_opts_with_control(
@@ -738,57 +926,81 @@ pub fn encrypt_workflow_with_new_keys_opts_with_control(
         }
     };
 
-    let enc_name = display_file_name_only(&out_path, "encrypted.pubenc");
-    let priv_name = display_file_name_only(&keys.x25519_enc_path, "x25519_private.asc.enc");
-    let decrypt_instructions = format!(
-        "Decryption Instructions\n\
-        =======================\n\n\
-        Encrypted file: {enc}\n\
-        Fingerprint:    {fp}\n\
-        Private key:    {priv_key}\n\n\
-        To decrypt this file, run:\n\n\
-          yacrypt decrypt {enc} \\\n\
-              --private-key {priv_key}\n\n\
-        You will be prompted for the backup password\n\
-        from key generation (auto-generated or user-set).\n\n\
-        ⚠️  IMPORTANT:\n\
-        - Keep your encryption password safe\n\
-        - Do NOT store the password with this file\n\
-        - The encrypted private key file is also required\n",
-        enc = enc_name,
-        fp = keys.fingerprint,
-        priv_key = priv_name,
-    );
-    let instr_path = companion_instructions_path(&out_path);
-    let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
-        let protected = [
-            input,
-            out_path.as_path(),
-            keys.pub_path.as_path(),
-            keys.x25519_pub_path.as_path(),
-            keys.enc_path.as_path(),
-            keys.x25519_enc_path.as_path(),
-            keys.instr_path.as_path(),
-        ];
-        match preflight_check_output_path_against(&protected, &instr_path, force).and_then(|()| {
-            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
-                .map_err(CryptError::Io)
-        }) {
-            Ok(()) => (true, false, None),
-            Err(e) => (false, false, Some(e.to_string())),
-        }
-    } else {
-        (false, true, None)
+    Ok(finalize_new_key_outcome(out_path, keys, Some(input), None, write_instructions, force))
+}
+
+/// 生成全新密钥对（含可选本地别名）、签名并流式加密目录/多文件归档（步骤 2 失败或取消自动回滚新密钥与别名）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_archive_workflow_with_new_keys_opts_with_control(
+    keystore_dir: &Path,
+    plan: &ArchivePlan,
+    password: Option<&str>,
+    output: Option<&Path>,
+    label: Option<&str>,
+    write_instructions: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<NewKeyEncryptOutcome, CryptError> {
+    ctrl.check_cancelled()?;
+    let planned_out = match output {
+        Some(p) => p.to_path_buf(),
+        None => plan.default_output_path("pubenc"),
+    };
+    plan.check_output_path(&planned_out, &[], force)?;
+
+    ctrl.report(ProgressStage::DerivingKey, 0, plan.stats().total_tar_bytes);
+    let keys = {
+        let cancel = ctrl.cancel;
+        let mut forward = |ev: ProgressUpdate| {
+            if ev.stage != ProgressStage::Committing {
+                if let Some(cb) = ctrl.on_progress.as_deref_mut() {
+                    cb(ev);
+                }
+            }
+        };
+        let mut keygen_ctrl = OperationControl::new(cancel, Some(&mut forward));
+        generate_and_store_keys_with_label_with_control(
+            keystore_dir,
+            password,
+            label,
+            &mut keygen_ctrl,
+        )?
     };
 
-    Ok(NewKeyEncryptOutcome {
-        encrypted_file: out_path,
-        instructions_file: instr_path,
-        instructions_written,
-        instructions_skipped,
-        instructions_error,
-        keys,
-    })
+    if let Err(cancel_err) = ctrl.check_cancelled() {
+        rollback_generated_keys(keystore_dir, &keys, label);
+        return Err(CryptError::Cancelled(format!(
+            "{} (the keypair generated by this run was rolled back)",
+            cancel_err
+        )));
+    }
+
+    let out_path = match encrypt_archive_with_key_in_dir_with_control(
+        plan,
+        &keys.x25519_pub_path,
+        Some(planned_out.as_path()),
+        Some(&keys.signing_key),
+        force,
+        Some(keystore_dir),
+        ctrl,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            rollback_generated_keys(keystore_dir, &keys, label);
+            return Err(match e {
+                CryptError::Cancelled(msg) => CryptError::Cancelled(format!(
+                    "{} (the keypair generated by this run was rolled back)",
+                    msg
+                )),
+                other => CryptError::Crypto(format!(
+                    "{} (the keypair generated by this run was rolled back)",
+                    other
+                )),
+            });
+        }
+    };
+
+    Ok(finalize_new_key_outcome(out_path, keys, None, Some(plan), write_instructions, force))
 }
 
 fn reject_x25519_pubkey_passed_as_signer(
@@ -1074,10 +1286,10 @@ pub fn decrypt_workflow_with_password(
 }
 
 /// 两阶段公钥混合解密事务句柄（`SCFv3` STREAM + CTX + `128 MiB` 双模先验后显）：
-/// - 阶段 1 (`prepare`) 在提示口令前单句柄打开密文完成流式头/封闭 AAD 校验（前置拒绝已退役的 `SCFv1`/`SCFv2`）、读取并校验 X25519 私钥备份头/Argon2 边界、
-///   校验可选 `--signer` 信任锚，并对所有输入/密钥/签名者公钥执行统一防自覆盖预检（无 576 MiB 上限）；
-/// - 阶段 2 (`execute`) 消费已打开密文句柄，在锁页内存中解锁私钥并派生流密钥，按 `128 MiB` 阈值以纯内存或隐藏暂存文件解密，
-///   仅在 CTX + 长度 + EOF + Ed25519 `verify_strict()` + 信任锚全部通过后才发布目标文件。
+/// - 阶段 1 (`prepare` / `prepare_extract`) 在提示口令前单句柄打开密文完成流式头/封闭 AAD 校验、私钥头/Argon2 边界校验、
+///   可选 `--signer` 信任锚校验与输出目标防冲突/防自覆盖预检；
+/// - 阶段 2 (`execute` / `execute_extract_with_control`) 在锁页内存中解锁私钥并流式解密，仅在 CTX + 长度 + EOF +
+///   Ed25519 `verify_strict()` + 信任锚全部通过后才发布文件或安全解包归档目录。
 pub struct PreparedPubencDecrypt {
     in_file: File,
     in_len: u64,
@@ -1087,15 +1299,17 @@ pub struct PreparedPubencDecrypt {
     key_owner_fp: String,
     explicit_signer_fp: Option<String>,
     out_path: PathBuf,
+    protected_paths: Vec<PathBuf>,
     require_signature: bool,
     force: bool,
 }
 
 impl PreparedPubencDecrypt {
-    pub fn prepare(
+    fn prepare_internal(
         keystore_dir: &Path,
         input: &Path,
         private_key_path: &Path,
+        extract_dir: Option<&Path>,
         opts: DecryptOptions,
     ) -> Result<Self, CryptError> {
         let key_data = read_regular_bytes_bounded(
@@ -1132,15 +1346,25 @@ impl PreparedPubencDecrypt {
             None => (None, None),
         };
 
-        let out_path = match opts.output {
-            Some(p) => p,
-            None => default_decrypt_output_path(input, "pubenc"),
-        };
-        let mut protected: Vec<&Path> = vec![input, private_key_path];
+        let mut protected_paths: Vec<PathBuf> =
+            vec![input.to_path_buf(), private_key_path.to_path_buf()];
         if let Some(ref sp) = explicit_signer_path {
-            protected.push(sp.as_path());
+            protected_paths.push(sp.clone());
         }
-        preflight_check_output_path_against(&protected, &out_path, opts.force)?;
+
+        let out_path = if let Some(dir) = extract_dir {
+            preflight_extract_dir(dir)?;
+            protected_paths.extend(collect_keystore_protected_paths(keystore_dir));
+            dir.to_path_buf()
+        } else {
+            let out = match opts.output {
+                Some(p) => p,
+                None => default_decrypt_output_path(input, "pubenc"),
+            };
+            let prot_refs: Vec<&Path> = protected_paths.iter().map(PathBuf::as_path).collect();
+            preflight_check_output_path_against(&prot_refs, &out, opts.force)?;
+            out
+        };
 
         let blob = unpack_encrypted_blob_ref(&key_data)
             .map_err(|s| CryptError::Format(format!("Invalid private key blob format: {}", s)))?;
@@ -1178,9 +1402,30 @@ impl PreparedPubencDecrypt {
             key_owner_fp,
             explicit_signer_fp,
             out_path,
+            protected_paths,
             require_signature: opts.require_signature,
             force: opts.force,
         })
+    }
+
+    pub fn prepare(
+        keystore_dir: &Path,
+        input: &Path,
+        private_key_path: &Path,
+        opts: DecryptOptions,
+    ) -> Result<Self, CryptError> {
+        Self::prepare_internal(keystore_dir, input, private_key_path, None, opts)
+    }
+
+    /// 预检 `SCFv3` 归档解密并安全解包到 `extract_dir`（严格先验签后解包，保护输入、私钥、签名者公钥及本地 keystore 文件）
+    pub fn prepare_extract(
+        keystore_dir: &Path,
+        input: &Path,
+        private_key_path: &Path,
+        extract_dir: &Path,
+        opts: DecryptOptions,
+    ) -> Result<Self, CryptError> {
+        Self::prepare_internal(keystore_dir, input, private_key_path, Some(extract_dir), opts)
     }
 
     pub fn header(&self) -> &PubencInfo {
@@ -1227,6 +1472,32 @@ impl PreparedPubencDecrypt {
         )
     }
 
+    /// 可重试单次 `SCFv3` 归档解密、先验签后两阶段安全解包尝试（复用同一已打开 fd）
+    pub fn execute_extract_attempt_with_control(
+        &mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<ExtractOutcome, CryptError> {
+        self.execute_extract_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
+    /// 消费已预检句柄执行 `SCFv3` 归档解密、先验签后两阶段安全解包
+    pub fn execute_extract_with_control(
+        mut self,
+        password: &str,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<ExtractOutcome, CryptError> {
+        self.execute_extract_attempt_with_threshold_and_control(
+            password,
+            DECRYPT_IN_MEMORY_THRESHOLD_BYTES,
+            ctrl,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn execute_with_threshold(
         mut self,
@@ -1237,12 +1508,26 @@ impl PreparedPubencDecrypt {
         self.execute_attempt_with_threshold_and_control(password, in_memory_threshold, &mut ctrl)
     }
 
-    pub(crate) fn execute_attempt_with_threshold_and_control(
+    #[cfg(test)]
+    pub(crate) fn execute_extract_with_threshold(
+        mut self,
+        password: &str,
+        in_memory_threshold: u64,
+    ) -> Result<ExtractOutcome, CryptError> {
+        let mut ctrl = OperationControl::none();
+        self.execute_extract_attempt_with_threshold_and_control(
+            password,
+            in_memory_threshold,
+            &mut ctrl,
+        )
+    }
+
+    fn decrypt_and_verify_to_sink(
         &mut self,
         password: &str,
         in_memory_threshold: u64,
         ctrl: &mut OperationControl<'_>,
-    ) -> Result<DecryptOutcome, CryptError> {
+    ) -> Result<(DecryptSink, Option<String>), CryptError> {
         ctrl.check_cancelled()?;
         ctrl.report(ProgressStage::DerivingKey, 0, self.pubenc_hdr.payload_len);
 
@@ -1318,7 +1603,7 @@ impl PreparedPubencDecrypt {
         let trusted_fp = self.explicit_signer_fp.as_deref().or(Some(self.key_owner_fp.as_str()));
         let must_have_sig = self.require_signature || self.explicit_signer_fp.is_some();
 
-        let verified_signer_fingerprint = match verify_pubenc_v3_signature(
+        match verify_pubenc_v3_signature(
             trailer.signature.as_ref(),
             &ephemeral_pub_bytes,
             &recipient_public_bytes,
@@ -1328,25 +1613,77 @@ impl PreparedPubencDecrypt {
             trusted_fp,
             must_have_sig,
         ) {
-            Ok(fp_opt) => {
-                ctrl.check_cancelled()?;
-                ctrl.report(
-                    ProgressStage::Committing,
-                    self.pubenc_hdr.payload_len,
-                    self.pubenc_hdr.payload_len,
-                );
-                // 仅在全部 STREAM 分块、CTX 承诺、EOF 及签名/信任锚验证通过后才将明文发布到目标路径
-                sink.commit(&self.out_path, self.force)?;
-                fp_opt
-            }
+            Ok(fp_opt) => Ok((sink, fp_opt)),
             Err(err_msg) => {
                 drop(sink);
-                return Err(CryptError::SignatureFailed(err_msg));
+                Err(CryptError::SignatureFailed(err_msg))
             }
-        };
+        }
+    }
 
+    pub(crate) fn execute_attempt_with_threshold_and_control(
+        &mut self,
+        password: &str,
+        in_memory_threshold: u64,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<DecryptOutcome, CryptError> {
+        let (sink, verified_signer_fingerprint) =
+            self.decrypt_and_verify_to_sink(password, in_memory_threshold, ctrl)?;
+        ctrl.check_cancelled()?;
+        ctrl.report(
+            ProgressStage::Committing,
+            self.pubenc_hdr.payload_len,
+            self.pubenc_hdr.payload_len,
+        );
+        // 仅在全部 STREAM 分块、CTX 承诺、EOF 及签名/信任锚验证通过后才将明文发布到目标路径
+        sink.commit(&self.out_path, self.force)?;
         Ok(DecryptOutcome { decrypted_file: self.out_path.clone(), verified_signer_fingerprint })
     }
+
+    pub(crate) fn execute_extract_attempt_with_threshold_and_control(
+        &mut self,
+        password: &str,
+        in_memory_threshold: u64,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<ExtractOutcome, CryptError> {
+        let (sink, verified_signer_fingerprint) =
+            self.decrypt_and_verify_to_sink(password, in_memory_threshold, ctrl)?;
+        ctrl.check_cancelled()?;
+        let prot_refs: Vec<&Path> = self.protected_paths.iter().map(PathBuf::as_path).collect();
+        // 仅在全部 STREAM 分块、CTX 承诺、EOF 及 Ed25519 签名/信任锚验证通过后才执行两阶段安全解包
+        let mut outcome = sink.extract_tar(&self.out_path, &prot_refs, self.force, ctrl)?;
+        outcome.verified_signer_fingerprint = verified_signer_fingerprint;
+        Ok(outcome)
+    }
+}
+
+/// 完整的 `SCFv3` 归档解密、先验签后两阶段安全解包工作流（支持进度回调与协作取消）
+#[allow(clippy::too_many_arguments)]
+pub fn decrypt_and_extract_workflow_with_password_in_dir_with_control(
+    keystore_dir: &Path,
+    input: &Path,
+    private_key_path: &Path,
+    password: &str,
+    extract_dir: &Path,
+    signer: Option<&str>,
+    require_signature: bool,
+    force: bool,
+    ctrl: &mut OperationControl<'_>,
+) -> Result<ExtractOutcome, CryptError> {
+    let opts = DecryptOptions {
+        output: None,
+        signer: signer.map(str::to_string),
+        require_signature,
+        force,
+    };
+    PreparedPubencDecrypt::prepare_extract(
+        keystore_dir,
+        input,
+        private_key_path,
+        extract_dir,
+        opts,
+    )?
+    .execute_extract_with_control(password, ctrl)
 }
 
 /// 完整的解密与验签流程（指定显式 keystore 目录以解析本地签名者别名）
@@ -2353,6 +2690,121 @@ mod tests {
             "new-key encrypt must advance monotonically without an intermediate Committing jump: {:?}",
             stages
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pubenc_archive_verify_before_visible_extract_dual_mode_and_signature_rejection() {
+        let dir = std::env::temp_dir().join(format!("yacrypt_pub_arch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ks = dir.join("ks");
+        let src = dir.join("docs");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        let data: Vec<u8> = (0..100_000).map(|i| ((i * 19) % 251) as u8).collect();
+        std::fs::write(src.join("sub/report.bin"), &data).unwrap();
+        std::fs::write(src.join("readme.txt"), b"hello archive").unwrap();
+
+        let pw = "Strong-Pub-Archive-Pass-2026";
+        let plan = ArchivePlan::prepare(&[&src], false).unwrap();
+        let mut ctrl = OperationControl::none();
+        let enc_out = encrypt_archive_workflow_with_new_keys_opts_with_control(
+            &ks,
+            &plan,
+            Some(pw),
+            None,
+            Some("archkey"),
+            false,
+            false,
+            &mut ctrl,
+        )
+        .unwrap();
+        assert_eq!(enc_out.encrypted_file.parent(), Some(dir.as_path()));
+        assert!(!enc_out.instructions_written);
+
+        // 1. Wrong signer anchor MUST fail BEFORE creating extract_dir or writing a single byte
+        let other_keys =
+            crate::keystore::generate_and_store_keys_in_dir(&ks, Some("other-key-pass-1234"))
+                .unwrap();
+        let denied_dir = dir.join("denied_extract");
+        let err = decrypt_and_extract_workflow_with_password_in_dir_with_control(
+            &ks,
+            &enc_out.encrypted_file,
+            &enc_out.keys.x25519_enc_path,
+            pw,
+            &denied_dir,
+            Some(&other_keys.fingerprint),
+            true,
+            false,
+            &mut ctrl,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CryptError::SignatureFailed(_)));
+        assert!(!denied_dir.exists(), "failed signature verification must not create extract_dir");
+
+        // 2. Valid RAM-mode extraction verifies signature and restores exact tree
+        let ok_ram = dir.join("ok_ram");
+        let res_ram = decrypt_and_extract_workflow_with_password_in_dir_with_control(
+            &ks,
+            &enc_out.encrypted_file,
+            &enc_out.keys.x25519_enc_path,
+            pw,
+            &ok_ram,
+            None,
+            true,
+            false,
+            &mut ctrl,
+        )
+        .unwrap();
+        assert_eq!(
+            res_ram.verified_signer_fingerprint.as_deref(),
+            Some(enc_out.keys.fingerprint.as_str())
+        );
+        assert_eq!(res_ram.file_count, 2);
+        assert_eq!(std::fs::read(ok_ram.join("docs/sub/report.bin")).unwrap(), data);
+
+        // 3. Valid StagedTempFile-mode extraction (threshold = 512 bytes) restores tree and cleans temp file
+        let ok_staged = dir.join("ok_staged");
+        let res_staged = PreparedPubencDecrypt::prepare_extract(
+            &ks,
+            &enc_out.encrypted_file,
+            &enc_out.keys.x25519_enc_path,
+            &ok_staged,
+            DecryptOptions::default(),
+        )
+        .unwrap()
+        .execute_extract_with_threshold(pw, 512)
+        .unwrap();
+        assert_eq!(res_staged.file_count, 2);
+        assert_eq!(std::fs::read(ok_staged.join("docs/readme.txt")).unwrap(), b"hello archive");
+
+        // 4. Re-extracting to existing dir without --force fails closed; with --force atomically overwrites
+        assert!(decrypt_and_extract_workflow_with_password_in_dir_with_control(
+            &ks,
+            &enc_out.encrypted_file,
+            &enc_out.keys.x25519_enc_path,
+            pw,
+            &ok_staged,
+            None,
+            true,
+            false,
+            &mut ctrl,
+        )
+        .is_err());
+        std::fs::write(ok_staged.join("docs/readme.txt"), b"stale").unwrap();
+        decrypt_and_extract_workflow_with_password_in_dir_with_control(
+            &ks,
+            &enc_out.encrypted_file,
+            &enc_out.keys.x25519_enc_path,
+            pw,
+            &ok_staged,
+            None,
+            true,
+            true,
+            &mut ctrl,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(ok_staged.join("docs/readme.txt")).unwrap(), b"hello archive");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

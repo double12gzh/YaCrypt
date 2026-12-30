@@ -14,8 +14,8 @@ mod tests;
 
 pub(crate) use text_edit::split_text_at_cursor;
 pub use types::{
-    ActiveTab, CompanionInstrStatus, FileBrowserEntry, FileBrowserTarget, ModalState,
-    PasswordAction, StatusKind, SummaryKind,
+    ActiveTab, ArchiveSummaryInfo, CompanionInstrStatus, FileBrowserEntry, FileBrowserTarget,
+    ModalState, PasswordAction, StatusKind, SummaryKind,
 };
 #[cfg(test)]
 pub(crate) use worker::worker_test_progress;
@@ -23,10 +23,15 @@ pub use worker::{ActiveJobView, BackgroundJobKind};
 
 use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 use text_edit::insert_chars_at_cursor;
 use types::{new_secret_buffer, plain_char, push_secret_char, reset_secret_buffer};
 use yacrypt_core::{
+    archive::{ArchivePlan, ArchiveStats},
     keystore::KeyringEntry,
     utils::{is_terminal_unsafe_char, FileTypeHint},
     workflow::{resolve_signer_fingerprint_in_dir, verify_signer_pubkey_file, InspectedFile},
@@ -34,6 +39,12 @@ use yacrypt_core::{
 use zeroize::{Zeroize, Zeroizing};
 
 // TuiApp 是 4 个标签页的顶层视图模型，其公共 bool 开关直接受 tests/security_invariants.rs 红线契约断言保护
+struct DirPreflightCache {
+    path: String,
+    skip_special: bool,
+    result: Result<ArchiveStats, String>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct TuiApp {
     pub keystore_dir: PathBuf,
@@ -63,6 +74,8 @@ pub struct TuiApp {
     pub enc_sign_key_idx: usize,
     pub enc_no_instructions: bool,
     pub enc_force: bool,
+    pub enc_skip_special: bool,
+    enc_dir_preflight_cache: RefCell<Option<DirPreflightCache>>,
 
     // Decrypt tab state
     pub dec_focus: usize,
@@ -76,11 +89,13 @@ pub struct TuiApp {
     pub dec_signer_arg: String,
     pub dec_require_sig: bool,
     pub dec_force: bool,
+    pub dec_extract_archive: bool,
     pub dec_inspected: Option<Result<InspectedFile, String>>,
     pub dec_inspect_is_not_found: bool,
     pub dec_inspect_is_dir: bool,
     pub dec_last_verified_fp: Option<String>,
     pub last_decrypted_file_hint: Option<FileTypeHint>,
+    pub last_archive_summary: Option<ArchiveSummaryInfo>,
 
     // Password tab state
     pub pw_length: usize,
@@ -156,6 +171,8 @@ impl TuiApp {
             enc_sign_key_idx: 0,
             enc_no_instructions: true,
             enc_force: false,
+            enc_skip_special: false,
+            enc_dir_preflight_cache: RefCell::new(None),
             dec_focus: 0,
             dec_editing: false,
             dec_input_path: String::new(),
@@ -165,11 +182,13 @@ impl TuiApp {
             dec_signer_arg: String::new(),
             dec_require_sig: true,
             dec_force: false,
+            dec_extract_archive: false,
             dec_inspected: None,
             dec_inspect_is_not_found: false,
             dec_inspect_is_dir: false,
             dec_last_verified_fp: None,
             last_decrypted_file_hint: None,
+            last_archive_summary: None,
             pw_length: 32,
             pw_reveal: false,
             pw_plain_copy_mode: false,
@@ -253,9 +272,63 @@ impl TuiApp {
             .collect()
     }
 
-    /// 判断 `[2] Encrypt` 指定字段索引在当前模式下是否为 N/A（纯口令对称模式跳过字段 4/5/6，即索引 3/4/5）
+    /// 判断 `[2] Encrypt` 当前输入路径是否指向待归档目录（或指向目录的符号链接）
+    pub fn is_encrypt_input_dir(&self) -> bool {
+        let trimmed = self.enc_input_path.trim();
+        !trimmed.is_empty() && ArchivePlan::is_archive_inputs(&[Path::new(trimmed)])
+    }
+
+    /// 刷新 `[2] Encrypt` 目录归档预检缓存（仅在非编辑态触发，避免输入路径前缀时意外扫描大目录）
+    pub fn refresh_encrypt_preflight(&mut self) {
+        let trimmed = self.enc_input_path.trim();
+        if trimmed.is_empty() || !ArchivePlan::is_archive_inputs(&[Path::new(trimmed)]) {
+            *self.enc_dir_preflight_cache.borrow_mut() = None;
+            if self.enc_focus == 8 {
+                self.enc_focus = 6;
+            }
+            return;
+        }
+        let res = ArchivePlan::prepare(&[Path::new(trimmed)], self.enc_skip_special)
+            .map(|p| p.stats().clone())
+            .map_err(|e| e.to_string());
+        *self.enc_dir_preflight_cache.borrow_mut() = Some(DirPreflightCache {
+            path: trimmed.to_string(),
+            skip_special: self.enc_skip_special,
+            result: res,
+        });
+    }
+
+    /// 读取或按需缓存 `[2] Encrypt` 目录归档预检结果（保证 `render()` 对同一 `(path, skip_special)` 至多扫描一次，绝不每帧递归扫盘）
+    pub fn cached_encrypt_dir_preflight(&self) -> Option<Result<ArchiveStats, String>> {
+        let trimmed = self.enc_input_path.trim();
+        if trimmed.is_empty() || !ArchivePlan::is_archive_inputs(&[Path::new(trimmed)]) {
+            return None;
+        }
+        let mut cache = self.enc_dir_preflight_cache.borrow_mut();
+        if let Some(ref cached) = *cache {
+            if cached.path == trimmed && cached.skip_special == self.enc_skip_special {
+                return Some(cached.result.clone());
+            }
+        }
+        let res = ArchivePlan::prepare(&[Path::new(trimmed)], self.enc_skip_special)
+            .map(|p| p.stats().clone())
+            .map_err(|e| e.to_string());
+        *cache = Some(DirPreflightCache {
+            path: trimmed.to_string(),
+            skip_special: self.enc_skip_special,
+            result: res.clone(),
+        });
+        Some(res)
+    }
+
+    /// 判断 `[2] Encrypt` 指定字段索引在当前模式下是否为 N/A：
+    /// - 纯口令对称模式跳过字段 4/5/6（索引 3/4/5）；
+    /// - 字段 8（索引 8，`Skip special files`）仅在输入为目录时激活，普通文件模式跳过并灰显。
     pub fn is_encrypt_field_na(&self, idx: usize) -> bool {
-        self.enc_key_choice == 1 && matches!(idx, 3..=5)
+        if self.enc_key_choice == 1 && matches!(idx, 3..=5) {
+            return true;
+        }
+        idx == 8 && !self.is_encrypt_input_dir()
     }
 
     /// 判断 `[3] Decrypt` 当前透视结果是否为纯口令对称数据文件 (`SGPGv3 type=file`)
@@ -514,11 +587,16 @@ impl TuiApp {
                     self.text_cursor_from_end = 0;
                 }
                 match self.enc_focus {
-                    0 => insert_chars_at_cursor(
-                        &mut self.enc_input_path,
-                        &mut self.text_cursor_from_end,
-                        filtered,
-                    ),
+                    0 => {
+                        insert_chars_at_cursor(
+                            &mut self.enc_input_path,
+                            &mut self.text_cursor_from_end,
+                            filtered,
+                        );
+                        if !self.enc_editing {
+                            self.refresh_encrypt_preflight();
+                        }
+                    }
                     1 => insert_chars_at_cursor(
                         &mut self.enc_output_path,
                         &mut self.text_cursor_from_end,
@@ -627,11 +705,15 @@ impl TuiApp {
         if self.active_tab == ActiveTab::Password && next_tab != ActiveTab::Password {
             self.clear_generated_password();
         }
+        let was_enc_editing = self.enc_editing;
         self.enc_editing = false;
         self.dec_editing = false;
         self.text_cursor_from_end = 0;
         self.quit_confirm_pending = false;
         self.active_tab = next_tab;
+        if was_enc_editing || next_tab == ActiveTab::Encrypt {
+            self.refresh_encrypt_preflight();
+        }
     }
 
     fn is_focused_on_unedited_text_field(&self) -> bool {

@@ -4,11 +4,12 @@
 
 [crypto.rs](../../crates/yacrypt-core/src/crypto.rs) 提供 Argon2id KDF、XChaCha20-Poly1305 AEAD、HKDF、Padmé 长度对齐与 `SGPGv1` 私钥备份打包/零拷贝解包；
 [stream.rs](../../crates/yacrypt-core/src/stream.rs) 提供 `SCFv3` / `SGPGv3` STREAM 64 KiB 分块认证加密、32B CTX (CMT-4) 密钥与头部承诺及 `128 MiB` RAM/隐藏暂存文件双模先验后显引擎（支持经 [progress.rs](../../crates/yacrypt-core/src/progress.rs) 的 `OperationControl` 在每 64 KiB 分块边界上报 `ProgressStage` + 已处理/总字节并响应 `AtomicBool` 协作取消）；
+[archive.rs](../../crates/yacrypt-core/src/archive.rs) 提供零明文中间文件的未压缩 POSIX.1-2001 PAX/USTAR 流式归档器（`ArchivePlan` / `TarArchiveReader`）与两阶段先验后显安全解包引擎（`extract_verified_tar_archive`）；
 [pubkey.rs](../../crates/yacrypt-core/src/pubkey.rs) 提供 BIP-350 Bech32m 自描述公钥编解码（`ycxpub1...` / `ycedpub1...`）及遗留 32 字节 Base64 `.asc` 只读兼容层；
 [secret.rs](../../crates/yacrypt-core/src/secret.rs) 提供按对象页隔离内存锁定原语（`LockedBytes` / `LockedArray<N>`，`mmap` + `mlock` + Linux `MADV_DONTDUMP`，析构时先 `zeroize` 再 `munlock`/`munmap`）；
 [constants.rs](../../crates/yacrypt-core/src/constants.rs) 是格式及参数边界的来源。
-[file_ops.rs](../../crates/yacrypt-core/src/file_ops.rs) 处理流式文件加密、对称解密及两阶段预检句柄（`PreparedSymmetricEncrypt` / `PreparedSymmetricDecrypt`，支持 `_with_control` 进度/取消与单 fd 偏移复位重试）；
-[workflow.rs](../../crates/yacrypt-core/src/workflow.rs) 组合密钥、信任锚、验签、结构化配置（`EncryptOptions` / `DecryptOptions`）与两阶段预检句柄（`PreparedPubencDecrypt`，支持 `_with_control` 与单 fd 重试）。
+[file_ops.rs](../../crates/yacrypt-core/src/file_ops.rs) 处理流式单文件与目录/多路径归档加密、对称解密/安全直解及两阶段预检句柄（`PreparedSymmetricEncrypt` / `PreparedSymmetricArchiveEncrypt` / `PreparedSymmetricDecrypt` 含 `prepare_extract_in_dir`，支持 `_with_control` 进度/取消与单 fd 偏移复位重试）；
+[workflow.rs](../../crates/yacrypt-core/src/workflow.rs) 组合密钥、信任锚、验签、结构化配置（`EncryptOptions` / `DecryptOptions`）、归档加密工作流与两阶段预检句柄（`PreparedPubencDecrypt` 含 `prepare_extract`，支持 `_with_control` 与单 fd 重试）。
 [error.rs](../../crates/yacrypt-core/src/error.rs) 提供结构化 `CryptError` 变体（含 `NotFound`、`AuthenticationFailed`、`PrivateKeyUnlockFailed`、`SignatureFailed`、`InvalidLabel`、`Cancelled`），消除调用方对英文错误文案的子串匹配。
 终端交互由 CLI/TUI 负责，core API 接收数据和路径。
 
@@ -31,7 +32,11 @@
   有签名时校验签名及信任锚；无签名时仅在未要求签名时接受。
 - `inspect_file` 与 `inspect_pubenc_file` 通过 `O_NONBLOCK` 仅打开普通文件，流式只读容器头部与 `aad_len`，
   支持 `SCFv3`（`.pubenc`）、`SGPGv3`（`type=file` `.enc`）与 `SGPGv1`（`type=ed25519|x25519` `.asc.enc` 私钥备份），明确拒绝已下线的 `SCFv1`、`SCFv2`、`SGPGv1 type=file` 与 `SGPGv2`：校验头部与 AAD 一致性（含 `SCFv3` `flags=0x00`/禁用外层签名字段检测）及最小末尾帧下界，不读取密文体亦不验证内容真实性。
-- 伴生 `.decrypt.txt` 默认**不生成**（`write_instructions = false`）；仅当显式开启 `write_instructions = true` 时才追加在密文输出路径后（`<output>.decrypt.txt`），且内容仅含 `file_name()`。
+- 伴生 `.decrypt.txt` 默认**不生成**（`write_instructions = false`）；仅当显式开启 `write_instructions = true` 时才追加在密文输出路径后（`<output>.decrypt.txt`），且内容仅含 `file_name()`（归档模式下同步校验伴生输出路径不落入任何源目录或冲突）。
+- **流式未压缩目录/多路径归档与显式安全解包（零外层协议变动）**：
+  - 单文件输入沿用既有单文件直传通道；单个目录或多路径输入（`inputs.len() > 1`）先规范化剥离尾随 `/` 与 `/.`（防止 `sym_dir/` 绕过 `lstat`）并经 `ArchivePlan::prepare(inputs, skip_special)` 递归扫描（仅调用 `symlink_metadata`，绝不跟随符号链接）：默认 Fail-Closed 拒绝符号链接、FIFO、套接字与设备节点（开启 `skip_special` 时跳过并记录跳过列表），同时拒绝空归档、顶层同名冲突以及输出路径落入任一源目录内；
+  - `TarArchiveReader` 以 O(1) 内存按字典序流式输出未压缩 POSIX.1-2001 PAX/USTAR 字节流（无压缩以消除压缩侧信道与解压炸弹）直馈 `SCFv3`/`SGPGv3` STREAM 加密器（零明文临时 `.tar`）：全部头字段清零（`uid=0`, `gid=0`, `uname=""`, `gname=""`, `mtime=0`, `devmajor=0`, `devminor=0`；目录 `0700`、文件 `0600`），仅当路径 `> 100 B`/非 ASCII 或文件 `> 8 GiB` 时生成仅含 `path`/`size` 的 PAX 扩展头（`typeflag = b'x'`）；目录内普通文件经顶层目录 `(dev, ino)` 核验与逐级 `openat(..., O_NOFOLLOW | O_DIRECTORY)` 穿越后以 `O_NONBLOCK | O_NOFOLLOW` 打开，复核仍为普通文件、`(dev, ino)` 未变、精确字节数与 EOF，遇并发替换或增删立即中止并由 RAII 清理半截密文；
+  - 解密默认绝不自动解压普通 `.tar`；仅在显式调用 `--extract <DIR>` / `prepare_extract*` 时，待 `DecryptSink` 完成全部 STREAM 分块、32B CTX 承诺、EOF 及（`.pubenc`）Ed25519 `verify_strict()` + 信任锚验证后（支持 `<= 128 MiB` 纯内存 `Zeroizing<Vec<u8>>` 与 `> 128 MiB` 可读写 `StagedTempFile` 原句柄复位，零按路径重开 TOCTOU），在 `extract_verified_tar_archive` 中执行两阶段解包：Pass 1 零落盘校验 USTAR/PAX 头、校验和、类型白名单（仅普通文件 `'0'`/`'\0'` 与目录 `'5'`）、严格相对路径（拒绝前导 `/`、`..`、`.`、`\`、盘符、控制符/BiDi/零宽）、硬上限（PAX `<= 64 KiB`、路径 `<= 4096 B`、深度 `<= 64`、条目 `<= 100_000`）、重名/文件目录冲突及目标路径/受保护 `(dev, ino)` 冲突；Pass 2 经 Unix `openat(..., O_NOFOLLOW | O_DIRECTORY)` 逐级创建 `0700` 目录与 `0600` 文件，失败或取消时逆序回滚本轮新建项。
 - 错误密码、算法类型误传、同文件 `(dev, ino)` 冲突、CTX 承诺失败、分块篡改/重排/截断/尾随字节、签名/信任锚失败或用户协作取消（`CryptError::Cancelled`）必须在目标文件可见之前返回错误、保留既有 `--force` 目标完好并彻底清理任何暂存文件（新密钥加密步骤 2 被取消时同步回滚本轮新密钥与别名）。
 
 ## 兼容性与验证

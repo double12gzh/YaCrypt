@@ -291,6 +291,7 @@ impl StagedTempFile {
         let tmp_path = parent.join(format!(".{}_{}", prefix, hex::encode(rnd)));
 
         let f = fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)

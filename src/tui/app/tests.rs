@@ -1953,6 +1953,7 @@ fn tui_ctrl_c_race_after_commit_preserves_one_time_password_modal() {
                     instructions_skipped: true,
                     instructions_error: None,
                 }),
+                archive_summary: None,
             },
         ),
         (
@@ -1963,6 +1964,7 @@ fn tui_ctrl_c_race_after_commit_preserves_one_time_password_modal() {
                 auto_password: Some(Zeroizing::new(
                     "SymEncAutoPass-0123456789abcdef-0123456789abcdef-0123456789abcde".into(),
                 )),
+                archive_summary: None,
             },
         ),
     ];
@@ -2051,6 +2053,7 @@ fn tui_ctrl_c_race_after_commit_preserves_one_time_password_modal() {
     tx.send(BackgroundJobOutcome::EncryptSymmetric {
         result: Ok(dir.join("manual.enc")),
         auto_password: None,
+        archive_summary: None,
     })
     .unwrap();
     app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -2454,6 +2457,230 @@ fn p1_cross_tab_summary_prefill_keyring_shortcuts_and_detail_scroll() {
     let move_key = if app.selected_key_idx == 0 { KeyCode::Down } else { KeyCode::Up };
     app.handle_key_event(KeyEvent::new(move_key, KeyModifiers::NONE));
     assert_eq!(app.keyring_detail_scroll, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn p2_type_password_and_submit(app: &mut TuiApp, pw: &str) {
+    for c in pw.chars() {
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+}
+
+fn p2_select_browser_entry_with_space(
+    app: &mut TuiApp,
+    target: FileBrowserTarget,
+    dir: PathBuf,
+    entry_name: &str,
+) {
+    app.open_file_browser_in_dir(target, dir, false);
+    if let ModalState::FileBrowser { ref entries, ref mut selected_idx, .. } = app.modal {
+        let pos = entries.iter().position(|e| e.name == entry_name).unwrap();
+        *selected_idx = pos;
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+}
+
+fn p2_wait_for_worker_done(app: &mut TuiApp) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.has_active_job() {
+        assert!(Instant::now() < deadline, "async extract worker timed out");
+        app.poll_background_job();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn p2_verify_extract_phase(
+    app: &mut TuiApp,
+    dir: &Path,
+    src_parent: &Path,
+    pw: &str,
+    expected_fp: &str,
+) {
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Decrypt);
+    assert!(!app.dec_extract_archive, "[d] must never auto-enable extract");
+
+    app.dec_focus = 5;
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.dec_focus, 7);
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.dec_extract_archive);
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.dec_focus, 6);
+
+    #[cfg(unix)]
+    {
+        let sym_target = dir.join("sym_extract_target");
+        std::os::unix::fs::symlink(src_parent, &sym_target).unwrap();
+        p2_select_browser_entry_with_space(
+            app,
+            FileBrowserTarget::DecryptOutput,
+            dir.to_path_buf(),
+            "sym_extract_target",
+        );
+        assert!(matches!(app.modal, ModalState::FileBrowser { .. }));
+        assert!(app.modal_error.as_deref().is_some_and(|m| m.contains("symlink")));
+        app.modal = ModalState::None;
+    }
+
+    let extract_dir = dir.join("tui_extracted");
+    app.dec_output_path = extract_dir.to_string_lossy().to_string();
+    app.enable_background_worker();
+    app.dec_focus = 6;
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::DecryptFile, .. }
+    ));
+    p2_type_password_and_submit(app, pw);
+    assert!(app.has_active_job());
+    assert_eq!(
+        app.active_job_view().map(|v| v.kind),
+        Some(BackgroundJobKind::DecryptPubencExtract)
+    );
+    p2_wait_for_worker_done(app);
+
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary { kind: SummaryKind::DecryptPubenc, .. }
+    ));
+    let ext_arch = app.last_archive_summary.clone().expect("extract summary must be set");
+    assert!(ext_arch.is_extract);
+    assert_eq!(ext_arch.file_count, 3);
+    assert_eq!(app.dec_last_verified_fp.as_deref(), Some(expected_fp));
+    assert_eq!(
+        std::fs::read(extract_dir.join("secret_project/doc.txt")).unwrap(),
+        b"hello tui archive"
+    );
+    assert_eq!(std::fs::read(extract_dir.join("secret_project/.env")).unwrap(), b"KEY=VAL");
+    assert!(!extract_dir.join("secret_project/ignored_link").exists());
+}
+
+#[test]
+fn p2_tui_directory_browser_skip_special_encrypt_and_async_extract_workflow() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_p2_tui_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ks = dir.join("ks");
+    let src_parent = dir.join("workspace");
+    let src_dir = src_parent.join("secret_project");
+    std::fs::create_dir_all(src_dir.join("nested")).unwrap();
+    std::fs::write(src_dir.join("doc.txt"), b"hello tui archive").unwrap();
+    std::fs::write(src_dir.join(".env"), b"KEY=VAL").unwrap();
+    std::fs::write(src_dir.join("nested/data.bin"), vec![0x42u8; 80 * 1024]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src_dir.join("doc.txt"), src_dir.join("ignored_link")).unwrap();
+
+    let pw = "Strong-Tui-P2-Pass-2026";
+    let keys = yacrypt_core::keystore::generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+    let mut app = TuiApp::new(ks.clone());
+
+    assert!(!app.enc_skip_special);
+    assert!(!app.dec_extract_archive);
+    assert!(app.is_encrypt_field_na(8), "Skip special must be N/A when input is not a dir");
+
+    app.switch_tab(ActiveTab::Encrypt);
+    p2_select_browser_entry_with_space(
+        &mut app,
+        FileBrowserTarget::EncryptInput,
+        src_parent.clone(),
+        "secret_project",
+    );
+    assert_eq!(app.modal, ModalState::None);
+    assert!(app.enc_input_path.ends_with("secret_project"), "path: {}", app.enc_input_path);
+    assert!(!app.is_encrypt_field_na(8), "Skip special must be active for directory");
+
+    app.enc_focus = 6;
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.enc_focus, 8);
+    app.handle_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.enc_focus, 7);
+
+    // Fail-Closed rejects symlink inside directory before password modal
+    app.enc_sign_file = true;
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.modal, ModalState::None);
+    assert_eq!(app.status_kind, StatusKind::Error);
+    assert!(app.status_msg.contains("--skip-special"), "msg: {}", app.status_msg);
+
+    // Toggle Skip Special (focus 8) and execute signed SCFv3 directory encryption
+    app.enc_focus = 8;
+    app.handle_key_event(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    assert!(app.enc_skip_special);
+    let out_pubenc = dir.join("tui_arch.pubenc");
+    app.enc_output_path = out_pubenc.to_string_lossy().to_string();
+    app.enc_focus = 7;
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::SignAndEncrypt, .. }
+    ));
+    p2_type_password_and_submit(&mut app, pw);
+    assert!(out_pubenc.exists());
+    assert!(matches!(
+        app.modal,
+        ModalState::OperationSummary { kind: SummaryKind::EncryptExistingSigned, .. }
+    ));
+    let enc_arch = app.last_archive_summary.clone().expect("archive summary must be populated");
+    assert!(!enc_arch.is_extract);
+    assert_eq!(enc_arch.file_count, 3);
+    assert_eq!(enc_arch.hidden_file_count, 1);
+    assert_eq!(enc_arch.skipped_special_count, 1);
+
+    p2_verify_extract_phase(&mut app, &dir, &src_parent, pw, &keys.fingerprint);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p2_tui_review_regressions_extract_browser_reset_and_preflight_cache() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_p2_tui_reg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let src_dir = dir.join("proj");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(src_dir.join("a.txt"), b"alpha").unwrap();
+    std::fs::write(src_dir.join("b.txt"), b"beta").unwrap();
+    let reg_file = dir.join("not_a_dir.txt");
+    std::fs::write(&reg_file, b"plain").unwrap();
+
+    let mut app = TuiApp::new(dir.join("ks"));
+
+    // 1. In DecryptOutput extract mode, pressing Enter on a regular file MUST be refused (requires dir via [Space])
+    app.dec_extract_archive = true;
+    app.open_file_browser_in_dir(FileBrowserTarget::DecryptOutput, dir.clone(), false);
+    if let ModalState::FileBrowser { ref entries, ref mut selected_idx, .. } = app.modal {
+        let pos = entries.iter().position(|e| e.name == "not_a_dir.txt").unwrap();
+        *selected_idx = pos;
+    }
+    app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.modal, ModalState::FileBrowser { .. }));
+    assert!(app.modal_error.as_deref().is_some_and(|m| m.contains("requires a directory")));
+
+    // 2. Pressing [d] from Encrypt OperationSummary MUST reset a previously enabled `dec_extract_archive` to false
+    app.modal = ModalState::OperationSummary {
+        kind: SummaryKind::EncryptSymmetric,
+        output_path: dir.join("single_file.enc"),
+        key_fingerprint: None,
+        verified_signer_fp: None,
+        companion_instr: CompanionInstrStatus::None,
+    };
+    app.handle_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert_eq!(app.active_tab, ActiveTab::Decrypt);
+    assert!(
+        !app.dec_extract_archive,
+        "[d] from Encrypt summary must reset stale dec_extract_archive to false"
+    );
+
+    // 3. Switching tab out of enc_editing refreshes enc_dir_preflight cache (cached O(1) read)
+    app.switch_tab(ActiveTab::Encrypt);
+    app.enc_editing = true;
+    app.enc_focus = 0;
+    app.enc_input_path = src_dir.to_string_lossy().to_string();
+    app.switch_tab(ActiveTab::Decrypt);
+    let cached = app.cached_encrypt_dir_preflight().expect("preflight cache must be populated");
+    assert_eq!(cached.unwrap().file_count, 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -84,6 +84,7 @@ fn preflight_rejects_swapped_key_backup_types_and_fish_marks_required_values() {
             input: &pubenc,
             private_key: Some(keys.enc_path.to_str().unwrap()),
             output: None,
+            extract: None,
             signer: None,
             passphrase_fd: None,
             require_signature: true,
@@ -540,4 +541,78 @@ fn cli_p1_passphrase_fd_reader_and_json_formatters() {
     assert!(insp_json.contains("\"local_label\": \"work\""), "insp_json:\n{}", insp_json);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_p2_clap_multi_input_skip_special_extract_and_progress_bar() {
+    use super::args::Commands;
+    use super::progress::format_progress_line;
+    use std::time::Duration;
+    use yacrypt_core::progress::{ProgressStage, ProgressUpdate};
+
+    // 1. Multi-input & --skip-special parsing across modes
+    let parsed_multi = Cli::try_parse_from([
+        "yacrypt",
+        "encrypt",
+        "dir1",
+        "file2.txt",
+        "--skip-special",
+        "-c",
+        "--auto-password",
+    ])
+    .unwrap();
+    match parsed_multi.command {
+        Some(Commands::Encrypt { input, skip_special, symmetric, auto_password, .. }) => {
+            assert_eq!(input.len(), 2);
+            assert!(skip_special);
+            assert!(symmetric);
+            assert!(auto_password);
+        }
+        _ => panic!("expected Encrypt command"),
+    }
+
+    // 2. Existing --key / --sign-key syntax remains compatible with variadic input
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "a.txt", "b.txt", "--key", "alice"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "--key", "alice", "a.txt", "b.txt"]).is_ok());
+    assert!(Cli::try_parse_from(["yacrypt", "encrypt", "a.txt", "--key"]).is_ok());
+
+    // 3. Decrypt --extract / -x parses and conflicts with -o / --output
+    assert!(Cli::try_parse_from(["yacrypt", "decrypt", "arch.pubenc", "-x", "./out_dir"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["yacrypt", "decrypt", "arch.enc", "--extract", "./out_dir"]).is_ok()
+    );
+    assert!(Cli::try_parse_from([
+        "yacrypt",
+        "decrypt",
+        "arch.enc",
+        "-x",
+        "./out_dir",
+        "-o",
+        "plain.tar"
+    ])
+    .is_err());
+
+    // 4. Progress bar formats ProgressStage::Extracting within 80 cols
+    let ext_line = format_progress_line(
+        ProgressUpdate {
+            stage: ProgressStage::Extracting,
+            processed_bytes: 512 * 1024,
+            total_bytes: 1024 * 1024,
+        },
+        Duration::from_secs(1),
+    );
+    assert!(ext_line.contains("Extracting") && ext_line.contains("50%"), "ext_line: {}", ext_line);
+    assert!(ratatui::text::Line::from(ext_line.as_str()).width() <= 80);
+
+    // 5. All 4 shell completions include --skip-special and --extract
+    for sh in [
+        CompletionShell::Bash,
+        CompletionShell::Zsh,
+        CompletionShell::Fish,
+        CompletionShell::PowerShell,
+    ] {
+        let script = render_completions_script(sh);
+        assert!(script.contains("skip-special"), "shell {:?} missing skip-special", sh);
+        assert!(script.contains("extract"), "shell {:?} missing extract", sh);
+    }
 }

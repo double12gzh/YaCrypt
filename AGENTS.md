@@ -41,6 +41,7 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
         ├── src/keystore/   — 密钥对生成、私钥备份与两阶段改密、只读完好性自检、别名索引、自签名公钥包与密钥环扫描（mod/labels/ops/bundle/verify/tests）
         ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, Padmé 长度对齐, SGPGv1 私钥备份打包/零拷贝解包)
         ├── src/stream.rs   — SCFv3 / SGPGv3 STREAM 64 KiB 分块 AEAD + 32B CTX (CMT-4) 密钥承诺 + 128 MiB RAM/隐藏暂存文件双模先验后显引擎
+        ├── src/archive.rs  — 零明文临时文件流式未压缩 POSIX PAX/USTAR 目录/多路径归档器 (`ArchivePlan` / `TarArchiveReader`) 与两阶段先验后显安全解包引擎 (`extract_verified_tar_archive`)
         ├── src/pubkey.rs   — BIP-350 Bech32m 自描述公钥编解码 (`ycxpub1...` / `ycedpub1...`) 与遗留 Base64 `.asc` 只读兼容层
         ├── src/secret.rs   — 页隔离按对象内存锁页原语 (LockedBytes / LockedArray<N>: mmap + mlock + Linux MADV_DONTDUMP + Drop zeroize)
         ├── src/password.rs — 拒绝采样高熵随机口令生成
@@ -105,8 +106,8 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
 | `key-export` (别名 `export-key`) | `cli::cmd_key_export` | 导出附带 Ed25519 自签名绑定的 Ed25519 + X25519 合并公钥包（支持 `-o -` 输出至 stdout 及 `--passphrase-fd`） |
 | `key-import` (别名 `import-key`) | `cli::cmd_key_import` | 验证自签名与 L-1 低阶点并导入对端合并公钥包（可选 `--label`） |
 | `change-key-password` | `cli::cmd_change_key_password` | 先验证当前旧口令（支持 TTY 最多 3 次重试），再同步轮换本地 Ed25519 + X25519 加密私钥备份的口令（支持 `--passphrase-fd` / `--new-passphrase-fd`） |
-| `encrypt` | `cli::cmd_encrypt_workflow` | 加密流程：裸命令在交互 TTY 已有密钥时提示复用/新建/对称（`--new-key` / 非 TTY / `--passphrase-fd` 保持确定性）；`--key` 复用公钥/内联 `ycxpub1...`/别名；`-c / --symmetric` 纯口令对称加密（支持 `--auto-password`、`--passphrase-fd` 与交互一键生成强口令，`SGPGv3`） |
-| `decrypt` | `cli::cmd_decrypt_workflow` | 解密流程：支持 `.pubenc`（`SCFv3`，默认强制验签 + `128 MiB` 双模先验后显，支持内联 `ycedpub1...`/别名/指纹选钥，可选 `--allow-unsigned`）与 `.enc`（自动识别 `SGPGv3` `type=file` 或 `-c` 纯口令解密），支持 `--passphrase-fd`，交互 TTY 口令错误支持最多 3 次重试，无扩展名落盘产物附轻量魔数类型提示 |
+| `encrypt` | `cli::cmd_encrypt_workflow` | 加密流程：支持单文件、目录或多路径输入（目录/多路径自动走无明文临时文件的流式 PAX/USTAR 归档通道，默认 Fail-Closed 拒绝符号链接/特殊文件，可选 `--skip-special`）；裸命令在交互 TTY 已有密钥时提示复用/新建/对称（`--new-key` / 非 TTY / `--passphrase-fd` 保持确定性）；`--key` 复用公钥/内联 `ycxpub1...`/别名；`-c / --symmetric` 纯口令对称加密（支持 `--auto-password`、`--passphrase-fd` 与交互一键生成强口令，`SGPGv3`） |
+| `decrypt` | `cli::cmd_decrypt_workflow` | 解密流程：支持 `.pubenc`（`SCFv3`，默认强制验签 + `128 MiB` 双模先验后显，支持内联 `ycedpub1...`/别名/指纹选钥，可选 `--allow-unsigned`）与 `.enc`（自动识别 `SGPGv3` `type=file` 或 `-c` 纯口令解密）；支持 `--extract <DIR>` / `-x <DIR>`（与 `-o` 互斥）两阶段先验后显直解归档（无明文 `.tar` 暂存）；支持 `--passphrase-fd`，交互 TTY 口令错误支持最多 3 次重试，无扩展名落盘产物附轻量魔数类型提示 |
 | `gen-keypair` | `cli::cmd_generate_protected_key` | 生成受口令保护的 Ed25519 + X25519 密钥对（可选 `--label` 与 `--passphrase-fd`） |
 | `gen-password` | `cli::cmd_generate_strong_password` | 基于拒绝采样生成无模偏差的高强度随机口令 |
 | `encrypt-file-with-key` | `cli::cmd_encrypt_file_with_key_cli` | `[compat/advanced]` `encrypt --key` 兼容别名：使用已有 X25519 公钥/内联 `ycxpub1...`/别名直接流式加密文件（`SCFv3`，可选 `--sign-key` 与 `--passphrase-fd`） |

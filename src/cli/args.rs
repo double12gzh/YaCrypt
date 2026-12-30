@@ -20,8 +20,9 @@ pub enum CompletionShell {
     after_help = "Examples:\n  \
   yacrypt                                                  Launch interactive 4-in-1 TUI workbench\n  \
   yacrypt encrypt report.pdf --key alice --sign-key mykey  Hybrid encrypt & sign (.pubenc)\n  \
-  yacrypt encrypt archive.tar -c --auto-password           Symmetric password encrypt (.enc)\n  \
+  yacrypt encrypt ./project_dir -c --auto-password         Stream-encrypt directory as PAX tar (.enc)\n  \
   yacrypt decrypt <file>.pubenc -p mykey --signer alice    Decrypt & verify signature\n  \
+  yacrypt decrypt <file>.enc --extract ./restored_dir      Verify & safely extract archive (-x)\n  \
   yacrypt decrypt <file>.enc --passphrase-fd 3             Non-interactive decrypt via FD\n  \
   yacrypt inspect <file>.pubenc --json                     Inspect header metadata as JSON\n  \
   yacrypt key-list --json                                  List local keyring metadata as JSON"
@@ -174,10 +175,11 @@ pub enum Commands {
         #[arg(short, long)]
         force: bool,
     },
-    /// Encrypt file: generate keypair (or reuse existing via --key, or use password-only via --symmetric)
+    /// Encrypt file(s) or directory(ies): generate keypair, reuse --key, or password-only --symmetric
     Encrypt {
-        /// Input file to encrypt
-        input: PathBuf,
+        /// Input file(s) or directory(ies) to encrypt (directories or multiple paths stream as uncompressed PAX/USTAR tar with zero temp .tar)
+        #[arg(required = true, num_args = 1..)]
+        input: Vec<PathBuf>,
         /// Output encrypted file (default: anonymous <random>.pubenc, or <random>.enc with --symmetric)
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -202,6 +204,9 @@ pub enum Commands {
         /// Read passphrase non-interactively from the given open file descriptor (for -c, --sign-key, or new-key backup)
         #[arg(long, value_name = "FD")]
         passphrase_fd: Option<u32>,
+        /// Skip special files (symlinks, FIFOs, sockets, device nodes) instead of failing when archiving directories/multiple paths
+        #[arg(long)]
+        skip_special: bool,
         /// Write the companion <output>.decrypt.txt instructions file (disabled by default for privacy)
         #[arg(long, conflicts_with = "symmetric")]
         instructions: bool,
@@ -220,8 +225,11 @@ pub enum Commands {
         #[arg(short, long, conflicts_with = "symmetric")]
         private_key: Option<String>,
         /// Output decrypted file (default: input without .pubenc / .enc extension)
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "extract")]
         output: Option<PathBuf>,
+        /// Verify and safely extract decrypted PAX/USTAR tar archive directly into DIR (zero intermediate .tar; conflicts with -o/--output)
+        #[arg(short = 'x', long, value_name = "DIR", conflicts_with = "output")]
+        extract: Option<PathBuf>,
         /// Expected signer Ed25519 inline Bech32m (`ycedpub1...`), full 64-char hex fingerprint, local label, or public_<FP>.asc path
         #[arg(short, long, conflicts_with = "allow_unsigned")]
         signer: Option<String>,

@@ -330,10 +330,12 @@ impl TuiApp {
                 _ => None,
             };
             if let Some(enc_out) = prefill_path {
-                // 仅预填密文路径并触发免密头透视，绝不预填口令、绝不改动解密私钥或信任锚设置
+                // 仅预填密文路径并触发免密头透视，绝不预填口令、绝不改动解密私钥或信任锚设置，并重置解包开关保持显式勾选
                 self.modal_error = None;
                 self.modal = ModalState::None;
                 self.last_decrypted_file_hint = None;
+                self.last_archive_summary = None;
+                self.dec_extract_archive = false;
                 self.dec_input_path = enc_out.to_string_lossy().to_string();
                 self.dec_output_path.clear();
                 self.update_decrypt_inspection();
@@ -357,6 +359,7 @@ impl TuiApp {
         {
             self.modal_error = None;
             self.last_decrypted_file_hint = None;
+            self.last_archive_summary = None;
             self.modal = ModalState::None;
         }
     }

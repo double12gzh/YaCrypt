@@ -5,6 +5,7 @@ compile_error!(
     "YaCrypt requires a Unix platform (Linux or macOS) for strict 0600/0700 file permissions, O_NOFOLLOW/O_NONBLOCK, and RLIMIT_CORE security invariants."
 );
 
+pub mod archive;
 pub mod constants;
 pub mod crypto;
 pub mod error;

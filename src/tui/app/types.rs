@@ -71,6 +71,16 @@ pub struct FileBrowserEntry {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveSummaryInfo {
+    pub file_count: usize,
+    pub dir_count: usize,
+    pub hidden_file_count: usize,
+    pub total_bytes: u64,
+    pub skipped_special_count: usize,
+    pub is_extract: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummaryKind {
     EncryptNewKeypair,

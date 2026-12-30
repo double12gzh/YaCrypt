@@ -3524,21 +3524,21 @@ fn cli_p1_json_outputs_directory_hint_and_post_decrypt_file_type_detection() {
     let empty_json = String::from_utf8_lossy(&empty_kl.stdout);
     assert!(empty_json.contains("\"count\": 0") && empty_json.contains("\"keys\": []"));
 
-    // 2. Directory input to encrypt gives friendly single-file + tar hint while keeping "non-regular file"
-    let dir_enc = Command::new(bin)
+    // 2. Single-file-only commands (e.g. `decrypt <dir>`) give friendly single-file + tar hint while keeping "non-regular file"
+    let dir_dec = Command::new(bin)
         .current_dir(&work)
         .env("HOME", &home)
         .env_remove("YACRYPT_KEYSTORE")
-        .args(["encrypt", subdir.to_str().unwrap(), "-c"])
+        .args(["decrypt", subdir.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(!dir_enc.status.success());
-    let dir_err = String::from_utf8_lossy(&dir_enc.stderr);
+    assert!(!dir_dec.status.success());
+    let dir_err = String::from_utf8_lossy(&dir_dec.stderr);
     assert!(
         dir_err.contains("non-regular file")
             && dir_err.contains("directory")
             && dir_err.contains("tar -cf"),
-        "expected friendly directory tar hint, got:\n{}",
+        "expected friendly directory tar hint on single-file command, got:\n{}",
         dir_err
     );
 
@@ -3729,4 +3729,632 @@ fn cli_p1_json_outputs_directory_hint_and_post_decrypt_file_type_detection() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn p2_setup_sample_dir(proj: &Path) -> Vec<u8> {
+    let long_sub = proj.join("a".repeat(70));
+    fs::create_dir_all(&long_sub).unwrap();
+    fs::create_dir_all(proj.join("empty_folder")).unwrap();
+    fs::write(proj.join("hello.txt"), b"hello world").unwrap();
+    fs::write(proj.join(".secret_env"), b"TOKEN=abc").unwrap();
+    let long_file = long_sub.join(format!("{}_报表.bin", "b".repeat(50)));
+    let payload: Vec<u8> = (0..90_000).map(|i| ((i * 13) % 251) as u8).collect();
+    fs::write(&long_file, &payload).unwrap();
+
+    std::os::unix::fs::symlink(proj.join("hello.txt"), proj.join("evil_link")).unwrap();
+    let fifo = proj.join("trap.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    payload
+}
+
+#[cfg(unix)]
+fn p2_verify_pubenc_dir_roundtrip(
+    bin: &str,
+    dir: &Path,
+    work: &Path,
+    home: &Path,
+    ks: &Path,
+    proj: &Path,
+    pw: &str,
+    payload: &[u8],
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let enc_dir = run_cli_with_fd3(
+        bin,
+        work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            proj.to_str().unwrap(),
+            "--skip-special",
+            "--key",
+            "alice",
+            "--sign-key",
+            "alice",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(enc_dir.status.success(), "stderr: {}", String::from_utf8_lossy(&enc_dir.stderr));
+    let enc_stdout = String::from_utf8_lossy(&enc_dir.stdout);
+    let enc_stderr = String::from_utf8_lossy(&enc_dir.stderr);
+    assert!(enc_stdout.contains("3 file(s) (1 hidden), 3 dir(s)"), "stdout:\n{}", enc_stdout);
+    assert!(enc_stderr.contains("Skipped 2 special file(s)"), "stderr:\n{}", enc_stderr);
+
+    let pubencs: Vec<PathBuf> = fs::read_dir(work)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("pubenc"))
+        .collect();
+    assert_eq!(pubencs.len(), 1);
+    let arch_pubenc = &pubencs[0];
+    assert_eq!(arch_pubenc.file_stem().unwrap().to_str().unwrap().len(), 16);
+    assert!(!fs::read_dir(work)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| { e.path().extension().and_then(|s| s.to_str()) == Some("tar") }));
+
+    // Decrypt WITHOUT --extract does NOT auto-extract; outputs tar bytes + hints TAR archive
+    let dec_no_extract = run_cli_with_fd3(
+        bin,
+        work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            arch_pubenc.to_str().unwrap(),
+            "-p",
+            "alice",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(dec_no_extract.status.success());
+    let dec_no_ext_stdout = String::from_utf8_lossy(&dec_no_extract.stdout);
+    assert!(
+        dec_no_ext_stdout.contains("TAR archive (.tar)"),
+        "expected TAR type hint without auto-extract:\n{}",
+        dec_no_ext_stdout
+    );
+    assert!(arch_pubenc.with_extension("").is_file());
+
+    // Decrypt WITH --extract (-x) verifies signature first and extracts with strict 0700/0600 perms
+    let extract_dir = dir.join("restored_pubenc");
+    let dec_ext = run_cli_with_fd3(
+        bin,
+        work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            arch_pubenc.to_str().unwrap(),
+            "-p",
+            "alice",
+            "--extract",
+            extract_dir.to_str().unwrap(),
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(dec_ext.status.success(), "stderr: {}", String::from_utf8_lossy(&dec_ext.stderr));
+    assert!(String::from_utf8_lossy(&dec_ext.stdout).contains("3 file(s), 3 dir(s)"));
+    assert_eq!(fs::metadata(&extract_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(extract_dir.join("project_资料/hello.txt")).unwrap().permissions().mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(extract_dir.join("project_资料/hello.txt")).unwrap(), b"hello world");
+    assert_eq!(fs::read(extract_dir.join("project_资料/.secret_env")).unwrap(), b"TOKEN=abc");
+    assert_eq!(
+        fs::read(
+            extract_dir
+                .join("project_资料")
+                .join("a".repeat(70))
+                .join(format!("{}_报表.bin", "b".repeat(50)))
+        )
+        .unwrap(),
+        payload
+    );
+    assert!(extract_dir.join("project_资料/empty_folder").is_dir());
+    assert!(!extract_dir.join("project_资料/evil_link").exists());
+    assert!(!extract_dir.join("project_资料/trap.fifo").exists());
+}
+
+#[cfg(unix)]
+fn p2_verify_multifile_sym_and_guards(bin: &str, dir: &Path, home: &Path, ks: &Path, pw: &str) {
+    let multi_work = dir.join("multi_work");
+    let extra_dir = dir.join("extra_sub");
+    fs::create_dir_all(&multi_work).unwrap();
+    fs::create_dir_all(&extra_dir).unwrap();
+    let standalone = dir.join("notes.txt");
+    fs::write(&standalone, b"standalone note").unwrap();
+    fs::write(extra_dir.join("inner.txt"), b"inner content").unwrap();
+
+    let multi_enc = run_cli_with_fd3(
+        bin,
+        &multi_work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            standalone.to_str().unwrap(),
+            extra_dir.to_str().unwrap(),
+            "-c",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(multi_enc.status.success(), "stderr: {}", String::from_utf8_lossy(&multi_enc.stderr));
+    let sym_encs: Vec<PathBuf> = fs::read_dir(&multi_work)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("enc"))
+        .collect();
+    assert_eq!(sym_encs.len(), 1, "multi-input default output must land in CWD");
+
+    let multi_ext_dir = dir.join("multi_restored");
+    let multi_dec = run_cli_with_fd3(
+        bin,
+        &multi_work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            sym_encs[0].to_str().unwrap(),
+            "-x",
+            multi_ext_dir.to_str().unwrap(),
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(multi_dec.status.success(), "stderr: {}", String::from_utf8_lossy(&multi_dec.stderr));
+    assert_eq!(fs::read(multi_ext_dir.join("notes.txt")).unwrap(), b"standalone note");
+    assert_eq!(fs::read(multi_ext_dir.join("extra_sub/inner.txt")).unwrap(), b"inner content");
+
+    // Extracting a non-tar encrypted file fails cleanly in Pass 1 without creating extract_dir
+    let plain_enc = dir.join("plain_not_tar.enc");
+    let enc_single = run_cli_with_fd3(
+        bin,
+        &multi_work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            standalone.to_str().unwrap(),
+            "-c",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            plain_enc.to_str().unwrap(),
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(enc_single.status.success());
+    let bad_ext_dir = dir.join("must_not_be_created");
+    let dec_non_tar = run_cli_with_fd3(
+        bin,
+        &multi_work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            plain_enc.to_str().unwrap(),
+            "-x",
+            bad_ext_dir.to_str().unwrap(),
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(!dec_non_tar.status.success());
+    assert!(!bad_ext_dir.exists(), "Pass 1 failure must not create extract_dir");
+
+    // Symlink target dir rejected before password prompt
+    let sym_out_dir = dir.join("sym_target");
+    std::os::unix::fs::symlink(&multi_ext_dir, &sym_out_dir).unwrap();
+    let dec_sym_dir = Command::new(bin)
+        .current_dir(&multi_work)
+        .env("HOME", home)
+        .env_remove("YACRYPT_KEYSTORE")
+        .args([
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            sym_encs[0].to_str().unwrap(),
+            "-x",
+            sym_out_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!dec_sym_dir.status.success());
+    assert!(String::from_utf8_lossy(&dec_sym_dir.stderr).contains("symlink"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_p2_streaming_directory_multifile_archive_and_safe_extract_e2e() {
+    let dir = p1_temp_dir("p2_archive_e2e");
+    let home = dir.join("home");
+    let ks = dir.join("keystore");
+    let work = dir.join("work");
+    let proj = work.join("project_资料");
+    fs::create_dir_all(&home).unwrap();
+    let payload = p2_setup_sample_dir(&proj);
+
+    let bin = env!("CARGO_BIN_EXE_yacrypt");
+    let pw = "Strong-P2-Archive-Pass-2026";
+
+    let gen = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "gen-keypair",
+            "--label",
+            "alice",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(gen.status.success(), "gen stderr: {}", String::from_utf8_lossy(&gen.stderr));
+
+    // 1. Fail-Closed rejects special files by default with zero ciphertext created
+    let fail_special = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            proj.to_str().unwrap(),
+            "--key",
+            "alice",
+            "--sign-key",
+            "alice",
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(!fail_special.status.success());
+    assert!(String::from_utf8_lossy(&fail_special.stderr).contains("--skip-special"));
+
+    // 2. Output inside input directory is rejected before encryption
+    let fail_inside = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            proj.to_str().unwrap(),
+            "--skip-special",
+            "-c",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            proj.join("inside.enc").to_str().unwrap(),
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(!fail_inside.status.success());
+    assert!(String::from_utf8_lossy(&fail_inside.stderr).contains("inside input directory"));
+
+    // 3-5. Pubenc directory roundtrip, no-auto-extract check, and strict -x extraction
+    p2_verify_pubenc_dir_roundtrip(bin, &dir, &work, &home, &ks, &proj, pw, &payload);
+
+    // 6-8. Multi-input symmetric archive, non-tar Pass 1 failure, and symlink target rejection
+    p2_verify_multifile_sym_and_guards(bin, &dir, &home, &ks, pw);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_p2_review_regressions_trailing_slash_dot_dir_and_sigint_extract_rollback() {
+    let dir = p1_temp_dir("p2_review_reg");
+    let home = dir.join("home");
+    let ks = dir.join("keystore");
+    let work = dir.join("work");
+    let victim = dir.join("victim_dir");
+    let ext_victim = dir.join("ext_victim");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&victim).unwrap();
+    fs::create_dir_all(&ext_victim).unwrap();
+    fs::write(victim.join("secret.txt"), b"OUTSIDE_VICTIM").unwrap();
+
+    let sym_in = dir.join("sym_in");
+    let sym_ext = dir.join("sym_ext");
+    std::os::unix::fs::symlink(&victim, &sym_in).unwrap();
+    std::os::unix::fs::symlink(&ext_victim, &sym_ext).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_yacrypt");
+    let pw = "Strong-P2-Review-Pass-2026";
+
+    // 1. Trailing '/' and '/.' on symlink input dir MUST fail-closed (no symlink follow)
+    for suffix in ["/", "/."] {
+        let arg = format!("{}{}", sym_in.display(), suffix);
+        let out_try = dir.join("must_not_encrypt.enc");
+        let res = run_cli_with_fd3(
+            bin,
+            &work,
+            &home,
+            &[
+                "--keystore-dir",
+                ks.to_str().unwrap(),
+                "encrypt",
+                &arg,
+                "-c",
+                "--passphrase-fd",
+                "3",
+                "-o",
+                out_try.to_str().unwrap(),
+            ],
+            format!("{pw}\n").as_bytes(),
+        );
+        assert!(!res.status.success(), "encrypt '{}' must fail-closed on symlink", arg);
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("symlink"),
+            "stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(!out_try.exists());
+    }
+
+    // 2. `yacrypt encrypt .` without `-o` fails cleanly (inside input dir); with `-o ../dot.enc` round-trips
+    let dot_src = dir.join("dot_src");
+    fs::create_dir_all(dot_src.join("nested")).unwrap();
+    fs::write(dot_src.join("root_file.txt"), b"from dot").unwrap();
+    fs::write(dot_src.join("nested/child.txt"), b"nested child").unwrap();
+    let dot_no_out = run_cli_with_fd3(
+        bin,
+        &dot_src,
+        &home,
+        &["--keystore-dir", ks.to_str().unwrap(), "encrypt", ".", "-c", "--passphrase-fd", "3"],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(!dot_no_out.status.success());
+    assert!(String::from_utf8_lossy(&dot_no_out.stderr).contains("inside input directory"));
+
+    let dot_enc = dir.join("dot_arch.enc");
+    let dot_ok = run_cli_with_fd3(
+        bin,
+        &dot_src,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            ".",
+            "-c",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            "../dot_arch.enc",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(dot_ok.status.success(), "dot stderr: {}", String::from_utf8_lossy(&dot_ok.stderr));
+    assert!(dot_enc.exists());
+
+    // 3. `decrypt -x sym_ext/` and `-x sym_ext/.` MUST refuse symlink target with zero writes
+    for suffix in ["/", "/."] {
+        let target = format!("{}{}", sym_ext.display(), suffix);
+        let res = run_cli_with_fd3(
+            bin,
+            &work,
+            &home,
+            &[
+                "--keystore-dir",
+                ks.to_str().unwrap(),
+                "decrypt",
+                dot_enc.to_str().unwrap(),
+                "-x",
+                &target,
+                "--passphrase-fd",
+                "3",
+            ],
+            format!("{pw}\n").as_bytes(),
+        );
+        assert!(!res.status.success(), "decrypt -x '{}' must reject symlink", target);
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("symlink"),
+            "stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    assert!(fs::read_dir(&ext_victim).unwrap().next().is_none());
+
+    // Valid extract of `dot_arch.enc` restores direct children at top level
+    let dot_out = dir.join("dot_restored");
+    let dot_dec = run_cli_with_fd3(
+        bin,
+        &work,
+        &home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "decrypt",
+            dot_enc.to_str().unwrap(),
+            "-x",
+            dot_out.to_str().unwrap(),
+            "--passphrase-fd",
+            "3",
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(dot_dec.status.success(), "stderr: {}", String::from_utf8_lossy(&dot_dec.stderr));
+    assert_eq!(fs::read(dot_out.join("root_file.txt")).unwrap(), b"from dot");
+    assert_eq!(fs::read(dot_out.join("nested/child.txt")).unwrap(), b"nested child");
+
+    // 4. Real SIGINT during `decrypt -x` via PTY exits 130 with zero partial extracted dir or `.yacrypt_` temp files
+    p2_verify_cli_sigint_extract_rollback(bin, &dir, &work, &home, &ks, pw);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn p2_verify_cli_sigint_extract_rollback(
+    bin: &str,
+    dir: &Path,
+    work: &Path,
+    home: &Path,
+    ks: &Path,
+    pw: &str,
+) {
+    let sigint_src = dir.join("sigint_src");
+    fs::create_dir_all(&sigint_src).unwrap();
+    fs::write(sigint_src.join("big.bin"), vec![0x5Au8; 6 * 1024 * 1024]).unwrap();
+    let sigint_enc = dir.join("sigint_arch.enc");
+    let enc_big = run_cli_with_fd3(
+        bin,
+        work,
+        home,
+        &[
+            "--keystore-dir",
+            ks.to_str().unwrap(),
+            "encrypt",
+            sigint_src.to_str().unwrap(),
+            "-c",
+            "--passphrase-fd",
+            "3",
+            "-o",
+            sigint_enc.to_str().unwrap(),
+        ],
+        format!("{pw}\n").as_bytes(),
+    );
+    assert!(enc_big.status.success());
+
+    let sigint_ext_dir = dir.join("sigint_ext_must_rollback");
+    {
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        unsafe { libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let hold_fd = unsafe { libc::dup(slave_fd) };
+        unsafe { libc::fcntl(hold_fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let _hold = unsafe { fs::File::from_raw_fd(hold_fd) };
+        let s_in = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_out = unsafe { fs::File::from_raw_fd(libc::dup(slave_fd)) };
+        let s_err = unsafe { fs::File::from_raw_fd(slave_fd) };
+
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(dir)
+            .env("HOME", home)
+            .env_remove("YACRYPT_KEYSTORE")
+            .args([
+                "--keystore-dir",
+                ks.to_str().unwrap(),
+                "decrypt",
+                sigint_enc.to_str().unwrap(),
+                "-x",
+                sigint_ext_dir.to_str().unwrap(),
+            ])
+            .stdin(s_in)
+            .stdout(s_out)
+            .stderr(s_err);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+
+        let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+        unsafe {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        let mut tr = String::new();
+        let mut sent_pw = false;
+        let mut sent_sigint = false;
+        let mut buf = [0u8; 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "SIGINT extract timed out:\n{}", tr);
+            match master.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    tr.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if !sent_pw && tr.contains("Enter decryption password") {
+                        if wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline) {
+                            let _ = master.write_all(format!("{pw}\n").as_bytes());
+                            let _ = master.flush();
+                        }
+                        sent_pw = true;
+                    }
+                    if sent_pw
+                        && !sent_sigint
+                        && (tr.contains("⏳ Deriving key")
+                            || tr.contains("⏳ Decrypting [")
+                            || tr.contains("⏳ Extracting ["))
+                    {
+                        unsafe {
+                            libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+                        }
+                        sent_sigint = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        let status = child.wait().unwrap();
+        assert!(sent_sigint, "extract progress bar did not appear:\n{}", tr);
+        assert_eq!(status.signal(), None);
+        assert_eq!(status.code(), Some(130), "decrypt -x SIGINT exit code:\n{}", tr);
+    }
+    assert!(!sigint_ext_dir.exists(), "SIGINT during decrypt -x must leave no partial extract dir");
+    assert!(fs::read_dir(dir).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".yacrypt_")));
 }

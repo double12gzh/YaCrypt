@@ -2,7 +2,7 @@
 
 use crate::tui::app::{CompanionInstrStatus, SummaryKind, TuiApp};
 use crate::tui::i18n::UiLang;
-use crate::tui::ui::centered_rect_min;
+use crate::tui::ui::{centered_rect_min, format_bytes};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -244,6 +244,61 @@ pub(super) fn render_operation_summary_modal(
 
     if let Some(sig_line) = summary_signature_line(kind, verified_signer_fp, app.lang) {
         lines.push(sig_line);
+    }
+
+    if let Some(ref arch) = app.last_archive_summary {
+        let arch_line = if arch.is_extract {
+            match app.lang {
+                UiLang::En => format!(
+                    "  Extracted Archive:  📦 {} file(s), {} dir(s), {} (strict 0700/0600, zero temp .tar)",
+                    arch.file_count,
+                    arch.dir_count,
+                    format_bytes(arch.total_bytes),
+                ),
+                UiLang::Zh => format!(
+                    "  安全解包统计：      📦 {} 文件, {} 目录, {}（严格 0700/0600，零中间 .tar）",
+                    arch.file_count,
+                    arch.dir_count,
+                    format_bytes(arch.total_bytes),
+                ),
+            }
+        } else {
+            let hidden_part = if arch.hidden_file_count > 0 {
+                match app.lang {
+                    UiLang::En => format!(" ({} hidden)", arch.hidden_file_count),
+                    UiLang::Zh => format!("（含 {} 隐藏）", arch.hidden_file_count),
+                }
+            } else {
+                String::new()
+            };
+            let skip_part = if arch.skipped_special_count > 0 {
+                match app.lang {
+                    UiLang::En => format!(", {} special skipped", arch.skipped_special_count),
+                    UiLang::Zh => format!("，跳过 {} 特殊文件", arch.skipped_special_count),
+                }
+            } else {
+                String::new()
+            };
+            match app.lang {
+                UiLang::En => format!(
+                    "  Archived Stream:    📦 {} file(s){}, {} dir(s), {}{} (PAX/USTAR)",
+                    arch.file_count,
+                    hidden_part,
+                    arch.dir_count,
+                    format_bytes(arch.total_bytes),
+                    skip_part,
+                ),
+                UiLang::Zh => format!(
+                    "  流式归档统计：      📦 {} 文件{}, {} 目录, {}{}（PAX/USTAR）",
+                    arch.file_count,
+                    hidden_part,
+                    arch.dir_count,
+                    format_bytes(arch.total_bytes),
+                    skip_part,
+                ),
+            }
+        };
+        lines.push(Line::from(Span::styled(arch_line, Style::default().fg(Color::Cyan))));
     }
 
     if matches!(kind, SummaryKind::DecryptPubenc | SummaryKind::DecryptSymmetric) {

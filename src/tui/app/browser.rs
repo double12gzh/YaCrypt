@@ -66,10 +66,14 @@ impl TuiApp {
         let canon_dir = dir.canonicalize().unwrap_or(dir);
         let read_err = std::fs::read_dir(&canon_dir).err();
         let entries = Self::load_directory_entries(&canon_dir, show_hidden);
+        let was_enc_editing = self.enc_editing;
         self.enc_editing = false;
         self.dec_editing = false;
         self.text_cursor_from_end = 0;
         self.reset_browser_filter();
+        if was_enc_editing {
+            self.refresh_encrypt_preflight();
+        }
         if let Some(e) = read_err {
             let warn = match self.lang {
                 UiLang::En => {
@@ -287,7 +291,12 @@ impl TuiApp {
             if completed != current {
                 self.text_cursor_from_end = 0;
                 match target {
-                    FileBrowserTarget::EncryptInput => self.enc_input_path = completed,
+                    FileBrowserTarget::EncryptInput => {
+                        self.enc_input_path = completed;
+                        if !self.enc_editing {
+                            self.refresh_encrypt_preflight();
+                        }
+                    }
                     FileBrowserTarget::EncryptOutput => self.enc_output_path = completed,
                     FileBrowserTarget::EncryptExternalPubKey => {
                         self.enc_external_pub_path = completed

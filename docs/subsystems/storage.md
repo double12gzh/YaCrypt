@@ -22,7 +22,8 @@
 全部只读输入/密钥路径（源明文、密文、接收方公钥、签名私钥、`--signer` 公钥、公钥包导出源密钥及伴生 `.decrypt.txt` 目标）与输出相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝）、在 `force=true` 遇多硬链接目标（`nlink > 1`）时拒绝原地覆盖以防连带篡改其他硬链接路径，并在 `!force`
 时提前拦截既有目标文件。
 普通流式加密输出通过 `write_file_strict_stream`（以及单次小写入通过 `write_file_slices_strict_with_options`）优先以 `create_new` 独占创建（对本轮新建文件绑定 RAII 清理守卫，权限设置/写入/`sync_all` 中途失败或协作取消自动删除半截文件；`force=true` 覆盖既有普通文件时打开 fd 后复核普通文件与 `nlink <= 1`，统一经同目录全新 `0600` 临时文件写入、`sync_all` 后原子 `rename` 替换，既阻断宽松权限旧 FD 窥探新密文，又确保流式加密中途取消或出错时完整保留既有目标文件）；
-大文件解密（`> 128 MiB`，详见 [密码学与工作流](crypto-workflows.md)）经 `StagedTempFile` 在目标同目录创建隐藏 `0600` `.yacrypt_dec_<16hex>`（绑定 RAII 清理守卫），仅在全部 STREAM 分块、32B CTX 承诺、EOF 及 Ed25519 `verify_strict()` + 信任锚全部通过后，经 `sync_all` + `rename`（`force=true`）或 `hard_link` + 删临时链接（`force=false`，不支持硬链接的文件系统流式回退 `O_CREAT|O_EXCL|O_NOFOLLOW`）原子发布并同步父目录；`<= 128 MiB` 解密全程驻留 `Zeroizing<Vec<u8>>`，零未验证字节触盘；
+大文件解密（`> 128 MiB`，详见 [密码学与工作流](crypto-workflows.md)）经 `StagedTempFile`（以 `.read(true).write(true)` 创建）在目标同目录创建隐藏 `0600` `.yacrypt_dec_<16hex>`（绑定 RAII 清理守卫），仅在全部 STREAM 分块、32B CTX 承诺、EOF 及 Ed25519 `verify_strict()` + 信任锚全部通过后，普通解密经 `sync_all` + `rename`（`force=true`）或 `hard_link` + 删临时链接（`force=false`，不支持硬链接的文件系统流式回退 `O_CREAT|O_EXCL|O_NOFOLLOW`）原子发布并同步父目录，而安全解包模式直接在原 fd 上 `seek(Start(0))` 完成 Pass 1 + Pass 2 解包并在 `StagedTempFile` 析构时删除暂存文件（绝不按路径重开以防 TOCTOU）；`<= 128 MiB` 解密全程驻留 `Zeroizing<Vec<u8>>`，零未验证字节触盘；
+归档安全解包（[archive.rs](../../crates/yacrypt-core/src/archive.rs)）在全部验真与 Pass 1 零落盘校验通过后，先剥离目标路径尾随 `/` 与 `/.` 防 POSIX 跟随符号链接，由 `open_or_create_root_dir` 拒绝符号链接目标根目录并以 `0700` 创建/打开根目录 `OwnedDirFd`，随后全程经 Unix `openat(..., O_NOFOLLOW | O_DIRECTORY)` 逐级遍历、`mkdirat` + `fchmod(0o700)` 建目录、`openat(..., O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)` 建文件（同时追踪本轮已落盘文件 `(dev, ino)` 拦截大小写不敏感或 Unicode 规范化文件系统上的同归档内碰撞；`force=true` 覆盖既有文件前经 `fstatat(AT_SYMLINK_NOFOLLOW)` 拒绝符号链接、非普通文件、`nlink > 1` 硬链接、本轮新建文件及受保护的输入密文/密钥库 `(dev, ino)`，经同目录临时 `0600` 文件 `sync_all` + `renameat` 原子替换），任意中途错误或协作取消均按逆序经 `unlinkat` 回滚本轮新建的文件、子目录及新建的目标根目录；
 密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件并 `sync_all`，随后按 `force=true` 原子 `rename` 或 `force=false` 内核级原子 `hard_link` + 删除临时链接并同步父目录（若底层文件系统如 exFAT/FAT32/部分 FUSE 或 SMB 不支持硬链接，则回退至 `O_CREAT|O_EXCL|O_NOFOLLOW` 独占创建），异常路径由 RAII 守卫清理临时文件，防止中断损坏或并发覆写既有密钥环文件。
 
 密钥目录（含新建的 `~/.yacrypt`）设置 0700，敏感输出与 `labels.tsv` 设置 0600。内存秘密通过
@@ -39,7 +40,7 @@ Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MA
 
 ## 验证
 
-utils / keystore 单测覆盖拒绝覆盖、同 inode 拦截、force 权限、符号链接、FIFO、公钥包自签名绑定与口令轮换；
+utils / keystore / archive 单测覆盖拒绝覆盖、同 inode 拦截、force 权限、符号链接、FIFO、多硬链接拒绝、并发 TOCTOU、解包中途取消回滚、公钥包自签名绑定与口令轮换；
 CLI E2E 覆盖前置冲突拦截与步骤 2 新密钥/别名回滚。
 修改写入行为时补充失败后的文件内容/存在性验证，并在目标 Unix 平台运行。
 Windows 不是当前文件 I/O 实现的支持承诺。完整入口见 [验证](../verification.md)。

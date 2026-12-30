@@ -12,7 +12,11 @@ use ratatui::{
 };
 use std::path::Path;
 
-fn file_browser_title(target: &FileBrowserTarget, lang: UiLang) -> &'static str {
+fn file_browser_title(
+    target: &FileBrowserTarget,
+    extract_mode: bool,
+    lang: UiLang,
+) -> &'static str {
     match (target, lang) {
         (FileBrowserTarget::EncryptExternalPubKey, UiLang::En) => {
             "Select Recipient X25519 Public Key (.asc)"
@@ -20,12 +24,16 @@ fn file_browser_title(target: &FileBrowserTarget, lang: UiLang) -> &'static str 
         (FileBrowserTarget::EncryptExternalPubKey, UiLang::Zh) => {
             "选择外部接收方 X25519 公钥 (.asc)"
         }
-        (FileBrowserTarget::EncryptInput, UiLang::En) => "Select File to Encrypt",
-        (FileBrowserTarget::EncryptInput, UiLang::Zh) => "选择待加密原文件",
+        (FileBrowserTarget::EncryptInput, UiLang::En) => "Select File or Directory to Encrypt",
+        (FileBrowserTarget::EncryptInput, UiLang::Zh) => "选择待加密文件或目录",
         (FileBrowserTarget::EncryptOutput, UiLang::En) => "Select Encryption Output Path",
         (FileBrowserTarget::EncryptOutput, UiLang::Zh) => "选择加密输出路径",
         (FileBrowserTarget::DecryptInput, UiLang::En) => "Select Encrypted File (.pubenc / .enc)",
         (FileBrowserTarget::DecryptInput, UiLang::Zh) => "选择待解密密文 (.pubenc / .enc)",
+        (FileBrowserTarget::DecryptOutput, UiLang::En) if extract_mode => {
+            "Select Safe Extraction Directory"
+        }
+        (FileBrowserTarget::DecryptOutput, UiLang::Zh) if extract_mode => "选择安全解包目标目录",
         (FileBrowserTarget::DecryptOutput, UiLang::En) => "Select Decryption Output Path",
         (FileBrowserTarget::DecryptOutput, UiLang::Zh) => "选择解密输出路径",
         (FileBrowserTarget::KeyExportOutput, UiLang::En) => "Select Public Key Bundle Output Path",
@@ -164,7 +172,7 @@ pub(super) fn render_file_browser_modal(
 
     let visible_indices = app.browser_visible_indices(entries);
     let filter_active = !app.browser_filter.trim().is_empty();
-    let title_label = file_browser_title(target, app.lang);
+    let title_label = file_browser_title(target, app.dec_extract_archive, app.lang);
     let items_word = app.lang.pick("items", "项");
     let count_str = if filter_active {
         format!("{}/{} {}", visible_indices.len(), entries.len(), items_word)
@@ -185,7 +193,8 @@ pub(super) fn render_file_browser_modal(
         if show_hidden { app.lang.pick("ON", "开启") } else { app.lang.pick("OFF", "关闭") };
     let allow_dir_space = matches!(
         target,
-        FileBrowserTarget::EncryptOutput
+        FileBrowserTarget::EncryptInput
+            | FileBrowserTarget::EncryptOutput
             | FileBrowserTarget::DecryptOutput
             | FileBrowserTarget::KeyExportOutput
     );

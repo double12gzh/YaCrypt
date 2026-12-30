@@ -7,6 +7,7 @@ use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 use yacrypt_core::{
+    archive::preflight_extract_dir,
     error::CryptError,
     utils::{
         default_decrypt_output_path, preflight_check_input_file, preflight_check_output_path,
@@ -17,6 +18,8 @@ use yacrypt_core::{
         verify_signer_pubkey_file, InspectedFile,
     },
 };
+
+const DECRYPT_FOCUS_ORDER: [usize; 8] = [0, 1, 2, 3, 4, 5, 7, 6];
 
 fn is_clear_or_back(key: KeyEvent) -> bool {
     is_clear_line_key(key) || is_backspace_key(key)
@@ -106,14 +109,13 @@ impl TuiApp {
     }
 
     fn step_decrypt_focus(&mut self, forward: bool) {
-        const FIELD_COUNT: usize = 7;
-        for _ in 0..FIELD_COUNT {
-            self.dec_focus = if forward {
-                (self.dec_focus + 1) % FIELD_COUNT
-            } else {
-                (self.dec_focus + FIELD_COUNT - 1) % FIELD_COUNT
-            };
-            if !self.is_decrypt_field_na(self.dec_focus) {
+        let len = DECRYPT_FOCUS_ORDER.len();
+        let mut pos = DECRYPT_FOCUS_ORDER.iter().position(|&f| f == self.dec_focus).unwrap_or(0);
+        for _ in 0..len {
+            pos = if forward { (pos + 1) % len } else { (pos + len - 1) % len };
+            let next = DECRYPT_FOCUS_ORDER[pos];
+            if !self.is_decrypt_field_na(next) {
+                self.dec_focus = next;
                 break;
             }
         }
@@ -187,6 +189,7 @@ impl TuiApp {
             match self.dec_focus {
                 4 if !self.is_decrypt_field_na(4) => self.dec_require_sig = !self.dec_require_sig,
                 5 => self.dec_force = !self.dec_force,
+                7 => self.dec_extract_archive = !self.dec_extract_archive,
                 _ => {}
             }
             return;
@@ -208,6 +211,7 @@ impl TuiApp {
                 }
                 4 if !self.is_decrypt_field_na(4) => self.dec_require_sig = !self.dec_require_sig,
                 5 => self.dec_force = !self.dec_force,
+                7 => self.dec_extract_archive = !self.dec_extract_archive,
                 6 => self.trigger_decrypt_action(),
                 _ => {}
             }
@@ -261,9 +265,12 @@ impl TuiApp {
                     } else {
                         PathBuf::from(self.dec_output_path.trim())
                     };
-                    if let Err(e) =
+                    let preflight_res = if self.dec_extract_archive {
+                        preflight_extract_dir(&planned_out)
+                    } else {
                         preflight_check_output_path(Some(path), &planned_out, self.dec_force)
-                    {
+                    };
+                    if let Err(e) = preflight_res {
                         self.set_status(StatusKind::Error, format!("❌ {}", e));
                         return;
                     }
@@ -413,9 +420,12 @@ impl TuiApp {
         if let Some(ref sp) = signer_pub_path_owned {
             protected.push(sp.as_path());
         }
-        if let Err(e) =
+        let preflight_res = if self.dec_extract_archive {
+            preflight_extract_dir(&planned_out)
+        } else {
             preflight_check_output_path_against(&protected, &planned_out, self.dec_force)
-        {
+        };
+        if let Err(e) = preflight_res {
             self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }

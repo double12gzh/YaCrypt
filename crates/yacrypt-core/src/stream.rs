@@ -10,6 +10,7 @@
 //! - **Verify-Before-Visible 双模解密**：`<= 128 MiB` 纯内存缓冲零落盘，`> 128 MiB` 写入同目录隐藏 `0600` `.yacrypt_dec_<16hex>` 并绑定 RAII 清理守卫，
 //!   仅在 CTX + 长度 + EOF + Ed25519 `verify_strict()` + 信任锚全部通过后才原子发布到目标路径。
 
+use crate::archive::{extract_verified_tar_archive, ExtractOutcome, VerifiedTarSource};
 use crate::constants::{
     KEY_LEN, MAGIC_V3, PUBENC_FLAG_HAS_SIGNATURE, PUBENC_V3_MAGIC, SALT_LEN,
     STREAM_CHUNK_PLAINTEXT_BYTES, STREAM_CTX_TAG_LEN, STREAM_FRAME_TYPE_DATA,
@@ -708,6 +709,45 @@ impl DecryptSink {
                 drop(file);
                 staged.publish(out_path, force)?;
                 Ok(())
+            }
+        }
+    }
+
+    /// 仅在全部 STREAM 分块认证、CTX 密钥承诺、EOF 及（`.pubenc`）Ed25519 签名/信任锚验证通过后调用，
+    /// 直接从内存 `Zeroizing<Vec<u8>>` 或已加密隔离的 `0600` 暂存句柄执行两阶段安全解包（无任何中间 `.tar` 文件暴露）
+    pub(crate) fn extract_tar(
+        self,
+        extract_dir: &Path,
+        protected_paths: &[&Path],
+        force: bool,
+        ctrl: &mut OperationControl<'_>,
+    ) -> Result<ExtractOutcome, CryptError> {
+        match self {
+            Self::Memory { buf, .. } => {
+                let res = extract_verified_tar_archive(
+                    VerifiedTarSource::Memory(&buf),
+                    extract_dir,
+                    protected_paths,
+                    force,
+                    ctrl,
+                );
+                drop(buf);
+                res
+            }
+            Self::TempFile { staged, mut writer } => {
+                writer.flush()?;
+                let file = writer.into_inner().map_err(|e| e.into_error())?;
+                let len = file.metadata()?.len();
+                let res = extract_verified_tar_archive(
+                    VerifiedTarSource::File { file, len },
+                    extract_dir,
+                    protected_paths,
+                    force,
+                    ctrl,
+                );
+                // 无论解包成功或失败，`staged` 离开作用域自动删除隐藏 `0600` 暂存文件
+                drop(staged);
+                res
             }
         }
     }
