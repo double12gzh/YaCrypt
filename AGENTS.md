@@ -13,9 +13,10 @@
 
 ### 1.1 构建、测试与质量门禁命令
 
-完整门禁统一运行 `bash scripts/verify.sh`（或 `make verify` / `make all`）。
+产品完整门禁统一运行 `bash scripts/verify.sh`（或 `make verify` / `make all`，纯 Rust 工具链，不依赖 Python）；
+仓库交付契约与协作治理脚本门禁独立运行 `bash scripts/verify-governance.sh`（或 `make verify-governance`；合跑使用 `make verify-all`）。
 依赖、分项调试命令及证据格式见 [验证说明](docs/verification.md)。
-`/check`、CI、原生 hook 和 pre-commit 配置均调用这个入口。
+`/check`、CI、原生 hook 和 pre-commit 配置均调用 `scripts/verify.sh`（CI 另设独立 `check-governance` job 调用 `scripts/verify-governance.sh`）。
 提交前运行完整门禁；单项 Cargo 命令用于定位问题，不能替代完整验收。
 
 ### 1.2 模块依赖流（Hybrid Cargo Workspace）

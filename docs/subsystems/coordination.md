@@ -87,7 +87,7 @@ pi/omp 的实际 run 标记 runtime_managed，submit/review 同样强制绑定�
 
 显式 resume --recheck 只支持原租约仍覆盖门禁时间的失败提交；过期/余量不足先拒绝，不自动续期或消耗模型预算。已提交内容保留，跨租约恢复须先检查现场再 reconcile --stopped。
 
-运行监督需要 Python 的 POSIX waitid/WNOWAIT API；Apple 自带 Python 3.9.6 与部分 Conda Python 可能未编译这些 API。`scripts/verify.sh`、evolution 的 scan/tick/watch/resume/diagnose 和 agentctl run 均会在执行前检查；缺失时遍历完整 `PATH`、`/opt/homebrew/bin/python3`、`/usr/local/bin/python3` 的现有解释器，`verify.sh` 通过仅暴露 `python3` 符号链接的临时目录置顶兼容解释器，CLI 则打印提示并保持参数重启。不安装软件、不改全局 PATH；没有可用解释器则明确失败，不派工。纯台账操作仍可使用原解释器。
+运行监督需要 Python 的 POSIX waitid/WNOWAIT API；Apple 自带 Python 3.9.6 与部分 Conda Python 可能未编译这些 API。`scripts/verify-governance.sh`、evolution 的 scan/tick/watch/resume/diagnose 和 agentctl run 均会在执行前检查；缺失时遍历完整 `PATH`、`/opt/homebrew/bin/python3`、`/usr/local/bin/python3` 的现有解释器，`verify-governance.sh` 通过仅暴露 `python3` 符号链接的临时目录置顶兼容解释器，CLI 则打印提示并保持参数重启。不安装软件、不改全局 PATH；没有可用解释器则明确失败，不派工。纯台账操作仍可使用原解释器。
 
 ## 质量证据入口
 

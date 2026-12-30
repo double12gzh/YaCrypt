@@ -99,9 +99,14 @@ dev: ## 设置开发环境
 	@bash setup-dev.sh
 	@echo "Development environment ready!"
 
-.PHONY: verify all
-verify: ## 全工作区质量门禁（不清理构建产物）
+.PHONY: verify verify-governance verify-all all
+verify: ## 全工作区纯 Rust 产品质量门禁（不清理构建产物）
 	bash scripts/verify.sh
+
+verify-governance: ## 仓库协作、交付契约与治理脚本门禁（Python 回归）
+	bash scripts/verify-governance.sh
+
+verify-all: verify verify-governance ## 运行完整产品门禁与治理门禁
 
 all: verify
 

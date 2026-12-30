@@ -19,6 +19,7 @@ class VerificationTests(unittest.TestCase):
         self.root = Path(self.temp.name) / "repo with spaces"
         (self.root / "scripts").mkdir(parents=True)
         shutil.copy(ROOT / "scripts/verify.sh", self.root / "scripts/verify.sh")
+        shutil.copy(ROOT / "scripts/verify-governance.sh", self.root / "scripts/verify-governance.sh")
         # Avoid recursively running this suite in the fixture gate.
         (self.root / "scripts/test_verify.py").write_text("pass\n")
         (self.root / "scripts/test_agentctl.py").write_text("pass\n")
@@ -56,6 +57,23 @@ fi
         return subprocess.run([shell, str(self.root / "scripts/verify.sh")],
                               cwd=self.temp.name, env=self.env,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def governance_gate(self, shell="bash"):
+        return subprocess.run([shell, str(self.root / "scripts/verify-governance.sh")],
+                              cwd=self.temp.name, env=self.env,
+                              text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def test_product_gate_does_not_require_python(self):
+        tools_dir = Path(self.temp.name) / "rust-only-tools"
+        tools_dir.mkdir()
+        for util in ("bash", "env", "dirname", "pwd", "printf"):
+            found = shutil.which(util)
+            if found:
+                (tools_dir / util).symlink_to(found)
+        self.env["PATH"] = os.pathsep.join([str(self.bin), str(tools_dir)])
+        ok = self.gate()
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertIn("VERIFY PASS", ok.stdout)
 
     def test_failure_stops_later_stages(self):
         for stage in ("fmt", "clippy", "test", "build", "deny"):
@@ -183,20 +201,20 @@ fi
 
         self.env["YACRYPT_PYTHON_FALLBACKS"] = ""
         self.env["PATH"] = os.pathsep.join([str(self.bin), str(bad_dir), str(good_dir), os.environ["PATH"]])
-        ok = self.gate()
+        ok = self.governance_gate()
         self.assertEqual(ok.returncode, 0, ok.stdout)
-        self.assertIn("VERIFY PASS", ok.stdout)
+        self.assertIn("VERIFY GOVERNANCE PASS", ok.stdout)
 
-        # When no waitid-capable python3 exists anywhere in PATH or fallbacks, verify.sh fails closed cleanly.
+        # When no waitid-capable python3 exists anywhere in PATH or fallbacks, verify-governance.sh fails closed cleanly.
         for util in ("bash", "env", "dirname", "pwd", "mktemp", "ln", "rm", "printf"):
             found = shutil.which(util)
             if found:
                 (tools_dir / util).symlink_to(found)
         self.env["PATH"] = os.pathsep.join([str(self.bin), str(bad_dir), str(tools_dir)])
-        failed = self.gate()
+        failed = self.governance_gate()
         self.assertNotEqual(failed.returncode, 0, failed.stdout)
         self.assertIn("waitid", failed.stdout)
-        self.assertNotIn("VERIFY PASS", failed.stdout)
+        self.assertNotIn("VERIFY GOVERNANCE PASS", failed.stdout)
 
     def test_verify_handles_empty_arrays_under_system_bash(self):
         # macOS ships /bin/bash 3.2, where set -u rejects bare "${empty_arr[@]}".
@@ -214,14 +232,14 @@ fi
 
         self.env["YACRYPT_PYTHON_FALLBACKS"] = ""
         self.env["PATH"] = os.pathsep.join([str(self.bin), str(bad_dir), str(good_dir), os.environ["PATH"]])
-        ok = self.gate(shell=shell)
+        ok = self.governance_gate(shell=shell)
         self.assertEqual(ok.returncode, 0, ok.stdout)
-        self.assertIn("VERIFY PASS", ok.stdout)
+        self.assertIn("VERIFY GOVERNANCE PASS", ok.stdout)
         self.assertNotIn("unbound variable", ok.stdout)
 
         # Empty PATH + empty fallbacks leaves path_dirs, fallback_pys, and candidates all empty.
         self.env["PATH"] = ""
-        empty_failed = self.gate(shell=shell)
+        empty_failed = self.governance_gate(shell=shell)
         self.assertNotEqual(empty_failed.returncode, 0, empty_failed.stdout)
         self.assertIn("waitid", empty_failed.stdout)
         self.assertNotIn("unbound variable", empty_failed.stdout)
@@ -244,6 +262,8 @@ fi
         self.assertNotIn('strip "target/', cicd, "redundant external strip should rely on Cargo.toml strip = true")
         self.assertIn("~/.cargo/bin/cargo-deny", cicd)
         check_sec = cicd.split("publish-crate:", 1)[0]
+        self.assertIn("\n  check-governance:\n", check_sec)
+        self.assertIn("bash scripts/verify-governance.sh", check_sec)
         self.assertIn("\n  check-msrv:\n", check_sec)
         msrv_sec = check_sec.split("\n  check-msrv:\n", 1)[1].split("\n  check-linux:\n", 1)[0]
         self.assertIn('cargo "+${{ steps.msrv.outputs.name }}" check --locked --workspace --all-targets --all-features', msrv_sec)
@@ -268,7 +288,8 @@ fi
 
         # 2. publish-crate least privilege, fail-closed upstream checks, tag-vs-Cargo.toml version check, and crates.io User-Agent
         publish_sec = cicd.split("publish-crate:", 1)[1].split("create-release:", 1)[0]
-        self.assertIn("needs: [check-linux, check-msrv, check-macos, check-macos-fallback]", publish_sec)
+        self.assertIn("needs: [check-governance, check-linux, check-msrv, check-macos, check-macos-fallback]", publish_sec)
+        self.assertIn("needs.check-governance.result == 'success'", publish_sec)
         self.assertIn("needs.check-linux.result == 'success'", publish_sec)
         self.assertIn("needs.check-msrv.result == 'success'", publish_sec)
         self.assertIn("(needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')", publish_sec)
@@ -279,7 +300,8 @@ fi
 
         # 3. create-release environment protection, fail-closed upstream checks, all 3 archive check, flat artifact checksums, SHA-pinned sigstore action (no bare pip PEP 668), verified git-cliff, random output delimiter
         release_sec = cicd.split("create-release:", 1)[1]
-        self.assertIn("needs: [check-linux, check-msrv, check-macos, check-macos-fallback]", release_sec)
+        self.assertIn("needs: [check-governance, check-linux, check-msrv, check-macos, check-macos-fallback]", release_sec)
+        self.assertIn("needs.check-governance.result == 'success'", release_sec)
         self.assertIn("needs.check-linux.result == 'success'", release_sec)
         self.assertIn("needs.check-msrv.result == 'success'", release_sec)
         self.assertIn("(needs.check-macos.result == 'success' || needs.check-macos-fallback.result == 'success')", release_sec)

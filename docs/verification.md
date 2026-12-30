@@ -2,9 +2,11 @@
 
 ## 完整入口
 
-从仓库根目录运行 `bash scripts/verify.sh` 或 `make verify`。脚本也支持通过绝对路径从其他目录运行。
-需要 Bash、Python 3.9+、Rust/Cargo（rustfmt、clippy）和 cargo-deny 0.20.2。
-工具缺失时先安装到明确的工具目录（例如 `cargo install cargo-deny --version 0.20.2 --locked --root <目录>`），
+- **产品门禁**：从仓库根目录运行 `bash scripts/verify.sh` 或 `make verify`（纯 Rust 工具链：`rustfmt`、`clippy`、`cargo test`、`cargo build`、`cargo-deny 0.20.2`，不依赖 Python）。
+- **治理门禁**：修改 `scripts/`、CI 配置或协作规范时运行 `bash scripts/verify-governance.sh` 或 `make verify-governance`（6 套 Python 3.9+ `waitid/WNOWAIT` 回归脚本）。
+- **双门禁合跑**：`make verify-all` 顺序运行产品门禁与治理门禁。
+
+两脚本均支持通过绝对路径从其他目录运行。工具缺失时先安装到明确的工具目录（例如 `cargo install cargo-deny --version 0.20.2 --locked --root <目录>`），
 再将其 bin 加入 PATH；不要把缺失步骤当作通过。脚本不会自动安装。
 Cargo 依赖及 RustSec 数据库初次获取需要网络；审计不可达是阻塞，不是干净结果。
 
@@ -34,6 +36,6 @@ Cargo 依赖及 RustSec 数据库初次获取需要网络；审计不可达是�
 
 多运行器协议回归 `scripts/test_runtime_adapters.py` 和自动闭环回归 `scripts/test_evolution.py` 已纳入同一完整入口。测试采用临时 Git/SQLite 和假 CLI 子进程；不访问模型服务。真实模型演练另存任务证据。
 
-运行监督需要 Python 的 POSIX waitid/WNOWAIT API；Apple 自带 Python 3.9.6 与部分 Conda Python 可能未编译这些 API。`scripts/verify.sh`、evolution 的 scan/tick/watch/resume/diagnose 和 agentctl run 均会在执行前检查；缺失时遍历完整 `PATH`、`/opt/homebrew/bin/python3`、`/usr/local/bin/python3` 的现有解释器，`verify.sh` 通过仅包含 `python3` 符号链接的临时目录置顶所选解释器（不遮蔽 `PATH` 中的其他工具），CLI 则打印提示并保持参数重启。不安装软件、不改全局 PATH；没有可用解释器则明确失败，不派工。纯台账操作仍可使用原解释器。
+运行监督需要 Python 的 POSIX waitid/WNOWAIT API；Apple 自带 Python 3.9.6 与部分 Conda Python 可能未编译这些 API。`scripts/verify-governance.sh`、evolution 的 scan/tick/watch/resume/diagnose 和 agentctl run 均会在执行前检查；缺失时遍历完整 `PATH`、`/opt/homebrew/bin/python3`、`/usr/local/bin/python3` 的现有解释器，`verify-governance.sh` 通过仅包含 `python3` 符号链接的临时目录置顶所选解释器（不遮蔽 `PATH` 中的其他工具），CLI 则打印提示并保持参数重启。不安装软件、不改全局 PATH；没有可用解释器则明确失败，不派工。纯台账操作仍可使用原解释器。
 
 质量入口回归 scripts/test_quality_intake.py 纳入完整门禁，使用临时 Git/SQLite、实际子进程和假模型 CLI，覆盖证据去重/漂移/篡改、批准前零派工、风险范围、原批准失效及批准后的完整反馈。真实产品覆盖缺口另用可失败的回归证明，不能用干净门禁代替不存在的产品验收。

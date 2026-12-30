@@ -1,16 +1,15 @@
 # 开发与交付
 
-## 唯一完整门禁
+## 产品与治理双门禁入口
 
-[scripts/verify.sh](../../scripts/verify.sh) 定义检查顺序和 workspace 范围；
-任一步失败立即非零退出，仅全部通过打印 VERIFY PASS。它从自身位置定位仓库，
-无跳过参数，不自动安装工具、不格式化源码、不清理 target、不改审计政策。
-Python 回归检查先运行，Cargo 格式、lint（工作区 `[workspace.lints.clippy]` 已激活 [.clippy.toml](../../.clippy.toml) 全部复杂度与体量阈值，经 `-D warnings` 阻断回归）、测试、构建和依赖审计随后执行。
+[scripts/verify.sh](../../scripts/verify.sh) 是纯产品 Rust 质量门禁（不依赖 Python 或 `waitid`）：定义检查顺序和 workspace 范围（Cargo 格式、clippy 复杂度与体量门禁 `-D warnings`、全工作区测试、构建与 `cargo deny --locked check`）；任一步失败立即非零退出，仅全部通过打印 `VERIFY PASS`。
+[scripts/verify-governance.sh](../../scripts/verify-governance.sh) 是独立的仓库交付契约与 AI 协作治理门禁（运行 6 套 Python 回归脚本，自带 POSIX `waitid/WNOWAIT` 解释器发现 shim），全部通过打印 `VERIFY GOVERNANCE PASS`。
+二者均从自身位置定位仓库，无跳过参数，不自动安装工具、不格式化源码、不清理 target、不改审计政策。
 
-调用者：check 技能、release 准备技能、Makefile 的 verify/all、
+调用者：check 技能、release 准备技能、Makefile 的 `verify`/`all`（产品门禁）、`verify-governance`（治理门禁）、`verify-all`（全量双门禁）、
 [原生 hook](../../.githooks/pre-commit)、[pre-commit 配置](../../.pre-commit-config.yaml)
-与 [CI check job](../../.github/workflows/cicd.yml)。分项 Make/Cargo 命令仅用于调试。
-`make all` 现在执行门禁，既不格式化/clean，也不生成 release 构建；发布构建仍显式运行。
+与 [CI workflow](../../.github/workflows/cicd.yml)（其中 `check-governance` 独立执行 `scripts/verify-governance.sh`，`check-linux`/`check-macos`/`check-macos-fallback` 执行 `scripts/verify.sh`）。分项 Make/Cargo 命令仅用于调试。
+`make all` 现在执行产品门禁，既不格式化/clean，也不生成 release 构建；发布构建仍显式运行。
 
 [install-hook.sh](../../scripts/install-hook.sh) 使用 Git 解析的 hook 路径，支持 linked worktree；
 幂等安装同内容 hook，已有不同 hook 时保留并报错，由使用者迁移。
