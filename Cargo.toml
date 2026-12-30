@@ -11,7 +11,7 @@ cognitive_complexity = "warn"
 struct_excessive_bools = "warn"
 
 [workspace.dependencies]
-yacrypt-core = { path = "crates/yacrypt-core", version = "3.0.0" }
+yacrypt-core = { path = "crates/yacrypt-core", version = "3.1.0" }
 argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.22"
 bech32 = { version = "0.11", default-features = false, features = ["alloc"] }
@@ -33,7 +33,7 @@ zeroize = { version = "1.7", features = ["zeroize_derive"] }
 
 [package]
 name = "yacrypt"
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["double12gzh"]
