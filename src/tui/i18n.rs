@@ -137,7 +137,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             )),
             Line::from("     • 处置建议：确认密文能正常解密后，保密场景请手动删除原文件。"),
             Line::from(""),
-            Line::from(Span::styled("  2. <随机名>.pubenc  (SCFv2 公钥混合加密·内层防比对签名容器)", key_style)),
+            Line::from(Span::styled("  2. <随机名>.pubenc  (SCFv3 公钥混合 · STREAM + CTX + 内层签名容器)", key_style)),
             Line::from("     • 含义与用途：X25519+AEAD 加密（内层隐藏 Ed25519 签名 + 随机抖动与 Padme 长度混淆填充）。"),
             Line::from(Span::styled(
                 "     • 保密要求：✅ 已强加密，可放心上传网盘、发邮件或异机保存。",
@@ -147,7 +147,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
                 "     • 跨电脑解密：需同时携带 [.pubenc 密文 + 对应 x25519_private 私钥 + 口令]。",
             ),
             Line::from(""),
-            Line::from(Span::styled("  3. <随机名>.enc  (SGPGv2 纯口令对称·长度混淆加密容器)", key_style)),
+            Line::from(Span::styled("  3. <随机名>.enc  (SGPGv3 纯口令对称 · STREAM + CTX + 长度混淆容器)", key_style)),
             Line::from("     • 含义与用途：不依赖公私钥体系，Argon2id+AEAD 加密并隐藏原文件精确字节数。"),
             Line::from(Span::styled(
                 "     • 保密要求：✅ 已强加密，最适合跨多台电脑“只带一个文件凭密码解密”。",
@@ -215,7 +215,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
             )),
             Line::from("     • Action: Once decryption is verified, delete the plaintext manually if needed."),
             Line::from(""),
-            Line::from(Span::styled("  2. <random>.pubenc  (SCFv2 Hybrid Public-Key · Encrypted-Signature Container)", key_style)),
+            Line::from(Span::styled("  2. <random>.pubenc  (SCFv3 Hybrid Public-Key · STREAM + CTX Container)", key_style)),
             Line::from("     • Meaning / Purpose: X25519+AEAD with AEAD-concealed Ed25519 sig & length-hiding padding."),
             Line::from(Span::styled(
                 "     • Secrecy Level: ✅ STRONGLY ENCRYPTED. Safe for cloud storage, email, or USB.",
@@ -225,7 +225,7 @@ pub fn help_guide_lines(lang: UiLang, keystore_dir: &Path) -> Vec<Line<'static>>
                 "     • Cross-Machine: Needs [.pubenc + matching x25519_private_*.asc.enc + password].",
             ),
             Line::from(""),
-            Line::from(Span::styled("  3. <random>.enc  (SGPGv2 Symmetric Password-Only · Padded Container)", key_style)),
+            Line::from(Span::styled("  3. <random>.enc  (SGPGv3 Symmetric Password-Only · STREAM + CTX Container)", key_style)),
             Line::from("     • Meaning / Purpose: Portable Argon2id+AEAD password encryption with length hiding."),
             Line::from(Span::styled(
                 "     • Secrecy Level: ✅ STRONGLY ENCRYPTED. Single-file portable across any machine.",

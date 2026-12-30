@@ -80,9 +80,10 @@ pub fn write_file_slices_strict_with_options(
     })
 }
 
-fn write_file_slices_atomic_replace<W>(path: &Path, write_fn: W) -> io::Result<()>
+fn write_file_slices_atomic_replace<E, W>(path: &Path, write_fn: W) -> Result<(), E>
 where
-    W: FnOnce(&mut fs::File) -> io::Result<()>,
+    W: FnOnce(&mut fs::File) -> Result<(), E>,
+    E: From<io::Error>,
 {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -124,13 +125,15 @@ where
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Refusing to write to symlink: {}", path.display()),
-            ));
+            )
+            .into());
         }
         if !ft.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Refusing to write to non-regular file: {}", path.display()),
-            ));
+            )
+            .into());
         }
         if meta.nlink() > 1 {
             return Err(io::Error::new(
@@ -140,7 +143,8 @@ where
                     meta.nlink(),
                     path.display()
                 ),
-            ));
+            )
+            .into());
         }
     }
 
@@ -152,9 +156,12 @@ where
     Ok(())
 }
 
-fn write_file_slices_with_writer<W>(path: &Path, force: bool, write_fn: W) -> io::Result<()>
+/// 以严格权限（`0o600`、`O_NOFOLLOW`、`O_NONBLOCK`、`nlink <= 1`、宽松模式旧文件新 inode 原子替换及新建失败 RAII 自动清理）
+/// 供流式加密器直接写入目标文件。
+pub(crate) fn write_file_strict_stream<E, W>(path: &Path, force: bool, write_fn: W) -> Result<(), E>
 where
-    W: FnOnce(&mut fs::File) -> io::Result<()>,
+    W: FnOnce(&mut fs::File) -> Result<(), E>,
+    E: From<io::Error>,
 {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -176,13 +183,15 @@ where
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Refusing to write to symlink: {}", path.display()),
-            ));
+            )
+            .into());
         }
         if !ft.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Refusing to write to non-regular file: {}", path.display()),
-            ));
+            )
+            .into());
         }
         if force && meta.nlink() > 1 {
             return Err(io::Error::new(
@@ -192,13 +201,11 @@ where
                     meta.nlink(),
                     path.display()
                 ),
-            ));
+            )
+            .into());
         }
     }
 
-    // O_NOFOLLOW 阻断符号链接；O_NONBLOCK 保证万一检查与 open 之间路径被替换为 FIFO，
-    // open 也不会永久阻塞，随后还会基于已打开的 fd 复核文件类型与硬链接数。
-    // 优先尝试 create_new(true)，明确区分“本轮新建”（出错必须删除半截文件）与“覆盖既有普通文件”。
     let mut create_opts = fs::OpenOptions::new();
     create_opts
         .write(true)
@@ -214,7 +221,7 @@ where
             let file = open_opts.open(path)?;
             (NewFileCleanupGuard { path, armed: false }, file, true)
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
 
     let fd_meta = f.metadata()?;
@@ -222,7 +229,8 @@ where
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Refusing to write to non-regular file: {}", path.display()),
-        ));
+        )
+        .into());
     }
     if overwriting_existing && fd_meta.nlink() > 1 {
         return Err(io::Error::new(
@@ -232,23 +240,138 @@ where
                 fd_meta.nlink(),
                 path.display()
             ),
-        ));
+        )
+        .into());
     }
     if overwriting_existing && (fd_meta.permissions().mode() & 0o077) != 0 {
-        // 既有目标权限包含组/其他用户位（如 0644）：旧进程可能已持有该 inode 的只读 FD，
-        // 单纯 fchmod(0600) 无法撤销已打开 FD；必须创建全新 0600 inode 并原子 rename 替换，阻断旧 FD 窥探新明文。
         drop(f);
         return write_file_slices_atomic_replace(path, write_fn);
     }
-    // 对已打开的文件描述符显式执行 fchmod(0o600)，确保权限严格为 0600
     f.set_permissions(fs::Permissions::from_mode(0o600))?;
     if overwriting_existing {
-        // 权限确认后截断，避免已属 0600 的大文件覆写时产生双倍磁盘峰值占用
         f.set_len(0)?;
     }
     write_fn(&mut f)?;
     guard.armed = false;
     Ok(())
+}
+
+fn write_file_slices_with_writer<W>(path: &Path, force: bool, write_fn: W) -> io::Result<()>
+where
+    W: FnOnce(&mut fs::File) -> io::Result<()>,
+{
+    write_file_strict_stream(path, force, write_fn)
+}
+
+/// 同目录隐藏 `0600` 流式暂存文件与 RAII 清理守卫（用于 >128 MiB 大文件解密的 Verify-Before-Visible 原子发布）
+pub(crate) struct StagedTempFile {
+    parent: PathBuf,
+    tmp_path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for StagedTempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+impl StagedTempFile {
+    /// 在 `target_path` 同目录下独占创建 `0o600` 隐藏暂存文件，并返回 `(守卫, 打开的写句柄)`
+    pub(crate) fn create(target_path: &Path, prefix: &str) -> io::Result<(Self, fs::File)> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let parent = match target_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let tmp_path = parent.join(format!(".{}_{}", prefix, hex::encode(rnd)));
+
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&tmp_path)?;
+        let staged = Self { parent, tmp_path, armed: true };
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok((staged, f))
+    }
+
+    /// 仅在全部密文认证、CTX 承诺与签名校验通过后，将已 `sync_all` 并关闭的暂存文件原子发布到 `target_path`
+    pub(crate) fn publish(mut self, target_path: &Path, force: bool) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        if let Ok(meta) = fs::symlink_metadata(target_path) {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Refusing to write to symlink: {}", target_path.display()),
+                ));
+            }
+            if !ft.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Refusing to write to non-regular file: {}", target_path.display()),
+                ));
+            }
+            if !force {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Output file already exists: {}", target_path.display()),
+                ));
+            }
+            if meta.nlink() > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "Refusing to overwrite file with multiple hard links (nlink={}): {}",
+                        meta.nlink(),
+                        target_path.display()
+                    ),
+                ));
+            }
+        }
+
+        if force {
+            fs::rename(&self.tmp_path, target_path)?;
+            self.armed = false;
+        } else {
+            match fs::hard_link(&self.tmp_path, target_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&self.tmp_path);
+                    self.armed = false;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("Output file already exists: {}", target_path.display()),
+                    ));
+                }
+                Err(e) if is_hardlink_unsupported_error(&e, target_path) => {
+                    let src_path = &self.tmp_path;
+                    write_file_strict_stream::<io::Error, _>(target_path, false, |dst| {
+                        let mut src = fs::File::open(src_path)?;
+                        io::copy(&mut src, dst)?;
+                        dst.sync_all()
+                    })?;
+                    let _ = fs::remove_file(&self.tmp_path);
+                    self.armed = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if let Ok(dir_fd) = fs::File::open(&self.parent) {
+            let _ = dir_fd.sync_all();
+        }
+        Ok(())
+    }
 }
 
 /// 同目录 `0o600` 临时文件 + `sync_all` + `rename` 原子替换（默认允许替换既有普通文件，绝不跟随或覆盖符号链接）

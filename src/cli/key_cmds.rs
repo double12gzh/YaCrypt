@@ -35,10 +35,10 @@ pub fn cmd_inspect_file(
     match info {
         InspectedFile::Pubenc(p) => {
             println!(
-                "Format:             SCFv{} (Hybrid Public-Key Encrypted File)",
+                "Format:             SCFv{} (Hybrid Public-Key Encrypted File · STREAM + CTX)",
                 p.format_version
             );
-            println!("Algorithm Suite:    X25519 ECDH + HKDF-SHA256 + XChaCha20-Poly1305");
+            println!("Algorithm Suite:    X25519 ECDH + HKDF-SHA256 + XChaCha20-Poly1305 STREAM + CTX (CMT-4)");
             println!(
                 "Length Padding:     {}",
                 if p.padding_enabled { "Enabled (Length-Hiding Random + Padme)" } else { "None" }
@@ -66,7 +66,12 @@ pub fn cmd_inspect_file(
                 s.format_version
             );
             println!("Payload Type:       {}", kind_desc);
-            println!("Algorithm Suite:    Argon2id + XChaCha20-Poly1305");
+            let suite = if s.format_version >= 3 {
+                "Argon2id + XChaCha20-Poly1305 STREAM + CTX (CMT-4)"
+            } else {
+                "Argon2id + XChaCha20-Poly1305"
+            };
+            println!("Algorithm Suite:    {}", suite);
             println!(
                 "Length Padding:     {}",
                 if s.padding_enabled {

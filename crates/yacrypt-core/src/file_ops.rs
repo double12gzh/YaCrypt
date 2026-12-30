@@ -1,33 +1,34 @@
-/// 文件加密/解密操作模块
+/// 文件加密/解密操作模块（`SCFv3` / `SGPGv3` STREAM 分块认证加密 + CTX 密钥承诺）
 use crate::constants::{
-    DEFAULT_ARGON_M_COST_KIB, DEFAULT_ARGON_P_COST, DEFAULT_ARGON_T_COST, MAGIC, MAGIC_V2,
-    MAX_IN_MEMORY_CONTAINER_BYTES, MAX_IN_MEMORY_FILE_BYTES, MAX_KEY_TEXT_BYTES,
-    PUBENC_FLAG_HAS_SIGNATURE, PUBENC_V2_INNER_VERSION, SALT_LEN, SGPG_V2_INNER_VERSION,
-    XNONCE_LEN,
+    DECRYPT_IN_MEMORY_THRESHOLD_BYTES, DEFAULT_ARGON_M_COST_KIB, DEFAULT_ARGON_P_COST,
+    DEFAULT_ARGON_T_COST, LEGACY_SGPGV2_MAGIC, MAGIC, MAGIC_V3, MAX_KEY_TEXT_BYTES, SALT_LEN,
+    STREAM_NONCE_PREFIX_LEN,
 };
 use crate::crypto::{
-    build_pubenc_v2_sig_transcript, compute_padded_target_len, decrypt_in_place_with_aad,
-    derive_key_locked, derive_pubenc_v2_symmetric_key_locked, encode_encrypted_blob_header,
-    encode_pubenc_v2_header, encrypt_in_place_with_aad, read_exact_ciphertext_and_check_eof,
-    read_sgpg_header_after_magic, unpad_sgpg_v2_plaintext, validate_argon2_params, SgpgHeader,
+    derive_key_locked, read_sgpg_header_after_magic, validate_argon2_params, PubencSignature,
 };
 use crate::error::CryptError;
 use crate::keystore::{is_contributory_x25519_pubkey, resolve_keystore_dir, scan_keystore};
 use crate::pubkey::decode_x25519_pubkey_str;
 use crate::secret::LockedArray;
+use crate::stream::{
+    build_scfv3_sig_transcript, decrypt_stream_to_sink, derive_scfv3_stream_keys,
+    derive_sgpgv3_stream_keys, encode_scfv3_header, encode_sgpgv3_header, encrypt_stream_chunks,
+    pack_scfv3_trailer, pack_sgpgv3_trailer, read_sgpgv3_header_after_magic, DecryptSink,
+    Sgpgv3Header,
+};
 use crate::utils::{
     compute_fingerprint, default_decrypt_output_path, default_pubenc_output_path,
     default_symmetric_output_path, open_regular_file_nonblocking, parse_aad_map,
     preflight_check_output_path, preflight_check_output_path_against, read_regular_string_bounded,
-    sanitize_for_terminal, validate_password_length, write_file_slices_strict_with_options,
-    write_file_strict_with_options,
+    sanitize_for_terminal, validate_password_length, write_file_strict_stream,
 };
 use chacha20poly1305::aead::OsRng;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
 use std::{
     fs::File,
-    io::{ErrorKind, Read},
+    io::{BufReader, BufWriter, ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
@@ -156,83 +157,7 @@ pub fn encrypt_file_with_key(
     encrypt_file_with_key_in_dir(input, public_key_path, output, signing_key, force, None)
 }
 
-/// 将 `Zeroizing<Vec<u8>>` 安全扩容到至少 `min_cap`：分配新缓冲拷贝后立即释放并清零旧堆块，
-/// 避免并发文件增长触发标准 `Vec` 重分配导致旧明文堆块未经清零即归还分配器。
-fn grow_zeroizing_vec(buf: &mut Zeroizing<Vec<u8>>, min_cap: usize) {
-    if min_cap <= buf.capacity() {
-        return;
-    }
-    let doubled = buf.capacity().saturating_mul(2).min(MAX_IN_MEMORY_CONTAINER_BYTES as usize);
-    let new_cap = min_cap.max(doubled);
-    let mut next = Zeroizing::new(Vec::with_capacity(new_cap));
-    next.extend_from_slice(buf.as_slice());
-    let old = std::mem::replace(buf, next);
-    drop(old);
-}
-
-/// 直接将输入文件读入预留了内层头部与 16 字节 Poly1305 标签空间的单份 `Zeroizing<Vec<u8>>` 缓冲，
-/// 并原地追加随机混淆填充（Padmé + 随机抖动），使整个加解密过程仅保留 ~1× 大缓冲。
-fn read_and_pad_into_single_buffer(
-    f: File,
-    file_len: u64,
-    input: &Path,
-    header_len: usize,
-) -> Result<(Zeroizing<Vec<u8>>, usize), CryptError> {
-    let initial_core = header_len
-        .checked_add(file_len as usize)
-        .ok_or_else(|| CryptError::Format("plaintext length overflow".into()))?;
-    let initial_target = compute_padded_target_len(initial_core)?;
-    let initial_cap = initial_target
-        .checked_add(16)
-        .ok_or_else(|| CryptError::Format("padded payload length overflow".into()))?;
-
-    let mut buf = Zeroizing::new(Vec::with_capacity(initial_cap));
-    buf.resize(header_len, 0u8);
-
-    let mut reader = f.take(MAX_IN_MEMORY_FILE_BYTES.saturating_add(1));
-    let mut chunk = Zeroizing::new([0u8; 64 * 1024]);
-    loop {
-        let n = reader.read(&mut *chunk)?;
-        if n == 0 {
-            break;
-        }
-        let needed = buf
-            .len()
-            .checked_add(n)
-            .ok_or_else(|| CryptError::Format("plaintext length overflow".into()))?;
-        grow_zeroizing_vec(&mut buf, needed);
-        buf.extend_from_slice(&chunk[..n]);
-    }
-
-    let actual_pt_len = buf.len() - header_len;
-    if actual_pt_len as u64 > MAX_IN_MEMORY_FILE_BYTES {
-        return Err(CryptError::Format(format!(
-            "Input file '{}' exceeds in-memory encryption limit ({} bytes)",
-            sanitize_for_terminal(&input.display().to_string()),
-            MAX_IN_MEMORY_FILE_BYTES
-        )));
-    }
-
-    let core_len = header_len
-        .checked_add(actual_pt_len)
-        .ok_or_else(|| CryptError::Format("plaintext length overflow".into()))?;
-    let target_len = if actual_pt_len as u64 == file_len {
-        initial_target
-    } else {
-        let recomputed = compute_padded_target_len(core_len)?;
-        let needed_cap = recomputed
-            .checked_add(16)
-            .ok_or_else(|| CryptError::Format("padded payload length overflow".into()))?;
-        grow_zeroizing_vec(&mut buf, needed_cap);
-        recomputed
-    };
-
-    buf.resize(target_len, 0u8);
-    OsRng.fill_bytes(&mut buf[core_len..target_len]);
-    Ok((buf, actual_pt_len))
-}
-
-/// 直接使用已校验的 32 字节接收方 X25519 公钥加密文件（支持内联 Bech32m `ycxpub1...` 与文件公钥统一通道）
+/// 直接使用已校验的 32 字节接收方 X25519 公钥流式加密文件（`SCFv3` STREAM + CTX，O(1) 内存，无 512 MiB 上限）
 pub fn encrypt_file_with_pubkey_bytes(
     input: &Path,
     recipient_pub_bytes: &[u8; 32],
@@ -247,15 +172,7 @@ pub fn encrypt_file_with_pubkey_bytes(
         ));
     }
 
-    let (f, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
-    if file_len > MAX_IN_MEMORY_FILE_BYTES {
-        return Err(CryptError::Format(format!(
-            "Input file '{}' ({} bytes) exceeds in-memory encryption limit ({} bytes)",
-            sanitize_for_terminal(&input.display().to_string()),
-            file_len,
-            MAX_IN_MEMORY_FILE_BYTES
-        )));
-    }
+    let (in_file, _file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
 
     // 确定输出路径并执行前置冲突与输入/关联密钥同文件自覆盖预检
     let out_path = match output {
@@ -270,73 +187,68 @@ pub fn encrypt_file_with_pubkey_bytes(
     let pub_bytes_array = *recipient_pub_bytes;
     let recipient_public = X25519PublicKey::from(pub_bytes_array);
 
-    // 直接将明文读入含 SCFv2 内层头与 16B Poly1305 标签预留空间的单份 Zeroizing 缓冲，避免明文/内层/密文三份驻留
-    let inner_header_len = 1 + 1 + if signing_key.is_some() { 32 + 64 } else { 0 } + 8;
-    let (mut payload_buf, pt_len) =
-        read_and_pad_into_single_buffer(f, file_len, input, inner_header_len)?;
-
-    // 生成临时 X25519 密钥对用于密钥交换
+    // 生成临时 X25519 密钥对并派生页隔离 64B 流密钥 (K_enc || K_cmt)
     let ephemeral_secret = EphemeralSecret::random_from_rng(OsRng);
     let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
     let ephemeral_public_bytes = ephemeral_public.to_bytes();
 
-    // 执行密钥交换，得到共享密钥（EphemeralSecret 在此被消费并自动清零）
     let shared_secret = ephemeral_secret.diffie_hellman(&recipient_public);
-    // 拒绝低阶点/全零共享密钥 (L-1)
     if !shared_secret.was_contributory() {
         return Err(CryptError::Key(
             "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
         ));
     }
     let shared_secret_bytes = LockedArray::<32>::from_slice(shared_secret.as_bytes())?;
-
-    // 原地写入 SCFv2 内层头部（含签名与公钥，彻底阻止外层无密钥的已知明文离线验证与指纹泄漏）
-    payload_buf[0] = PUBENC_V2_INNER_VERSION;
-    let mut idx = 1usize;
-    if let Some(sk) = signing_key {
-        let transcript = build_pubenc_v2_sig_transcript(
-            &ephemeral_public_bytes,
-            &pub_bytes_array,
-            &payload_buf[inner_header_len..inner_header_len + pt_len],
-        );
-        let sig_bytes = Zeroizing::new(sk.sign(&*transcript).to_bytes());
-        let vk = sk.verifying_key();
-        payload_buf[idx] = PUBENC_FLAG_HAS_SIGNATURE;
-        idx += 1;
-        payload_buf[idx..idx + 32].copy_from_slice(&vk.to_bytes());
-        idx += 32;
-        payload_buf[idx..idx + 64].copy_from_slice(&*sig_bytes);
-        idx += 64;
-    } else {
-        payload_buf[idx] = 0x00;
-        idx += 1;
-    }
-    payload_buf[idx..idx + 8].copy_from_slice(&(pt_len as u64).to_be_bytes());
-
-    // 使用 HKDF 从共享密钥派生与临时公钥、接收者公钥共同绑定的页隔离锁页对称加密密钥
-    let sym_key_array = derive_pubenc_v2_symmetric_key_locked(
-        &shared_secret_bytes,
-        &ephemeral_public_bytes,
-        &pub_bytes_array,
-    )?;
+    let stream_keys =
+        derive_scfv3_stream_keys(&shared_secret_bytes, &ephemeral_public_bytes, &pub_bytes_array)?;
     drop(shared_secret_bytes);
 
-    // 生成随机 nonce
-    let mut nonce = [0u8; XNONCE_LEN];
-    OsRng.fill_bytes(&mut nonce);
+    let mut nonce_prefix = [0u8; STREAM_NONCE_PREFIX_LEN];
+    OsRng.fill_bytes(&mut nonce_prefix);
 
     // 外层 AAD 仅绑定版本与临时公钥，绝不暴露签名存在性、签名者公钥或文件名 (M-3)
-    let aad_str = format!("v=2|ephemeral_pub={}", hex::encode(ephemeral_public_bytes));
-    let aad_bytes = aad_str.as_bytes();
+    let aad_str = format!("v=3|ephemeral_pub={}", hex::encode(ephemeral_public_bytes));
+    let (header_bytes, header_hash) =
+        encode_scfv3_header(&ephemeral_public_bytes, &nonce_prefix, aad_str.as_bytes())?;
 
-    // 使用 XChaCha20-Poly1305 原地加密内层载荷并追加 16B 标签（零额外大缓冲分配）
-    encrypt_in_place_with_aad(&sym_key_array, &nonce, aad_bytes, &mut payload_buf)?;
-    drop(sym_key_array);
+    let trailer_base_len =
+        if signing_key.is_some() { 1 + 8 + 8 + 1 + 32 + 64 } else { 1 + 8 + 8 + 1 };
+    let mut reader = BufReader::with_capacity(128 * 1024, in_file);
 
-    // 直接分段写入 SCFv2 头部与原地密文体，避免额外分配整份密文大小的打包缓冲
-    let header =
-        encode_pubenc_v2_header(&ephemeral_public_bytes, &nonce, aad_bytes, payload_buf.len())?;
-    write_file_slices_strict_with_options(&out_path, &[&header, &payload_buf], force)?;
+    write_file_strict_stream::<CryptError, _>(&out_path, force, |out_file| {
+        let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
+        writer.write_all(&header_bytes)?;
+        encrypt_stream_chunks(
+            &mut reader,
+            &mut writer,
+            &stream_keys,
+            &nonce_prefix,
+            &header_hash,
+            trailer_base_len,
+            |total_pt_len, data_chunks, pt_sha256, tail_pad| {
+                let sig_opt = signing_key.map(|sk| {
+                    let transcript = build_scfv3_sig_transcript(
+                        &ephemeral_public_bytes,
+                        &pub_bytes_array,
+                        &header_hash,
+                        total_pt_len,
+                        pt_sha256,
+                    );
+                    let sig_bytes = Zeroizing::new(sk.sign(&*transcript).to_bytes());
+                    PubencSignature {
+                        verifying_key: sk.verifying_key().to_bytes(),
+                        signature: *sig_bytes,
+                    }
+                });
+                pack_scfv3_trailer(total_pt_len, data_chunks, sig_opt.as_ref(), tail_pad)
+            },
+        )?;
+        writer.flush()?;
+        let inner_file = writer.into_inner().map_err(|e| CryptError::Io(e.into_error()))?;
+        inner_file.sync_all()?;
+        Ok(())
+    })?;
+    drop(stream_keys);
 
     Ok(out_path)
 }
@@ -361,28 +273,18 @@ pub fn encrypt_file_with_key_in_dir(
     )
 }
 
-/// 两阶段纯口令对称加密事务句柄（SGPGv2）：
-/// - 阶段 1 (`prepare`) 在提示口令前打开单句柄普通文件、校验 512 MiB 上限、锁定输出路径并预检冲突/自覆盖；
-/// - 阶段 2 (`execute`) 消费句柄，在校验口令长度并派生锁页密钥后原地加密并落盘。
+/// 两阶段纯口令对称加密事务句柄（`SGPGv3` STREAM + CTX）：
+/// - 阶段 1 (`prepare`) 在提示口令前打开单句柄普通文件、锁定输出路径并预检冲突/自覆盖（无 512 MiB 上限）；
+/// - 阶段 2 (`execute`) 消费句柄，在校验口令长度并派生锁页流密钥后按 64 KiB 分块流式加密落盘。
 pub struct PreparedSymmetricEncrypt {
-    input_path: PathBuf,
     input_file: File,
-    file_len: u64,
     out_path: PathBuf,
     force: bool,
 }
 
 impl PreparedSymmetricEncrypt {
     pub fn prepare(input: &Path, output: Option<&Path>, force: bool) -> Result<Self, CryptError> {
-        let (input_file, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
-        if file_len > MAX_IN_MEMORY_FILE_BYTES {
-            return Err(CryptError::Format(format!(
-                "Input file '{}' ({} bytes) exceeds in-memory encryption limit ({} bytes)",
-                sanitize_for_terminal(&input.display().to_string()),
-                file_len,
-                MAX_IN_MEMORY_FILE_BYTES
-            )));
-        }
+        let (input_file, _file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
 
         let out_path = match output {
             Some(p) => p.to_path_buf(),
@@ -390,7 +292,7 @@ impl PreparedSymmetricEncrypt {
         };
         preflight_check_output_path(Some(input), &out_path, force)?;
 
-        Ok(Self { input_path: input.to_path_buf(), input_file, file_len, out_path, force })
+        Ok(Self { input_file, out_path, force })
     }
 
     pub fn output_path(&self) -> &Path {
@@ -406,43 +308,46 @@ impl PreparedSymmetricEncrypt {
 
         let mut salt = [0u8; SALT_LEN];
         OsRng.fill_bytes(&mut salt);
-        let mut nonce = [0u8; XNONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        let mut nonce_prefix = [0u8; STREAM_NONCE_PREFIX_LEN];
+        OsRng.fill_bytes(&mut nonce_prefix);
 
-        // 先完成 Argon2id 派生并释放 64 MiB 工作内存，再分配单份明文/密文缓冲避免二者叠加峰值 RSS
-        let sym_key = derive_key_locked(password, &salt, mem_kib, t_cost, p_cost)?;
+        // 先完成 Argon2id 派生并立即释放 64 MiB 工作内存，再扩展 64B 页隔离流密钥
+        let argon_key = derive_key_locked(password, &salt, mem_kib, t_cost, p_cost)?;
+        let stream_keys = derive_sgpgv3_stream_keys(&argon_key, &salt)?;
+        drop(argon_key);
 
-        let (mut payload_buf, pt_len) =
-            read_and_pad_into_single_buffer(self.input_file, self.file_len, &self.input_path, 9)?;
-        payload_buf[0] = SGPG_V2_INNER_VERSION;
-        payload_buf[1..9].copy_from_slice(&(pt_len as u64).to_be_bytes());
+        // AAD 仅绑定 `type=file|v=3` 实现与私钥备份 (`type=ed25519` / `type=x25519`) 的严格域分离，不泄漏文件名 (M-3)
+        let aad_bytes = b"type=file|v=3";
+        let (header_bytes, header_hash) =
+            encode_sgpgv3_header(mem_kib, t_cost, p_cost, &salt, &nonce_prefix, aad_bytes)?;
 
-        // AAD 仅绑定 `type=file|v=2` 实现与私钥备份 (`type=ed25519` / `type=x25519`) 的严格域分离，不泄漏文件名 (M-3)
-        let aad_bytes = b"type=file|v=2";
-        encrypt_in_place_with_aad(&sym_key, &nonce, aad_bytes, &mut payload_buf)?;
-        drop(sym_key);
-
-        let header = encode_encrypted_blob_header(
-            MAGIC_V2,
-            mem_kib,
-            t_cost,
-            p_cost,
-            &salt,
-            &nonce,
-            aad_bytes,
-            payload_buf.len(),
-        )?;
-        write_file_slices_strict_with_options(
-            &self.out_path,
-            &[&header, &payload_buf],
-            self.force,
-        )?;
+        let mut reader = BufReader::with_capacity(128 * 1024, self.input_file);
+        write_file_strict_stream::<CryptError, _>(&self.out_path, self.force, |out_file| {
+            let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
+            writer.write_all(&header_bytes)?;
+            encrypt_stream_chunks(
+                &mut reader,
+                &mut writer,
+                &stream_keys,
+                &nonce_prefix,
+                &header_hash,
+                1 + 8 + 8,
+                |total_pt_len, data_chunks, _sha, tail_pad| {
+                    pack_sgpgv3_trailer(total_pt_len, data_chunks, tail_pad)
+                },
+            )?;
+            writer.flush()?;
+            let inner_file = writer.into_inner().map_err(|e| CryptError::Io(e.into_error()))?;
+            inner_file.sync_all()?;
+            Ok(())
+        })?;
+        drop(stream_keys);
 
         Ok(self.out_path)
     }
 }
 
-/// 使用口令直接对称加密文件（Argon2id + XChaCha20-Poly1305，SGPGv2 容器，带随机长度混淆填充，AAD 绑定 `type=file|v=2`）
+/// 使用口令直接对称加密文件（Argon2id + XChaCha20-Poly1305 STREAM + CTX，`SGPGv3` 容器，AAD 绑定 `type=file|v=3`）
 pub fn encrypt_file_symmetric(
     input: &Path,
     password: &str,
@@ -453,12 +358,13 @@ pub fn encrypt_file_symmetric(
     prepared.execute(password)
 }
 
-/// 两阶段纯口令对称解密事务句柄（SGPGv2）：
-/// - 阶段 1 (`prepare`) 在提示口令前单句柄打开密文、流式校验头部/Argon2 成本边界/封闭 AAD 及输出路径；
-/// - 阶段 2 (`execute`) 消费已打开句柄（消除二次 open TOCTOU），完成锁页派生、原地解密与解填充后落盘。
+/// 两阶段纯口令对称解密事务句柄（`SGPGv3` STREAM + CTX + `128 MiB` 双模先验后显）：
+/// - 阶段 1 (`prepare`) 在提示口令前单句柄打开密文、流式校验头部/Argon2 成本边界/封闭 AAD 及输出路径，前置拒绝已退役的 `SGPGv1 type=file` / `SGPGv2` 与私钥备份；
+/// - 阶段 2 (`execute`) 消费已打开句柄，派生锁页流密钥并按 `128 MiB` 阈值执行纯内存或隐藏暂存文件解密，仅在全部 CTX 与末尾帧认证通过后发布。
 pub struct PreparedSymmetricDecrypt {
     input_file: File,
-    header: SgpgHeader,
+    file_len: u64,
+    header: Sgpgv3Header,
     out_path: PathBuf,
     force: bool,
 }
@@ -466,14 +372,6 @@ pub struct PreparedSymmetricDecrypt {
 impl PreparedSymmetricDecrypt {
     pub fn prepare(input: &Path, output: Option<&Path>, force: bool) -> Result<Self, CryptError> {
         let (mut f, file_len) = open_regular_file_nonblocking(input, "Encrypted file not found")?;
-        if file_len > MAX_IN_MEMORY_CONTAINER_BYTES {
-            return Err(CryptError::Format(format!(
-                "Encrypted file '{}' ({} bytes) exceeds in-memory decryption limit ({} bytes)",
-                sanitize_for_terminal(&input.display().to_string()),
-                file_len,
-                MAX_IN_MEMORY_CONTAINER_BYTES
-            )));
-        }
 
         let out_path = match output {
             Some(p) => p.to_path_buf(),
@@ -489,79 +387,83 @@ impl PreparedSymmetricDecrypt {
             }
             Err(e) => return Err(CryptError::Io(e)),
         }
-        let version = if &magic_buf == MAGIC {
-            1u8
-        } else if &magic_buf == MAGIC_V2 {
-            2u8
-        } else {
-            return Err(CryptError::Format("bad magic".into()));
-        };
 
-        let hdr = read_sgpg_header_after_magic(&mut f, file_len, version)?;
-        let aad_map = parse_aad_map(&hdr.aad)
-            .map_err(|e| CryptError::Format(format!("Invalid SGPGv{} AAD: {}", hdr.version, e)))?;
-
-        match aad_map.get("type").map(String::as_str) {
-            Some("file") => {}
-            Some(other) => {
-                return Err(CryptError::Key(format!(
+        if &magic_buf == MAGIC {
+            // 识别 SGPGv1 子类型：私钥备份给出域分离指引，已退役的 SGPGv1 type=file 明确报错
+            let hdr = read_sgpg_header_after_magic(&mut f, file_len, 1)?;
+            let aad_map = parse_aad_map(&hdr.aad)
+                .map_err(|e| CryptError::Format(format!("Invalid SGPGv1 AAD: {}", e)))?;
+            return match aad_map.get("type").map(String::as_str) {
+                Some("file") => Err(CryptError::Format(
+                    "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv3"
+                        .into(),
+                )),
+                Some(other) => Err(CryptError::Key(format!(
                     "Refusing to decrypt key backup (type='{}') as a regular file — use 'decrypt-private-key' instead",
                     sanitize_for_terminal(other)
-                )));
-            }
-            None => {
-                return Err(CryptError::Format(format!(
-                    "Missing 'type=file' in SGPGv{} AAD",
-                    hdr.version
-                )));
-            }
+                ))),
+                None => Err(CryptError::Format("Missing 'type=file' in SGPGv1 AAD".into())),
+            };
         }
-
-        if hdr.version != 2 {
+        if &magic_buf == LEGACY_SGPGV2_MAGIC {
             return Err(CryptError::Format(
-                "Legacy unpadded SGPGv1 symmetric file (.enc) format has been retired; re-encrypt with SGPGv2"
+                "Legacy SGPGv2 (.enc) container format has been retired in v3.0; decrypt with YaCrypt v2.1 and re-encrypt with SGPGv3"
                     .into(),
             ));
         }
-        if aad_map.get("v").map(String::as_str) != Some("2") || aad_map.len() != 2 {
-            return Err(CryptError::Format(
-                "Invalid SGPGv2 AAD: expected exact closed keyset 'type=file|v=2'".into(),
-            ));
+        if &magic_buf != MAGIC_V3 {
+            return Err(CryptError::Format("bad magic — not a valid SGPGv3 file".into()));
         }
+
+        let hdr = read_sgpgv3_header_after_magic(&mut f, file_len)?;
         validate_argon2_params(hdr.mem_kib, hdr.t_cost, hdr.p_cost).map_err(CryptError::Key)?;
 
-        Ok(Self { input_file: f, header: hdr, out_path, force })
+        Ok(Self { input_file: f, file_len, header: hdr, out_path, force })
     }
 
     pub fn output_path(&self) -> &Path {
         &self.out_path
     }
 
-    pub fn execute(mut self, password: &str) -> Result<PathBuf, CryptError> {
-        // 先完成 Argon2id 派生并释放工作块，再按精确长度读入单份密文体原地解密，避免工作块叠加与 EOF 探测扩容
-        let sym_key = derive_key_locked(
+    /// 消费已预检句柄执行 `SGPGv3` 解密（默认使用 `128 MiB` 内存/暂存文件双模阈值）
+    pub fn execute(self, password: &str) -> Result<PathBuf, CryptError> {
+        self.execute_with_threshold(password, DECRYPT_IN_MEMORY_THRESHOLD_BYTES)
+    }
+
+    pub(crate) fn execute_with_threshold(
+        self,
+        password: &str,
+        in_memory_threshold: u64,
+    ) -> Result<PathBuf, CryptError> {
+        let argon_key = derive_key_locked(
             password,
             &self.header.salt,
             self.header.mem_kib,
             self.header.t_cost,
             self.header.p_cost,
         )?;
+        let stream_keys = derive_sgpgv3_stream_keys(&argon_key, &self.header.salt)?;
+        drop(argon_key);
 
-        let mut ct_buf =
-            read_exact_ciphertext_and_check_eof(&mut self.input_file, self.header.ciphertext_len)?;
+        let mut reader = BufReader::with_capacity(128 * 1024, self.input_file);
+        let mut sink =
+            DecryptSink::open_for_size(self.file_len, in_memory_threshold, &self.out_path)?;
+        let _trailer = decrypt_stream_to_sink(
+            &mut reader,
+            &stream_keys,
+            &self.header.nonce_prefix,
+            &self.header.header_hash,
+            false,
+            &mut sink,
+        )?;
+        drop(stream_keys);
 
-        decrypt_in_place_with_aad(&sym_key, &self.header.nonce, &self.header.aad, &mut ct_buf)?;
-        drop(sym_key);
-
-        let pt_slice = unpad_sgpg_v2_plaintext(&ct_buf)?;
-        write_file_strict_with_options(&self.out_path, pt_slice, self.force)?;
-        drop(ct_buf);
-
+        sink.commit(&self.out_path, self.force)?;
         Ok(self.out_path)
     }
 }
 
-/// 解密使用 `encrypt_file_symmetric` 加密的 `SGPGv2` 对称文件（强制校验封闭 AAD `type=file|v=2`；拒绝私钥备份与已下线的无填充 `SGPGv1 type=file`）
+/// 解密使用 `encrypt_file_symmetric` 加密的 `SGPGv3` 对称文件（强制校验封闭 AAD `type=file|v=3` 与 CTX 承诺；拒绝私钥备份与已下线的 `SGPGv1 type=file` / `SGPGv2`）
 pub fn decrypt_file_symmetric(
     input: &Path,
     password: &str,
@@ -594,9 +496,9 @@ mod tests {
             enc_path
         );
 
-        // Ensure SGPGv2 magic + padded size hiding + no filename leaked in the blob
+        // Ensure SGPGv3 magic + padded size hiding + no filename leaked in the blob
         let raw_blob = std::fs::read(&enc_path).unwrap();
-        assert!(raw_blob.starts_with(crate::constants::MAGIC_V2));
+        assert!(raw_blob.starts_with(crate::constants::MAGIC_V3));
         assert!(raw_blob.len() > 1024);
         assert!(!String::from_utf8_lossy(&raw_blob).contains("notes.txt"));
 
@@ -610,6 +512,19 @@ mod tests {
         decrypt_file_symmetric(&empty_enc, pw, Some(&empty_dec), false).unwrap();
         assert_eq!(std::fs::read(&empty_dec).unwrap(), b"");
 
+        // Multi-chunk (>64 KiB) symmetric streaming roundtrip + TempFile mode (threshold=512)
+        let multi_in = dir.join("multi.bin");
+        let multi_data: Vec<u8> = (0..(140 * 1024)).map(|i| ((i * 17) % 251) as u8).collect();
+        std::fs::write(&multi_in, &multi_data).unwrap();
+        let multi_enc = dir.join("multi.enc");
+        let multi_dec = dir.join("multi_out.bin");
+        encrypt_file_symmetric(&multi_in, pw, Some(&multi_enc), false).unwrap();
+        PreparedSymmetricDecrypt::prepare(&multi_enc, Some(&multi_dec), false)
+            .unwrap()
+            .execute_with_threshold(pw, 512)
+            .unwrap();
+        assert_eq!(std::fs::read(&multi_dec).unwrap(), multi_data);
+
         // Wrong password fails
         let dec_out = dir.join("notes_out.txt");
         assert!(
@@ -622,9 +537,9 @@ mod tests {
         assert_eq!(got_out, dec_out);
         assert_eq!(std::fs::read(&dec_out).unwrap(), b"symmetric secret payload");
 
-        // Retired format: legacy unpadded SGPGv1 (type=file) MUST be rejected by both inspect_file and decrypt_file_symmetric
+        // Retired formats: legacy SGPGv1 (type=file) & SGPGv2 MUST be rejected fail-closed
         let legacy_salt = [0x44u8; SALT_LEN];
-        let legacy_nonce = [0x55u8; XNONCE_LEN];
+        let legacy_nonce = [0x55u8; crate::constants::XNONCE_LEN];
         let legacy_key = crate::crypto::derive_key(pw, &legacy_salt, 256, 1, 1).unwrap();
         let legacy_ct = crate::crypto::encrypt_with_aad(
             &legacy_key,
@@ -646,19 +561,28 @@ mod tests {
         let legacy_enc = dir.join("legacy.enc");
         let legacy_dec = dir.join("legacy_dec.txt");
         std::fs::write(&legacy_enc, &legacy_blob).unwrap();
-        let err_insp_leg = crate::workflow::inspect_file(&legacy_enc).unwrap_err();
-        assert!(
-            err_insp_leg.to_string().contains("retired"),
-            "inspect_file must reject retired SGPGv1 type=file, got: {}",
-            err_insp_leg
-        );
-        let err_dec_leg =
-            decrypt_file_symmetric(&legacy_enc, pw, Some(&legacy_dec), false).unwrap_err();
-        assert!(
-            err_dec_leg.to_string().contains("retired"),
-            "decrypt_file_symmetric must reject retired SGPGv1 type=file, got: {}",
-            err_dec_leg
-        );
+        assert!(crate::workflow::inspect_file(&legacy_enc)
+            .unwrap_err()
+            .to_string()
+            .contains("retired"));
+        assert!(decrypt_file_symmetric(&legacy_enc, pw, Some(&legacy_dec), false)
+            .unwrap_err()
+            .to_string()
+            .contains("retired"));
+        assert!(!legacy_dec.exists());
+
+        let mut legacy_v2_blob = legacy_blob;
+        legacy_v2_blob[..6].copy_from_slice(b"SGPGv2");
+        let legacy_v2_enc = dir.join("legacy_v2.enc");
+        std::fs::write(&legacy_v2_enc, &legacy_v2_blob).unwrap();
+        assert!(crate::workflow::inspect_file(&legacy_v2_enc)
+            .unwrap_err()
+            .to_string()
+            .contains("retired in v3.0"));
+        assert!(decrypt_file_symmetric(&legacy_v2_enc, pw, Some(&legacy_dec), false)
+            .unwrap_err()
+            .to_string()
+            .contains("retired in v3.0"));
         assert!(!legacy_dec.exists());
 
         // Domain separation: an SGPGv1 key backup (type=ed25519) MUST be rejected by decrypt_file_symmetric
@@ -668,11 +592,11 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("Refusing to decrypt key backup"));
 
-        // Public-key encryption writes SCFv2 with flags=0x00 and no plaintext sig_vk / size leak
+        // Public-key encryption writes SCFv3 with flags=0x00 and no plaintext sig_vk / size leak
         let out_pub =
             encrypt_file_with_key(&input, &keys.x25519_pub_path, None, None, false).unwrap();
         let raw_pub = std::fs::read(&out_pub).unwrap();
-        assert!(raw_pub.starts_with(crate::constants::PUBENC_V2_MAGIC));
+        assert!(raw_pub.starts_with(crate::constants::PUBENC_V3_MAGIC));
         assert_eq!(raw_pub[5], 0x00);
         assert!(raw_pub.len() > 1024);
 
@@ -736,32 +660,6 @@ mod tests {
         .unwrap_err();
         assert!(err_same_pub.to_string().contains("same file inode"));
         assert_eq!(std::fs::read(&keys.x25519_pub_path).unwrap(), pub_before);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn read_and_pad_handles_concurrent_file_growth_via_grow_zeroizing_vec() {
-        let dir = std::env::temp_dir().join(format!("yacrypt_grow_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Write 80 KiB payload (> 64 KiB read chunk & > initial 1 KiB padding floor)
-        // but simulate a concurrent file that reported file_len=16 bytes at open time.
-        let path = dir.join("growing.bin");
-        let payload: Vec<u8> = (0..(80 * 1024)).map(|i| (i % 251) as u8).collect();
-        std::fs::write(&path, &payload).unwrap();
-        let f = File::open(&path).unwrap();
-
-        let header_len = 9usize;
-        let (buf, actual_len) = read_and_pad_into_single_buffer(f, 16, &path, header_len).unwrap();
-        assert_eq!(actual_len, payload.len());
-        assert_eq!(&buf[header_len..header_len + actual_len], payload.as_slice());
-        assert!(buf.len() >= header_len + actual_len);
-        assert!(
-            buf.capacity() >= buf.len() + 16,
-            "must preserve >= 16 bytes spare capacity for in-place Poly1305 tag"
-        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

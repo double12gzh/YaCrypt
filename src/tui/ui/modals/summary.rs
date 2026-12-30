@@ -14,41 +14,42 @@ use yacrypt_core::utils::sanitize_for_terminal;
 
 fn summary_title_and_mode(kind: &SummaryKind, lang: UiLang) -> (&'static str, &'static str) {
     match (kind, lang) {
-        (SummaryKind::EncryptNewKeypair, UiLang::En) => {
-            (" ✅ Encryption Completed ", "Hybrid Public-Key + Ed25519 Signature (Fresh Keypair)")
-        }
+        (SummaryKind::EncryptNewKeypair, UiLang::En) => (
+            " ✅ Encryption Completed ",
+            "Hybrid Public-Key + Ed25519 Signature (SCFv3 · Fresh Keypair)",
+        ),
         (SummaryKind::EncryptNewKeypair, UiLang::Zh) => {
-            (" ✅ 加密已完成 ", "SCFv2 非对称公钥混合加密 + 内层加密 Ed25519 签名（新建密钥对）")
+            (" ✅ 加密已完成 ", "SCFv3 非对称公钥混合加密 + 内层加密 Ed25519 签名（新建密钥对）")
         }
         (SummaryKind::EncryptExistingSigned, UiLang::En) => {
-            (" ✅ Encryption Completed ", "Hybrid Public-Key + Encrypted Ed25519 Signature (SCFv2)")
+            (" ✅ Encryption Completed ", "Hybrid Public-Key + Encrypted Ed25519 Signature (SCFv3)")
         }
         (SummaryKind::EncryptExistingSigned, UiLang::Zh) => {
-            (" ✅ 加密已完成 ", "SCFv2 非对称公钥混合加密 + 内层加密 Ed25519 签名")
+            (" ✅ 加密已完成 ", "SCFv3 非对称公钥混合加密 + 内层加密 Ed25519 签名")
         }
         (SummaryKind::EncryptExistingUnsigned, UiLang::En) => {
-            (" ✅ Encryption Completed ", "Hybrid Public-Key Only — Unsigned (SCFv2)")
+            (" ✅ Encryption Completed ", "Hybrid Public-Key Only — Unsigned (SCFv3)")
         }
         (SummaryKind::EncryptExistingUnsigned, UiLang::Zh) => {
-            (" ✅ 加密已完成 ", "SCFv2 非对称公钥混合加密（无签名，长度混淆填充）")
+            (" ✅ 加密已完成 ", "SCFv3 非对称公钥混合加密（无签名，长度混淆填充）")
         }
         (SummaryKind::EncryptSymmetric, UiLang::En) => {
-            (" ✅ Encryption Completed ", "Symmetric Password-Only Encryption (SGPGv2)")
+            (" ✅ Encryption Completed ", "Symmetric Password-Only Encryption (SGPGv3)")
         }
         (SummaryKind::EncryptSymmetric, UiLang::Zh) => {
-            (" ✅ 加密已完成 ", "SGPGv2 纯口令对称加密（无需私钥，含长度混淆填充）")
+            (" ✅ 加密已完成 ", "SGPGv3 纯口令对称加密（无需私钥，STREAM + CTX）")
         }
         (SummaryKind::DecryptPubenc, UiLang::En) => (
             " ✅ Decryption & Verification Completed ",
-            "Hybrid Public-Key Decryption (SCFv2, Verified Before Write)",
+            "Hybrid Public-Key Decryption (SCFv3, Verified Before Visible)",
         ),
         (SummaryKind::DecryptPubenc, UiLang::Zh) => {
-            (" ✅ 解密与验签已完成 ", "SCFv2 非对称公钥解密（已先验签后落盘）")
+            (" ✅ 解密与验签已完成 ", "SCFv3 非对称公钥解密（已先验签后发布）")
         }
         (SummaryKind::DecryptSymmetric, UiLang::En) => {
-            (" ✅ Decryption Completed ", "Symmetric Password-Only Decryption (SGPGv2)")
+            (" ✅ Decryption Completed ", "Symmetric Password-Only Decryption (SGPGv3)")
         }
-        (SummaryKind::DecryptSymmetric, UiLang::Zh) => (" ✅ 解密已完成 ", "SGPGv2 纯口令对称解密"),
+        (SummaryKind::DecryptSymmetric, UiLang::Zh) => (" ✅ 解密已完成 ", "SGPGv3 纯口令对称解密"),
     }
 }
 

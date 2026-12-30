@@ -247,8 +247,8 @@ fn encrypt_recipient_label(app: &TuiApp, ext_idx: usize) -> String {
     } else if app.enc_key_choice == 1 {
         app.lang
             .pick(
-                "<🔐 Symmetric Password Only (.enc / SGPGv2)>",
-                "<🔐 纯口令对称加密 (.enc / SGPGv2，跨机单文件)>",
+                "<🔐 Symmetric Password Only (.enc / SGPGv3)>",
+                "<🔐 纯口令对称加密 (.enc / SGPGv3，流式跨机单文件)>",
             )
             .to_string()
     } else if app.enc_key_choice >= 2 && app.enc_key_choice < ext_idx {
@@ -482,7 +482,7 @@ pub(super) fn render_encrypt_tab(frame: &mut Frame, app: &TuiApp, area: Rect) {
 
     let panel = Paragraph::new(lines)
         .block(Block::default().borders(Borders::ALL).title(app.lang.pick(
-            " File Encryption (Decoupled Recipient & Own Signing Key | Symmetric SGPGv2) ",
+            " File Encryption (Decoupled Recipient & Own Signing Key | Symmetric SGPGv3) ",
             " 文件加密（非对称公钥 .pubenc 可分离签名 | 纯口令对称 .enc） ",
         )))
         .wrap(Wrap { trim: false });
@@ -641,8 +641,8 @@ fn push_pubenc_inspect_lines(
     has_explicit_signer: bool,
 ) {
     lines.push(Line::from(match app.lang {
-        UiLang::En => "  • Container Format:   SCFv2 (Hybrid · Hidden Sig/Len)",
-        UiLang::Zh => "  • 容器格式:           SCFv2 (公钥混合加密 · 内层防比对签名与长度填充)",
+        UiLang::En => "  • Container Format:   SCFv3 (Hybrid · STREAM + CTX)",
+        UiLang::Zh => "  • 容器格式:           SCFv3 (公钥混合 · STREAM 分块 + CTX 承诺)",
     }));
     lines.push(Line::from(format!(
         "  • {} {}",
@@ -687,8 +687,8 @@ fn push_sgpg_inspect_lines(
     has_explicit_signer: bool,
 ) {
     lines.push(Line::from(match (info.format_version, app.lang) {
-        (2, UiLang::En) => "  • Container Format:   SGPGv2 (Symmetric · Length-Hiding)",
-        (2, UiLang::Zh) => "  • 容器格式:           SGPGv2 (Argon2id 口令保护 · 长度混淆填充)",
+        (3, UiLang::En) => "  • Container Format:   SGPGv3 (Symmetric · STREAM + CTX)",
+        (3, UiLang::Zh) => "  • 容器格式:           SGPGv3 (Argon2id 口令保护 · STREAM + CTX)",
         (_, UiLang::En) => "  • Container Format:   SGPGv1 (Key Backup Container)",
         (_, UiLang::Zh) => "  • 容器格式:           SGPGv1 (Argon2id 私钥备份容器)",
     }));

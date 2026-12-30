@@ -7,18 +7,19 @@
 `YaCrypt` is a secure file encryption/decryption CLI tool and interactive terminal workbench (TUI) built with modern cryptographic primitives, structured as a `yacrypt-core` (pure data-driven cryptographic library) + `yacrypt` (CLI & Ratatui TUI dual frontend) Cargo workspace.
 
 **Tech Stack:**
-- **Key Derivation**: Argon2id (GPU/ASIC resistant)
-- **Symmetric Encryption**: XChaCha20-Poly1305 (AEAD, 24-byte nonce)
+- **Key Derivation**: Argon2id (RFC 9106 uniform default `m=64 MiB, t=3, p=4`, GPU/ASIC resistant)
+- **Symmetric Encryption**: XChaCha20-Poly1305 STREAM (64 KiB chunked AEAD + 32B CTX CMT-4 key commitment)
 - **Key Exchange**: X25519 ECDH + HKDF-SHA256
 - **Digital Signature**: Ed25519
+- **Public Key Encoding**: BIP-350 Bech32m self-describing keys (`ycxpub1...` / `ycedpub1...`, read-compatible with legacy Base64 `.asc`)
 - **Interactive Frontends**: Clap CLI + Ratatui / Crossterm TUI
-- **Memory Protection**: zeroize + mlockall (Linux)
+- **Memory Protection**: Page-isolated `mlock` (`LockedBytes` / `LockedArray<N>`) + `zeroize` + `RLIMIT_CORE=0`
 
 ## Requirements
 
 - Rust 1.88+ (Edition 2021)
 - Linux / macOS
-- Single-shot in-memory processing limit: `512 MiB` plaintext / `576 MiB` container (larger inputs are rejected preflight before KDF to prevent OOM)
+- **Streaming large-file support**: `SCFv3` / `SGPGv3` stream encryption in 64 KiB chunks with O(1) RAM (no 512 MiB cap); decryption automatically switches at `128 MiB` between pure-RAM buffering (`<= 128 MiB`, zero unverified bytes touch disk) and same-directory hidden `0600` temp-file atomic publish (`> 128 MiB`, visible only after full CTX & signature verification)
 
 ## Installation
 
@@ -53,8 +54,8 @@ yacrypt tui
 
 Includes 4 integrated views and global shortcuts (switch views with `1`-`4` or `Tab` / `Shift+Tab`, press `?` / `F1` to open the built-in File Guide explaining every file's role, audience, secrecy level, and cross-machine usage, press `Shift+L` / `F2` to toggle **English / 中文** live with preference persisted, quit safely and zeroize password buffers with `q` / `Ctrl+C`, close modals or exit edit mode with `Esc`):
 - **`[1] Keyring`**: Automatically scans `keystore/`, displaying all keypair fingerprints, local labels, and Ed25519/X25519 file completeness with **inline role & secrecy annotations**; press `Enter` on a non-empty keyring to select the highlighted key as encryption recipient and switch to `[2] Encrypt`, press `n` at any time to generate a new keypair in a modal (`Enter` also opens it when the keyring is empty, with optional local `0600` alias), `e` to export a self-signed combined public key bundle (default `yacrypt_pubkey_<FP16>.asc`), `i` to verify & import a peer's public key bundle, `l` to set/clear a local key label, `p` to rotate the local private keypair backup password, or `r` to refresh.
-- **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv2`)**; fresh `.pubenc` (`SCFv2`) ciphertexts conceal Ed25519 signatures inside AEAD, and both `.pubenc` (`SCFv2`) and `.enc` (`SGPGv2`) apply length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
-- **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv2`) or `.enc` (`SGPGv2`) headers without a password as you type or select via `f` / `Ctrl+O`, cross-references local `keystore/` and pins explicit signer trust anchors (never blindly trusting unauthenticated headers to alter key selection), enforces signature verification by default for `.pubenc` prior to writing output, and displays a centered completion & verification summary dialog.
+- **`[2] Encrypt`**: Supports **generating a new keypair & signing**, **encrypting with an existing public key (including inline `ycxpub1...`, optional signing)**, and **symmetric password-only encryption (`.enc` / `SGPGv3`)**; fresh `.pubenc` (`SCFv3`) ciphertexts conceal Ed25519 signatures inside the encrypted final trailer, and both `.pubenc` (`SCFv3`) and `.enc` (`SGPGv3`) use 64 KiB STREAM chunking + 32B CTX key commitment with length-hiding padding by default; displays a centered completion summary dialog upon finishing (showing output file, signature/key fingerprint, and secrecy/cross-machine guidance); press `f` / `Ctrl+O` on path fields to open the built-in File Browser modal, or `Tab` while editing for path auto-completion.
+- **`[3] Decrypt & Verify`**: Automatically inspects `.pubenc` (`SCFv3`) or `.enc` (`SGPGv3`) headers without a password as you type or select via `f` / `Ctrl+O` (rejecting retired legacy formats preflight), cross-references local `keystore/` and pins explicit signer trust anchors (supporting inline `ycedpub1...`, 64-char fingerprint, local label, or `.asc` path; never blindly trusting unauthenticated headers to alter key selection), enforces CTX & Ed25519 signature verification by default for `.pubenc` prior to publishing output, and displays a centered completion & verification summary dialog.
 - **`[4] Password Gen`**: Adjust password length in real time (`12..=1024`, `←` / `→` ±1, `[` / `]` or `PgDn` / `PgUp` ±16), press `Enter` / `g` to generate rejection-sampled high-entropy passwords without modulo bias (`v` to toggle mask, `p` for borderless plain-text copy view, `c` to wipe memory).
 
 ---
@@ -126,13 +127,13 @@ One-click: Generate keypair → Encrypt keys → Sign → Encrypt file (outputs 
 yacrypt encrypt <file> [--label <alias>] [--output <out>] [--instructions] [--force]
 ```
 
-Encrypt with an existing recipient key or local label (on an interactive TTY, omitting the value after `--key` or `--sign-key` opens a keyring selector; optionally sign with your own `--sign-key`):
+Encrypt with an existing recipient key, inline `ycxpub1...`, or local label (on an interactive TTY, omitting the value after `--key` or `--sign-key` opens a keyring selector; optionally sign with your own `--sign-key`):
 
 ```bash
-yacrypt encrypt <file> --key [x25519_public.asc | label | fp_prefix] [--sign-key [private.asc.enc | label | fp_prefix]] [--output <out>] [--instructions] [--force]
+yacrypt encrypt <file> --key [ycxpub1... | x25519_public.asc | label | fp_prefix] [--sign-key [private.asc.enc | label | fp_prefix]] [--output <out>] [--instructions] [--force]
 ```
 
-Encrypt directly with a password in symmetric mode (`-c` / `--symmetric`, `SGPGv2` padded format, no public/private keys needed, outputs anonymous `<16hex>.enc` by default):
+Encrypt directly with a password in symmetric mode (`-c` / `--symmetric`, `SGPGv3` STREAM + CTX format, no public/private keys needed, outputs anonymous `<16hex>.enc` by default):
 
 ```bash
 yacrypt encrypt <file> -c [--output <out.enc>] [--force]
@@ -140,19 +141,19 @@ yacrypt encrypt <file> -c [--output <out.enc>] [--force]
 
 ### 3. `decrypt` — Decrypt a File (Recommended)
 
-Decrypt hybrid public-key encrypted file (`.pubenc`: `SCFv2` format; requires valid Ed25519 signature by default unless `--allow-unsigned` is passed; `--private-key` may be omitted on an interactive TTY to select from your keyring; `--require-signature` is the default for `.pubenc` and explicitly rejects unsigned `.enc` symmetric files):
+Decrypt hybrid public-key encrypted file (`.pubenc`: `SCFv3` STREAM + CTX format; requires valid Ed25519 signature by default unless `--allow-unsigned` is passed; `--private-key` may be omitted on an interactive TTY to select from your keyring; `--require-signature` is the default for `.pubenc` and explicitly rejects unsigned `.enc` symmetric files):
 
 ```bash
 yacrypt decrypt <file.pubenc> \
     [--private-key <x25519_private_*.asc.enc | label | fp_prefix>] \
-    [--signer <64-hex-fingerprint | label | public_<fp>.asc>] \
+    [--signer <ycedpub1... | 64-hex-fingerprint | label | public_<fp>.asc>] \
     [--require-signature] \
     [--allow-unsigned] \
     [--output <out>] \
     [--force]
 ```
 
-Decrypt symmetric password-encrypted file (`.enc`: auto-detects `SGPGv2` headers without `--private-key`; passing `--require-signature` rejects unsigned `.enc` files):
+Decrypt symmetric password-encrypted file (`.enc`: auto-detects `SGPGv3` headers without `--private-key`; passing `--require-signature` rejects unsigned `.enc` files):
 
 ```bash
 yacrypt decrypt <file.enc> [-c] [-o <out>] [--force]
@@ -160,7 +161,7 @@ yacrypt decrypt <file.enc> [-c] [-o <out>] [--force]
 
 ### 4. `inspect` — Inspect Encrypted File or Key Backup Without a Password
 
-Inspect `.pubenc` (`SCFv2`), `.enc` (`SGPGv2`), or `.asc.enc` (`SGPGv1` key backup) header metadata, algorithm suite, padding status, and Argon2id parameters (`SCFv2` signatures are concealed inside AEAD) without a password, cross-referencing local `keystore/`:
+Inspect `.pubenc` (`SCFv3`), `.enc` (`SGPGv3`), or `.asc.enc` (`SGPGv1` key backup) header metadata, algorithm suite, padding status, and Argon2id parameters (`SCFv3` signatures are concealed inside the encrypted final trailer) without a password, cross-referencing local `keystore/`:
 
 ```bash
 yacrypt inspect <file.pubenc | file.enc | keystore/private_*.asc.enc>
@@ -239,12 +240,12 @@ Generate a random password of specified length (`12..=1024`, default 32 characte
 
 ### 12. `encrypt-file-with-key` — Encrypt with Existing Public Key
 
-`--public-key` and `--sign-key` accept key file paths, local labels, or `>=16`-char fingerprint prefixes; on an interactive TTY, `--public-key` (and the value after `--sign-key`) can be omitted to select from your local keyring (outputs an anonymous random `<16hex>.pubenc` in the input file's directory by default using the `SCFv2` padded container):
+`--public-key` accepts inline Bech32m keys (`ycxpub1...`), key file paths, local labels, or `>=16`-char fingerprint prefixes; `--sign-key` accepts private key paths, labels, or fingerprint prefixes; on an interactive TTY, `--public-key` (and the value after `--sign-key`) can be omitted to select from your local keyring (outputs an anonymous random `<16hex>.pubenc` in the input file's directory by default using the `SCFv3` STREAM + CTX container):
 
 ```bash
 yacrypt encrypt-file-with-key \
     --input document.txt \
-    [--public-key <x25519_public_*.asc | label | fp_prefix>] \
+    [--public-key <ycxpub1... | x25519_public_*.asc | label | fp_prefix>] \
     [--sign-key [private_*.asc.enc | label | fp_prefix]] \
     [--output <out.pubenc>] \
     [--force]
@@ -270,11 +271,12 @@ yacrypt completions <bash|zsh|fish|powershell>
 
 ## Security Design
 
-- Encrypted data files (`.pubenc`: `SCFv2`; `.enc`: `SGPGv2`) and private key backup containers (`.asc.enc`: `SGPGv1`) contain distinct magic headers + version numbers and enforce cryptographic domain separation via the AAD `type` field (`type=file`, `type=ed25519`, `type=x25519`) to prevent format or key-role confusion
-- **Offline known-plaintext comparison resistance (`SCFv2`)**: Fresh `.pubenc` files keep Ed25519 signatures enabled by default, but move both signature and verifying key inside the AEAD ciphertext (Sign-then-Encrypt over a transcript bound to `ephemeral_pub || recipient_pub || SHA256(plaintext)`), keeping outer `flags = 0x00` with no plaintext signature or signer fingerprint exposed
-- **Length-hiding padding by default**: Both `SCFv2` (`.pubenc`) and `SGPGv2` (`.enc`) apply a minimum size floor + `OsRng` random jitter + Padmé alignment before encryption so exact original plaintext byte counts cannot be inferred from ciphertext size
-- The AAD binds only protocol-critical fields (`v`, `ephemeral_pub`, key fingerprint `fp`, payload `type`); any header tampering causes AEAD authentication failure. The AAD carries no filename/identity metadata (not even low-entropy digests, which are dictionary-recoverable — removed entirely in the 2026-10-18 review closure)
-- Ed25519 signature verification and signer fingerprint trust anchor matching are performed **before** writing the file; output is rejected if verification fails or the signer is untrusted
-- All sensitive memory is zeroized immediately after use (including TUI password input buffers and temporary CLI passwords)
-- Output and private key files are written using `create_new` + `O_NOFOLLOW` + `0o600` permissions by default, refusing to follow symlinks, write to non-regular files, or silently overwrite existing files
-- `.pubenc` decryption enforces Ed25519 signature verification by default (do not pass `--allow-unsigned` for untrusted inputs); when receiving files over untrusted channels, pin the expected signer trust anchor with `--signer <64-hex-fingerprint | label | public_<fp>.asc>`, and additionally pass `--require-signature` when the container type itself is untrusted to reject unsigned symmetric `.enc` files
+- Encrypted data files (`.pubenc`: `SCFv3`; `.enc`: `SGPGv3`) and private key backup containers (`.asc.enc`: `SGPGv1`) contain distinct magic headers + version numbers and enforce cryptographic domain separation via the AAD `type` field (`type=file`, `type=ed25519`, `type=x25519`) to prevent format or key-role confusion; legacy `SCFv1` / `SCFv2` / `SGPGv1 type=file` / `SGPGv2` data containers are retired fail-closed to eliminate downgrade attack surface
+- **STREAM chunking + 32B CTX key & header commitment (CMT-4)**: Both `SCFv3` and `SGPGv3` encrypt in 64 KiB STREAM chunks (each using a unique 24B XNonce `nonce_prefix || chunk_index || is_final` and binding `header_hash = SHA256(outer_header)` as chunk AAD), ending with a `0x03` trailer carrying a 32B CTX commitment tag, `total_plaintext_len` / `total_data_chunks` checks, and EOF verification to block multi-key collisions (Invisible Salamanders), reordering, truncation, and trailing injection
+- **Offline known-plaintext comparison resistance (`SCFv3`)**: Fresh `.pubenc` files keep Ed25519 signatures enabled by default, moving both signature and verifying key inside the encrypted final trailer (Sign-then-Encrypt over `ephemeral_pub || recipient_pub || header_hash || total_plaintext_len || SHA256(plaintext)`), keeping outer `flags = 0x00` with no plaintext signature or signer fingerprint exposed
+- **Length-hiding padding & uniform KDF cost by default**: Both `SCFv3` and `SGPGv3` apply a minimum floor + `OsRng` random jitter + Padmé alignment via `0x02` padding chunks and trailer tail padding; Argon2id uses a single uniform RFC 9106 default (`m=64 MiB, t=3, p=4`) with no sensitivity-tier profile flag so outer headers never leak file sensitivity
+- **Self-describing Bech32m public keys**: Newly generated and imported public keys use BIP-350 Bech32m (`ycxpub1...` for X25519, `ycedpub1...` for Ed25519) for cross-machine algorithm separation and checksummed typo protection (with read-only backward compatibility for legacy Base64 `.asc` files)
+- **Verify-Before-Visible dual-mode decryption**: Files `<= 128 MiB` decrypt purely in RAM (`Zeroizing<Vec<u8>>`, zero unverified bytes touch disk); files `> 128 MiB` stream into a same-directory hidden `0600` `.yacrypt_dec_<16hex>` file with RAII cleanup and publish atomically only after CTX, EOF, Ed25519 `verify_strict()`, and trust anchor all pass
+- Sensitive key material is stored in page-isolated locked memory (`LockedBytes` / `LockedArray<N>`) and zeroized immediately after use (including preallocated TUI password buffers)
+- Output and private key files are written using `create_new` + `O_NOFOLLOW` + `0o600` permissions by default, refusing symlinks, non-regular files, and silent overwrites; `--force` over loose-permission targets atomically replaces with a fresh `0600` inode
+- `.pubenc` decryption enforces Ed25519 signature verification by default (do not pass `--allow-unsigned` for untrusted inputs); when receiving files over untrusted channels, pin the expected signer trust anchor with `--signer <ycedpub1... | 64-hex-fingerprint | label | public_<fp>.asc>`, and additionally pass `--require-signature` when the container type itself is untrusted to reject unsigned symmetric `.enc` files

@@ -8,7 +8,6 @@ use super::helpers::{
 use dialoguer::Password;
 use std::path::Path;
 use yacrypt_core::{
-    constants::{MAX_IN_MEMORY_CONTAINER_BYTES, MAX_IN_MEMORY_FILE_BYTES},
     file_ops::{
         encrypt_file_with_key_in_dir, encrypt_file_with_pubkey_bytes,
         preflight_validate_recipient_pubkey, PreparedSymmetricDecrypt, PreparedSymmetricEncrypt,
@@ -19,9 +18,8 @@ use yacrypt_core::{
     },
     pubkey::encode_x25519_pubkey,
     utils::{
-        companion_instructions_path, default_pubenc_output_path,
-        preflight_check_input_file_bounded, preflight_check_output_path,
-        preflight_check_output_path_against, sanitize_for_terminal,
+        companion_instructions_path, default_pubenc_output_path, preflight_check_input_file,
+        preflight_check_output_path, preflight_check_output_path_against, sanitize_for_terminal,
     },
     workflow::{
         encrypt_workflow_with_existing_key_in_dir, encrypt_workflow_with_inline_pubkey,
@@ -39,7 +37,7 @@ pub fn cmd_encrypt_file_with_key_cli(
     sign_key: Option<&str>,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
+    preflight_check_input_file(input, "Input file not found")?;
 
     let pub_key_target = match public_key.filter(|s| !s.trim().is_empty()) {
         Some(arg) => resolve_recipient_key_target(keystore_dir, arg)?,
@@ -127,12 +125,12 @@ pub fn cmd_encrypt_workflow(
     write_instructions: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
+    preflight_check_input_file(input, "Input file not found")?;
 
     if symmetric {
         let prepared = PreparedSymmetricEncrypt::prepare(input, output, force)?;
 
-        println!("🔐 Encrypting file in symmetric password mode (SGPGv2)...");
+        println!("🔐 Encrypting file in symmetric password mode (SGPGv3 STREAM + CTX)...");
         let pass = match prompt_password_confirm("Enter encryption password") {
             Some(p) => p,
             None => return Err("Failed to read encryption password".into()),
@@ -319,13 +317,9 @@ pub fn cmd_decrypt_workflow(
     symmetric: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    preflight_check_input_file_bounded(
-        input,
-        MAX_IN_MEMORY_CONTAINER_BYTES,
-        "Encrypted file not found",
-    )?;
+    preflight_check_input_file(input, "Encrypted file not found")?;
 
-    // 前置流式头部与 AAD 完整性自检：格式错误、非加密文件或 M-1 签名剥离在选钥/输口令之前直接报错
+    // 前置流式头部与 AAD 完整性自检：格式错误、非加密文件或已退役旧格式在选钥/输口令之前直接报错
     let inspected = inspect_file(input)?;
 
     match inspected {
@@ -368,7 +362,7 @@ pub fn cmd_decrypt_workflow(
         }
         InspectedFile::Pubenc(ref p) if symmetric => {
             return Err(format!(
-                "'{}' is a public-key encrypted file (SCFv{} / .pubenc), not a symmetric SGPGv2 file; omit --symmetric and provide --private-key",
+                "'{}' is a public-key encrypted file (SCFv{} / .pubenc), not a symmetric SGPGv3 file; omit --symmetric and provide --private-key",
                 safe_path(input),
                 p.format_version
             )

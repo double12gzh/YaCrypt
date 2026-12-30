@@ -7,18 +7,19 @@
 `YaCrypt` 是一个安全的文件加密/解密命令行工具与交互式终端工作台（TUI），基于现代密码学原语构建，采用 `yacrypt-core`（纯数据驱动核心库）+ `yacrypt`（CLI & Ratatui TUI 双前端）架构。
 
 **技术栈：**
-- **密钥派生**: Argon2id (抗 GPU/ASIC)
-- **对称加密**: XChaCha20-Poly1305 (AEAD, 24 字节 nonce)
+- **密钥派生**: Argon2id (RFC 9106 统一默认 `m=64 MiB, t=3, p=4`，抗 GPU/ASIC)
+- **对称加密**: XChaCha20-Poly1305 STREAM (64 KiB 分块 AEAD + 32B CTX CMT-4 密钥承诺)
 - **密钥交换**: X25519 ECDH + HKDF-SHA256
 - **数字签名**: Ed25519
+- **公钥编码**: BIP-350 Bech32m 自描述公钥（`ycxpub1...` / `ycedpub1...`，兼容只读历史 Base64 `.asc`）
 - **交互前端**: Clap CLI + Ratatui / Crossterm TUI
-- **内存保护**: zeroize + mlockall (Linux)
+- **内存保护**: 页隔离 `mlock` (`LockedBytes` / `LockedArray<N>`) + `zeroize` + `RLIMIT_CORE=0`
 
 ## 系统要求
 
 - Rust 1.88+ (Edition 2021)
 - Linux / macOS
-- 单次内存文件加解密上限：明文 `512 MiB` / 容器 `576 MiB`（超大文件会在派生口令前前置拒绝，避免 OOM）
+- **流式大文件支持**：`SCFv3` / `SGPGv3` 全程 64 KiB STREAM 分块 O(1) 内存流式加密（无 512 MiB 上限）；解密以 `128 MiB` 为阈值自动切换纯内存缓冲（`<= 128 MiB`，零未验证字节触盘）或同目录隐藏 `0600` 暂存文件原子发布（`> 128 MiB`，全部 CTX 与签名验证通过后才可见）
 
 ## 安装
 
@@ -53,8 +54,8 @@ yacrypt tui
 
 包含 4 个核心工作视图与全局快捷键（支持数字键 `1`-`4` 或 `Tab` / `Shift+Tab` 切换，按 `?` / `F1` 打开内置文件作用、受众、保密等级与跨电脑说明手册，按 `Shift+L` / `F2` 实时切换 **中文 / English** 并自动记住偏好，`q` / `Ctrl+C` 安全退出并擦除口令缓冲，`Esc` 关闭弹窗或退出编辑态）：
 - **`[1] Keyring`**：自动扫描 `keystore/` 目录，展示所有密钥对指纹、本地别名及 5 类关联文件的**用途与保密级别标注**（公钥可分享 / 私钥 `.asc.enc` 绝密需备份）；非空密钥环按 `Enter` 选中当前高亮密钥作为加密接收方并切换到 `[2] Encrypt`，按 `n` 可随时弹窗生成新密钥对（密钥环为空时按 `Enter` 亦可新建，支持可选本机 `0600` 别名），按 `e` 导出自签名合并公钥包（默认 `yacrypt_pubkey_<FP16>.asc`），按 `i` 验签并导入对端合并公钥包，按 `l` 设置/清除本地密钥别名，按 `p` 轮换本地私钥备份口令，按 `r` 刷新。
-- **`[2] Encrypt`**：支持 **自动生成新密钥对并签名加密**、**选择已有公钥加密（可选签名）** 以及 **纯口令对称加密（`.enc` / `SGPGv2`）** 三种模式；新生成的 `.pubenc` (`SCFv2`) 默认将 Ed25519 签名隐入 AEAD 密文内层，且 `.pubenc` (`SCFv2`) 与 `.enc` (`SGPGv2`) 默认启用长度混淆填充；加密完成后弹出居中完成摘要弹窗（展示输出文件、签名/密钥指纹与保密及跨机携带提示）；在文件路径栏按 `f` / `Ctrl+O` 唤起内置文件浏览器弹窗，编辑路径时按 `Tab` 自动补全。
-- **`[3] Decrypt & Verify`**：输入或通过 `f` / `Ctrl+O` 选择路径后实时调用免口令密文头透视（识别 `SCFv2` `.pubenc` 与 `SGPGv2` `.enc`），比对本地密钥环并固定预期签名者指纹信任锚（绝不盲信未认证密文头自动篡改选钥），对 `.pubenc` 默认在落盘前强制完成验签，解密完成后同样弹出居中结果与验签摘要弹窗。
+- **`[2] Encrypt`**：支持 **自动生成新密钥对并签名加密**、**选择已有公钥加密（含内联 `ycxpub1...`，可选签名）** 以及 **纯口令对称加密（`.enc` / `SGPGv3`）** 三种模式；新生成的 `.pubenc` (`SCFv3`) 默认将 Ed25519 签名隐入末尾 AEAD 密文帧，且 `.pubenc` (`SCFv3`) 与 `.enc` (`SGPGv3`) 均采用 64 KiB STREAM 分块 + 32B CTX 密钥承诺并默认启用长度混淆填充；加密完成后弹出居中完成摘要弹窗（展示输出文件、签名/密钥指纹与保密及跨机携带提示）；在文件路径栏按 `f` / `Ctrl+O` 唤起内置文件浏览器弹窗，编辑路径时按 `Tab` 自动补全。
+- **`[3] Decrypt & Verify`**：输入或通过 `f` / `Ctrl+O` 选择路径后实时调用免口令密文头透视（识别 `SCFv3` `.pubenc` 与 `SGPGv3` `.enc`，前置拒绝已退役的旧格式），比对本地密钥环并固定预期签名者信任锚（支持内联 `ycedpub1...`、64 位指纹、别名或 `.asc` 路径，绝不盲信未认证密文头自动篡改选钥），对 `.pubenc` 默认在发布目标文件前强制完成 CTX 与 Ed25519 验签，解密完成后同样弹出居中结果与验签摘要弹窗。
 - **`[4] Password Gen`**：实时调节口令长度（`12..=1024`，`←` / `→` 步进 1，`[` / `]` 或 `PgDn` / `PgUp` 步进 16），按 `Enter` / `g` 基于拒绝采样生成无模偏差的高熵随机口令（`v` 切换遮蔽/明文，`p` 打开无边框纯文本复制视图，`c` 擦除内存）。
 
 ---
@@ -126,13 +127,13 @@ yacrypt tui
 yacrypt encrypt <file> [--label <alias>] [--output <out>] [--instructions] [--force]
 ```
 
-使用已有接收方公钥/本地别名加密（交互式 TTY 下省略 `--key` 或 `--sign-key` 的参数值时可列表选钥；可选传入自有 `--sign-key` 进行签名）：
+使用已有接收方公钥/内联 `ycxpub1...`/本地别名加密（交互式 TTY 下省略 `--key` 或 `--sign-key` 的参数值时可列表选钥；可选传入自有 `--sign-key` 进行签名）：
 
 ```bash
-yacrypt encrypt <file> --key [x25519_public.asc | label | fp_prefix] [--sign-key [private.asc.enc | label | fp_prefix]] [--output <out>] [--instructions] [--force]
+yacrypt encrypt <file> --key [ycxpub1... | x25519_public.asc | label | fp_prefix] [--sign-key [private.asc.enc | label | fp_prefix]] [--output <out>] [--instructions] [--force]
 ```
 
-使用纯口令对称加密（`-c` / `--symmetric`，`SGPGv2` 格式，带长度混淆填充，无需公私钥，默认输出匿名 `<16hex>.enc`）：
+使用纯口令对称加密（`-c` / `--symmetric`，`SGPGv3` STREAM + CTX 格式，带长度混淆填充，无需公私钥，默认输出匿名 `<16hex>.enc`）：
 
 ```bash
 yacrypt encrypt <file> -c [--output <out.enc>] [--force]
@@ -140,19 +141,19 @@ yacrypt encrypt <file> -c [--output <out.enc>] [--force]
 
 ### 3. `decrypt` — 解密文件（推荐）
 
-解密公钥混合加密文件（`.pubenc`：采用 `SCFv2` 格式；默认要求有效 Ed25519 签名，无签名文件需显式传 `--allow-unsigned`；交互式 TTY 下省略 `--private-key` 时可从本地密钥环列表选钥；`--require-signature` 为 `.pubenc` 默认行为，并可显式拒绝无签名的 `.enc` 对称文件）：
+解密公钥混合加密文件（`.pubenc`：采用 `SCFv3` STREAM + CTX 格式；默认要求有效 Ed25519 签名，无签名文件需显式传 `--allow-unsigned`；交互式 TTY 下省略 `--private-key` 时可从本地密钥环列表选钥；`--require-signature` 为 `.pubenc` 默认行为，并可显式拒绝无签名的 `.enc` 对称文件）：
 
 ```bash
 yacrypt decrypt <file.pubenc> \
     [--private-key <x25519_private_*.asc.enc | label | fp_prefix>] \
-    [--signer <64-hex-fingerprint | label | public_<fp>.asc>] \
+    [--signer <ycedpub1... | 64-hex-fingerprint | label | public_<fp>.asc>] \
     [--require-signature] \
     [--allow-unsigned] \
     [--output <out>] \
     [--force]
 ```
 
-解密纯口令对称加密文件（`.enc`：自动检测 `SGPGv2` 头部，无需 `--private-key`；若传入 `--require-signature` 将拒绝解密无签名的 `.enc` 文件）：
+解密纯口令对称加密文件（`.enc`：自动检测 `SGPGv3` 头部，无需 `--private-key`；若传入 `--require-signature` 将拒绝解密无签名的 `.enc` 文件）：
 
 ```bash
 yacrypt decrypt <file.enc> [-c] [-o <out>] [--force]
@@ -160,7 +161,7 @@ yacrypt decrypt <file.enc> [-c] [-o <out>] [--force]
 
 ### 4. `inspect` — 免口令透视加密文件或密钥备份
 
-免口令解析 `.pubenc`（`SCFv2`）、`.enc`（`SGPGv2`）或密钥备份 `.asc.enc`（`SGPGv1`）头部元数据、算法套件、长度填充开关及 Argon2id 参数（`SCFv2` 签名隐藏于 AEAD 内层，外层不暴露），并自动比对本地 `keystore/`：
+免口令解析 `.pubenc`（`SCFv3`）、`.enc`（`SGPGv3`）或密钥备份 `.asc.enc`（`SGPGv1`）头部元数据、算法套件、长度填充开关及 Argon2id 参数（`SCFv3` 签名隐藏于末尾 AEAD 密文帧，外层不暴露），并自动比对本地 `keystore/`：
 
 ```bash
 yacrypt inspect <file.pubenc | file.enc | keystore/private_*.asc.enc>
@@ -239,12 +240,12 @@ yacrypt gen-password [--length 32]
 
 ### 12. `encrypt-file-with-key` — 使用已有公钥直接加密
 
-`--public-key` 与 `--sign-key` 支持传入密钥文件路径、本地别名或 `>=16` 位指纹前缀；在交互式 TTY 下省略 `--public-key`（或省略 `--sign-key` 的参数值）均可从本地密钥环列表选钥（默认在输入文件同目录输出匿名随机 `<16hex>.pubenc`，采用 `SCFv2` 长度混淆填充容器）：
+`--public-key` 支持传入内联 Bech32m 公钥 (`ycxpub1...`)、密钥文件路径、本地别名或 `>=16` 位指纹前缀；`--sign-key` 支持私钥路径、别名或指纹前缀；在交互式 TTY 下省略 `--public-key`（或省略 `--sign-key` 的参数值）均可从本地密钥环列表选钥（默认在输入文件同目录输出匿名随机 `<16hex>.pubenc`，采用 `SCFv3` STREAM + CTX 容器）：
 
 ```bash
 yacrypt encrypt-file-with-key \
     --input document.txt \
-    [--public-key <x25519_public_*.asc | label | fp_prefix>] \
+    [--public-key <ycxpub1... | x25519_public_*.asc | label | fp_prefix>] \
     [--sign-key [private_*.asc.enc | label | fp_prefix]] \
     [--output <out.pubenc>] \
     [--force]
@@ -270,11 +271,12 @@ yacrypt completions <bash|zsh|fish|powershell>
 
 ## 安全设计
 
-- 加密文件（`.pubenc`：`SCFv2`；`.enc`：`SGPGv2`）与私钥备份容器（`.asc.enc`：`SGPGv1`）均包含独立 magic header + 版本号，并通过 AAD `type` 字段（`type=file`、`type=ed25519`、`type=x25519`）严格做密码学域分离，防止格式或用途混淆
-- **防已知明文离线比对（`SCFv2`）**：新建 `.pubenc` 默认保留 Ed25519 数字签名，但将签名数据与签名者公钥整体移入 AEAD 密文内层（Sign-then-Encrypt，绑定临时公钥、接收者公钥与明文摘要），外层 `flags` 恒为 `0x00`、不暴露任何可验证签名或签名者指纹，无接收者私钥的外部观察者无法做离线候选原文验签比对
-- **默认隐藏精确字节数**：`SCFv2`（`.pubenc`）与 `SGPGv2`（`.enc`）默认在加密内层施加最小底线 + `OsRng` 随机抖动 + Padmé 对齐的长度混淆填充，使外部无法通过密文文件大小反推原文件精确字节数
-- AAD 仅绑定协议必需的安全关键字段（`v`、临时公钥 `ephemeral_pub`、密钥指纹 `fp`、载荷类型 `type`），任何头部篡改均导致 AEAD 解密认证失败；AAD 不携带任何文件名/身份元数据（含其摘要——低熵摘要可被字典还原，已整体移除，2026-10-18 复审 M-3 收口）
-- Ed25519 签名验证与签名者指纹信任锚核验在写入磁盘**之前**执行，验证失败或签名者指纹不匹配则立即中止并拒绝输出任何数据
-- 所有敏感内存在使用后立即通过 `zeroize` 清零（含 TUI 口令输入缓冲与 CLI 临时口令）
-- 输出与私钥文件默认使用 `create_new` + `O_NOFOLLOW` + `0o600` 权限写入，拒绝跟随符号链接、非普通文件与静默覆盖既有文件
-- `.pubenc` 解密默认强制验证 Ed25519 数字签名（处理不可信来源输入时切勿传入 `--allow-unsigned`）；跨不可信渠道接收文件时，建议使用 `--signer <64-hex-fingerprint | label | public_<fp>.asc>` 固定预期签名者信任锚，当密文容器类型同样不可信时，可额外传入 `--require-signature` 明确拒绝无签名的纯口令对称 `.enc` 文件
+- 加密文件（`.pubenc`：`SCFv3`；`.enc`：`SGPGv3`）与私钥备份容器（`.asc.enc`：`SGPGv1`）均包含独立 magic header + 版本号，并通过 AAD `type` 字段（`type=file`、`type=ed25519`、`type=x25519`）严格做密码学域分离，防止格式或用途混淆；已彻底下线 `SCFv1` / `SCFv2` / `SGPGv1 type=file` / `SGPGv2` 数据容器，杜绝协议降级攻击面
+- **STREAM 分块 + 32B CTX 密钥与头部承诺（CMT-4）**：`SCFv3` 与 `SGPGv3` 采用 64 KiB STREAM 分块加密（每块独立 24B XNonce 编码 `nonce_prefix || chunk_index || is_final`，完整外层头摘要 `header_hash` 绑定全部块 AAD），末尾 `0x03` 帧附带 32B CTX 密钥承诺标签与 `total_plaintext_len` / `total_data_chunks` 校验及 EOF 探测，免疫多密钥碰撞（Invisible Salamanders）、分块重排/截断与尾随注入
+- **防已知明文离线比对（`SCFv3`）**：新建 `.pubenc` 默认保留 Ed25519 数字签名，但将签名数据与签名者公钥整体移入末尾 `0x03` 加密帧（Sign-then-Encrypt，转录本绑定 `ephemeral_pub || recipient_pub || header_hash || total_plaintext_len || SHA256(plaintext)`），外层 `flags` 恒为 `0x00`、不暴露任何可验证签名或签名者指纹
+- **默认隐藏精确字节数与敏感度层级**：`SCFv3` 与 `SGPGv3` 默认通过 `0x02` 随机填充块与末尾帧施加最小底线 + `OsRng` 随机抖动 + Padmé 对齐的长度混淆填充；Argon2id 统一采用 RFC 9106 默认成本 (`m=64 MiB, t=3, p=4`) 且不暴露分级档位开关，避免外层头泄露文件重要程度
+- **Bech32m 自描述公钥防误用**：新生成与导入的公钥默认编码为 `ycxpub1...`（X25519）与 `ycedpub1...`（Ed25519），在编码层通过 BIP-350 强校验和与独立 HRP 跨机确定性拦截算法误传与拼写错误（兼容读取存量 Base64 `.asc`）
+- **Verify-Before-Visible 双模解密**：`<= 128 MiB` 纯内存缓冲零未验证字节触盘；`> 128 MiB` 流式写入同目录隐藏 `0600` `.yacrypt_dec_<16hex>`（绑定 RAII 清理守卫），仅在全部 CTX 承诺、Ed25519 `verify_strict()` 与信任锚核验通过后原子发布
+- 所有敏感密钥材料使用按对象页隔离内存锁定（`LockedBytes` / `LockedArray<N>`）并在使用后立即通过 `zeroize` 清零（含 TUI 预分配口令缓冲）
+- 输出与私钥文件默认使用 `create_new` + `O_NOFOLLOW` + `0o600` 权限写入，拒绝跟随符号链接、非普通文件与静默覆盖既有文件；`--force` 覆盖宽松权限旧文件时自动原子替换全新 `0600` inode
+- `.pubenc` 解密默认强制验证 Ed25519 数字签名（处理不可信来源输入时切勿传入 `--allow-unsigned`）；跨不可信渠道接收文件时，建议使用 `--signer <ycedpub1... | 64-hex-fingerprint | label | public_<fp>.asc>` 固定预期签名者信任锚，当密文容器类型同样不可信时，可额外传入 `--require-signature` 明确拒绝无签名的纯口令对称 `.enc` 文件

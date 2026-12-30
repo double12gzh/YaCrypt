@@ -350,11 +350,7 @@ fn run_with_pty(
 #[test]
 #[allow(clippy::cognitive_complexity)] // 连续 PTY 端到端场景复用单密钥库夹具，避免重复 Argon2id 耗时
 fn cli_full_interactive_workflow_and_attack_pocs() {
-    use chacha20poly1305::{
-        aead::{Aead, KeyInit},
-        XChaCha20Poly1305, XNonce,
-    };
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::SigningKey;
 
     let dir = std::env::temp_dir().join(format!("yacrypt_pty_e2e_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -515,15 +511,15 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert!(out_dec.contains(&format!("signer fingerprint: {}", fp)));
     assert_eq!(fs::read(&dec_out).unwrap(), b"top secret doc 2");
 
-    // 3. Verify SCFv2 outer privacy invariants (hidden signature, hidden signer fingerprint, padded size)
-    //    AND verify retired SCFv1 containers are rejected preflight BEFORE prompting for password
+    // 3. Verify SCFv3 outer privacy invariants (hidden signature, hidden signer fingerprint, padded size)
+    //    AND verify retired SCFv1/SCFv2 containers are rejected preflight BEFORE prompting for password
     let signed_bytes = fs::read(&pubenc_file).unwrap();
-    assert_eq!(&signed_bytes[..5], b"SCFv2");
+    assert_eq!(&signed_bytes[..5], b"SCFv3");
     assert_eq!(signed_bytes[5], 0x00);
-    assert!(signed_bytes.len() > 1024, "SCFv2 should include length-hiding padding");
+    assert!(signed_bytes.len() > 1024, "SCFv3 should include length-hiding padding");
     assert!(
         !String::from_utf8_lossy(&signed_bytes).contains(&fp),
-        "SCFv2 must not leak signer fingerprint in outer blob"
+        "SCFv3 must not leak signer fingerprint in outer blob"
     );
     let ed_pub_text = fs::read_to_string(default_ks.join(format!("public_{}.asc", fp))).unwrap();
     assert!(
@@ -533,47 +529,43 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     let ed_pub_bytes = yacrypt_core::pubkey::decode_ed25519_pubkey_str(&ed_pub_text).unwrap();
     assert!(
         !signed_bytes.windows(32).any(|w| w == ed_pub_bytes.as_slice()),
-        "SCFv2 must not expose Ed25519 verifying key in plaintext"
+        "SCFv3 must not expose Ed25519 verifying key in plaintext"
     );
 
-    let insp_v2 =
+    let insp_v3 =
         isolated_cmd(&dir).args(["inspect", pubenc_file.to_str().unwrap()]).output().unwrap();
-    assert!(insp_v2.status.success());
-    let insp_v2_out = String::from_utf8_lossy(&insp_v2.stdout);
-    assert!(insp_v2_out.contains("SCFv2 (Hybrid Public-Key Encrypted File)"));
-    assert!(insp_v2_out.contains("Concealed inside AEAD payload"));
-    assert!(insp_v2_out.contains("Enabled (Length-Hiding Random + Padme)"));
-    assert!(!insp_v2_out.contains(&fp));
+    assert!(insp_v3.status.success());
+    let insp_v3_out = String::from_utf8_lossy(&insp_v3.stdout);
+    assert!(insp_v3_out.contains("SCFv3 (Hybrid Public-Key Encrypted File"));
+    assert!(insp_v3_out.contains("STREAM + CTX"));
+    assert!(insp_v3_out.contains("Concealed inside AEAD payload"));
+    assert!(insp_v3_out.contains("Enabled (Length-Hiding Random + Padme)"));
+    assert!(!insp_v3_out.contains(&fp));
 
-    // Retired SCFv1 container MUST be rejected immediately by `inspect` and `decrypt` without prompting for a password
-    let mut retired_v1 = Vec::new();
-    retired_v1.extend_from_slice(b"SCFv1\x00");
-    retired_v1.extend_from_slice(&[0x11u8; 32 + 24]);
-    retired_v1.extend_from_slice(&0u16.to_be_bytes());
-    retired_v1.extend_from_slice(&32u64.to_be_bytes());
-    retired_v1.extend_from_slice(&[0x22u8; 32]);
-    fs::write(dir.join("legacy_v1.pubenc"), &retired_v1).unwrap();
+    // Retired SCFv1 & SCFv2 containers MUST be rejected immediately by `inspect` and `decrypt` without prompting for a password
+    for (fname, magic) in [("legacy_v1.pubenc", b"SCFv1"), ("legacy_v2.pubenc", b"SCFv2")] {
+        let mut retired = Vec::from(&magic[..]);
+        retired.push(0x00);
+        retired.extend_from_slice(&[0x11u8; 32 + 24]);
+        retired.extend_from_slice(&0u16.to_be_bytes());
+        retired.extend_from_slice(&32u64.to_be_bytes());
+        retired.extend_from_slice(&[0x22u8; 32]);
+        fs::write(dir.join(fname), &retired).unwrap();
 
-    let v1_insp = isolated_cmd(&dir).args(["inspect", "legacy_v1.pubenc"]).output().unwrap();
-    assert!(!v1_insp.status.success(), "inspect must reject retired SCFv1");
-    assert!(String::from_utf8_lossy(&v1_insp.stderr).contains("retired"));
+        let leg_insp = isolated_cmd(&dir).args(["inspect", fname]).output().unwrap();
+        assert!(!leg_insp.status.success(), "inspect must reject retired {}", fname);
+        assert!(String::from_utf8_lossy(&leg_insp.stderr).contains("retired"));
 
-    let v1_dec = isolated_cmd(&dir)
-        .args([
-            "decrypt",
-            "legacy_v1.pubenc",
-            "--private-key",
-            "BobSecretAlias",
-            "-o",
-            "legacy_v1_out.txt",
-        ])
-        .output()
-        .unwrap();
-    assert!(!v1_dec.status.success(), "decrypt must reject retired SCFv1 preflight");
-    assert!(String::from_utf8_lossy(&v1_dec.stderr).contains("retired"));
-    assert!(!dir.join("legacy_v1_out.txt").exists());
+        let leg_dec = isolated_cmd(&dir)
+            .args(["decrypt", fname, "--private-key", "BobSecretAlias", "-o", "legacy_out.txt"])
+            .output()
+            .unwrap();
+        assert!(!leg_dec.status.success(), "decrypt must reject retired {} preflight", fname);
+        assert!(String::from_utf8_lossy(&leg_dec.stderr).contains("retired"));
+        assert!(!dir.join("legacy_out.txt").exists());
+    }
 
-    // 4. H-1 PoC (poc_forge on SCFv2): Attacker knows ONLY victim's X25519 public key and signs inner SCFv2 transcript with attacker's Ed25519 key -> MUST REJECT!
+    // 4. H-1 PoC (poc_forge on SCFv3): Attacker knows ONLY victim's X25519 public key and signs SCFv3 with attacker's Ed25519 key -> MUST REJECT!
     let x_pub_text =
         fs::read_to_string(default_ks.join(format!("x25519_public_{}.asc", fp))).unwrap();
     assert!(
@@ -582,52 +574,19 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     );
     let victim_pub_bytes: [u8; 32] =
         yacrypt_core::pubkey::decode_x25519_pubkey_str(&x_pub_text).unwrap();
-    let victim_pub = X25519PublicKey::from(victim_pub_bytes);
-
-    let eph_sec = StaticSecret::from([0x55u8; 32]);
-    let eph_pub = X25519PublicKey::from(&eph_sec);
-    let eph_pub_bytes = eph_pub.to_bytes();
-    let shared = eph_sec.diffie_hellman(&victim_pub);
-    let sym_key = yacrypt_core::crypto::derive_pubenc_v2_symmetric_key(
-        shared.as_bytes(),
-        &eph_pub_bytes,
-        &victim_pub_bytes,
-    );
 
     let attacker_sk = SigningKey::from_bytes(&[0x77u8; 32]);
-    let attacker_vk = attacker_sk.verifying_key().to_bytes();
-    let forged_payload = b"FORGED CONTENT: attacker payload";
-    let forged_transcript = yacrypt_core::crypto::build_pubenc_v2_sig_transcript(
-        &eph_pub_bytes,
+    let forged_plain = dir.join("forged_src.txt");
+    fs::write(&forged_plain, b"FORGED CONTENT: attacker payload").unwrap();
+    yacrypt_core::file_ops::encrypt_file_with_pubkey_bytes(
+        &forged_plain,
         &victim_pub_bytes,
-        forged_payload,
-    );
-    let attacker_sig = attacker_sk.sign(&*forged_transcript).to_bytes();
-    let forged_inner = yacrypt_core::crypto::pack_pubenc_v2_inner_payload(
-        forged_payload,
-        Some(&yacrypt_core::crypto::PubencSignature {
-            verifying_key: attacker_vk,
-            signature: attacker_sig,
-        }),
+        &[],
+        Some(&dir.join("forged.pubenc")),
+        Some(&attacker_sk),
+        false,
     )
     .unwrap();
-    let forged_aad = format!("v=2|ephemeral_pub={}", hex::encode(eph_pub_bytes));
-    let forged_nonce = [0x33u8; 24];
-    let cipher = XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(sym_key.as_slice()));
-    let forged_ct = cipher
-        .encrypt(
-            XNonce::from_slice(&forged_nonce),
-            chacha20poly1305::aead::Payload { msg: &forged_inner, aad: forged_aad.as_bytes() },
-        )
-        .unwrap();
-    let forged_blob = yacrypt_core::crypto::pack_pubenc_v2_blob(
-        &eph_pub_bytes,
-        &forged_nonce,
-        forged_aad.as_bytes(),
-        &forged_ct,
-    )
-    .unwrap();
-    fs::write(dir.join("forged.pubenc"), &forged_blob).unwrap();
 
     let (code_forge, sig_forge, out_forge) = run_with_pty(
         &dir,
@@ -639,7 +598,7 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert!(out_forge.contains("untrusted signer fingerprint"));
     assert!(!dir.join("forged").exists());
 
-    // 5. M-2(a) & M-2(b): Malformed nonce_len=23 and SCFv2 ct_len=u64::MAX must exit cleanly with code != 0 and NO signal/abort
+    // 5. M-2(a) & M-2(b): Malformed nonce_len=23 and SCFv3 absurd frame_len=u32::MAX must exit cleanly with code != 0 and NO signal/abort
     let mut bad_nonce = Vec::new();
     bad_nonce.extend_from_slice(b"SGPGv1");
     bad_nonce.extend_from_slice(&256u32.to_be_bytes());
@@ -662,14 +621,15 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert_eq!(sig_bn, None, "process panicked/aborted on bad_nonce.enc: {}", out_bn);
     assert_ne!(code_bn, 0);
 
-    let mut bad_ctlen = Vec::new();
-    bad_ctlen.extend_from_slice(b"SCFv2\x00");
-    bad_ctlen.extend_from_slice(&[0u8; 32]);
-    bad_ctlen.extend_from_slice(&[0u8; 24]);
-    bad_ctlen.extend_from_slice(&0u16.to_be_bytes());
-    bad_ctlen.extend_from_slice(&u64::MAX.to_be_bytes());
-    bad_ctlen.extend_from_slice(b"JUNK");
-    fs::write(dir.join("bad_ctlen.pubenc"), &bad_ctlen).unwrap();
+    let mut bad_frame = Vec::new();
+    bad_frame.extend_from_slice(b"SCFv3\x00");
+    bad_frame.extend_from_slice(&[0u8; 32]);
+    bad_frame.extend_from_slice(&[0u8; 15]);
+    bad_frame.extend_from_slice(&0u16.to_be_bytes());
+    bad_frame.push(0x00);
+    bad_frame.extend_from_slice(&u32::MAX.to_be_bytes());
+    bad_frame.extend_from_slice(&[0u8; 80]);
+    fs::write(dir.join("bad_ctlen.pubenc"), &bad_frame).unwrap();
 
     let (code_bc, sig_bc, out_bc) = run_with_pty(
         &dir,
@@ -838,15 +798,20 @@ fn cli_inspect_key_list_and_symmetric_mode() {
         sym_enc_file
     );
 
-    // 2. Inspect symmetric file (passwordless) & verify SGPGv2 length padding
+    // 2. Inspect symmetric file (passwordless) & verify SGPGv3 length padding + STREAM + CTX
     assert!(fs::metadata(&sym_enc_file).unwrap().len() > 1024);
     let out_insp =
         isolated_cmd(&dir).args(["inspect", sym_enc_file.to_str().unwrap()]).output().unwrap();
     assert!(out_insp.status.success(), "inspect failed: {:?}", out_insp);
     let insp_stdout = String::from_utf8_lossy(&out_insp.stdout);
-    assert!(insp_stdout.contains("SGPGv2 (Password-Based Encrypted Container)"));
-    assert!(insp_stdout.contains("Symmetric Password-Encrypted File (type=file)"));
-    assert!(insp_stdout.contains("Enabled (Length-Hiding Random + Padme)"));
+    for expected in [
+        "SGPGv3 (Password-Based Encrypted Container)",
+        "STREAM + CTX",
+        "Symmetric Password-Encrypted File (type=file)",
+        "Enabled (Length-Hiding Random + Padme)",
+    ] {
+        assert!(insp_stdout.contains(expected), "missing '{}' in:\n{}", expected, insp_stdout);
+    }
 
     // 3. Auto-detect symmetric decrypt via `yacrypt decrypt <anon>.enc` (without --private-key)
     let (code_dec, sig_dec, out_dec) = run_with_pty(
@@ -1141,13 +1106,13 @@ fn cli_phase0_to_phase3_guardrails_bundles_password_rotation_and_completions() {
         "default encrypt must skip .decrypt.txt"
     );
 
-    // Binary privacy & length-hiding checks on signed SCFv2 pubenc:
+    // Binary privacy & length-hiding checks on signed SCFv3 pubenc:
     // outer header must not expose Alice's Ed25519 pubkey/fingerprint or 19-byte exact length
     let raw_pubenc = fs::read(&anon_pubenc).unwrap();
-    assert!(raw_pubenc.starts_with(b"SCFv2\x00"));
+    assert!(raw_pubenc.starts_with(b"SCFv3\x00"));
     assert!(
         raw_pubenc.len() > 1024,
-        "expected padded SCFv2 > 1024 bytes, got {}",
+        "expected padded SCFv3 > 1024 bytes, got {}",
         raw_pubenc.len()
     );
     let alice_vk_bytes = yacrypt_core::pubkey::decode_ed25519_pubkey_str(
@@ -1169,7 +1134,7 @@ fn cli_phase0_to_phase3_guardrails_bundles_password_rotation_and_completions() {
         .unwrap();
     assert!(insp_ab.status.success(), "inspect failed: {:?}", insp_ab);
     let insp_ab_out = String::from_utf8_lossy(&insp_ab.stdout);
-    assert!(insp_ab_out.contains("SCFv2"));
+    assert!(insp_ab_out.contains("SCFv3"));
     assert!(insp_ab_out.contains("Concealed inside AEAD payload"));
     assert!(insp_ab_out.contains("Enabled (Length-Hiding Random + Padme)"));
     assert!(!insp_ab_out.to_ascii_uppercase().contains(&alice_fp));
@@ -1425,10 +1390,10 @@ fn cli_interactive_select_picker_security_bypasses_fifo_and_completions() {
         String::from_utf8_lossy(&dir_insp.stderr)
     );
 
-    // Verify `msg_pubenc` is SCFv2 (hides signature & signer identity from outer bytes)
-    // AND verify SCFv1 headers (even forged/stripped) are rejected preflight BEFORE prompting for password
+    // Verify `msg_pubenc` is SCFv3 (hides signature & signer identity from outer bytes)
+    // AND verify retired SCFv1 headers are rejected preflight BEFORE prompting for password
     let signed_bytes = fs::read(&msg_pubenc).unwrap();
-    assert_eq!(&signed_bytes[..5], b"SCFv2");
+    assert_eq!(&signed_bytes[..5], b"SCFv3");
     assert_eq!(signed_bytes[5], 0x00);
 
     let mut stripped = Vec::new();

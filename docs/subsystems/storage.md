@@ -20,12 +20,13 @@
 `preflight_check_output_path` / `preflight_check_output_path_against` 在提示口令与 Argon2id 派生前检查输出父目录必须存在且为目录（区分 `NotFound` 与权限/访问错误）、拒绝符号链接/非普通文件、无条件拒绝
 全部只读输入/密钥路径（源明文、密文、接收方公钥、签名私钥、`--signer` 公钥、公钥包导出源密钥及伴生 `.decrypt.txt` 目标）与输出相同 Unix `(dev, ino)`（含硬链接，即使 `force=true` 亦拒绝）、在 `force=true` 遇多硬链接目标（`nlink > 1`）时拒绝原地覆盖以防连带篡改其他硬链接路径，并在 `!force`
 时提前拦截既有目标文件。
-普通加密/解密结果输出默认通过 `write_file_slices_strict_with_options` 优先以 `create_new` 独占创建（对本轮新建文件绑定 RAII 清理守卫，权限设置/写入/`sync_all` 中途失败自动删除半截文件；`force=true` 覆盖既有普通文件时打开 fd 后复核普通文件与 `nlink <= 1`：若原文件包含组/其他权限位 `mode & 0o077 != 0`，则改用同目录全新 `0600` 临时文件写入、`sync_all` 后原子 `rename` 替换，阻断已打开旧 FD 窥探新落盘明文；若原文件已为 `0600`，再经 `fchmod(0600)`、截断并分段写入后 `sync_all`，避免 512 MiB 大文件双倍磁盘占用，不承诺跨进程崩溃原子替换）；
+普通流式加密输出通过 `write_file_strict_stream`（以及单次小写入通过 `write_file_slices_strict_with_options`）优先以 `create_new` 独占创建（对本轮新建文件绑定 RAII 清理守卫，权限设置/写入/`sync_all` 中途失败自动删除半截文件；`force=true` 覆盖既有普通文件时打开 fd 后复核普通文件与 `nlink <= 1`：若原文件包含组/其他权限位 `mode & 0o077 != 0`，则改用同目录全新 `0600` 临时文件写入、`sync_all` 后原子 `rename` 替换，阻断已打开旧 FD 窥探新落盘内容；若原文件已为 `0600`，再经 `fchmod(0600)`、截断并流式写入后 `sync_all`）；
+大文件解密（`> 128 MiB`，详见 [密码学与工作流](crypto-workflows.md)）经 `StagedTempFile` 在目标同目录创建隐藏 `0600` `.yacrypt_dec_<16hex>`（绑定 RAII 清理守卫），仅在全部 STREAM 分块、32B CTX 承诺、EOF 及 Ed25519 `verify_strict()` + 信任锚全部通过后，经 `sync_all` + `rename`（`force=true`）或 `hard_link` + 删临时链接（`force=false`，不支持硬链接的文件系统流式回退 `O_CREAT|O_EXCL|O_NOFOLLOW`）原子发布并同步父目录；`<= 128 MiB` 解密全程驻留 `Zeroizing<Vec<u8>>`，零未验证字节触盘；
 密钥环内部状态更新（`labels.tsv`、`ui_lang`、`import_public_key_bundle`、`change_keypair_password`）统一使用 `write_file_atomic_strict_with_options` 在同目录创建 `0600` 随机临时文件并 `sync_all`，随后按 `force=true` 原子 `rename` 或 `force=false` 内核级原子 `hard_link` + 删除临时链接并同步父目录（若底层文件系统如 exFAT/FAT32/部分 FUSE 或 SMB 不支持硬链接，则回退至 `O_CREAT|O_EXCL|O_NOFOLLOW` 独占创建），异常路径由 RAII 守卫清理临时文件，防止中断损坏或并发覆写既有密钥环文件。
 
 密钥目录（含新建的 `~/.yacrypt`）设置 0700，敏感输出与 `labels.tsv` 设置 0600。内存秘密通过
 [secret.rs](../../crates/yacrypt-core/src/secret.rs) 的页隔离按对象锁页容器 `LockedBytes` / `LockedArray<N>`（独立 `mmap` 匿名页 + `mlock` + Linux `MADV_DONTDUMP`，Linux 与 macOS 均直接生效，析构先 `zeroize` 再 `munlock`/`munmap`）及
-Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MAC 状态、KDF/AEAD 返回值、并发文件增长时的安全扩容清零、SCFv2 转录本摘要与内层签名缓冲、口令生成 `Vec` 以及预分配 `MAX_PASSWORD_LENGTH` 容量的 TUI 口令缓冲与原地 `Zeroize` 退格）以及 `RLIMIT_CORE=0` 防核心转储处理。上游依赖客观边界：`hkdf 0.12.4`、`hmac 0.12.1`、`sha2 0.10.9`、`blake2 0.10.6` 无上游 `zeroize` 特性（`Hkdf::<Sha256>` 内部 PRK/HMAC 状态不会在 drop 时自动清零），CLI `dialoguer::Password` 动态扩容时的旧堆块无法擦除，且 release `panic = "abort"` 下不会运行 `Drop` 展开；仅凭磁盘权限测试不能证明内存已完全清零。
+Zeroizing / Zeroize（含 Argon2id 64~256 MiB `Block` 工作内存、Poly1305 MAC 状态、KDF/AEAD 返回值、STREAM 64 KiB 复用分块缓冲、SCFv3 154B 签名转录本与末尾帧签名缓冲、口令生成 `Vec` 以及预分配 `MAX_PASSWORD_LENGTH` 容量的 TUI 口令缓冲与原地 `Zeroize` 退格）以及 `RLIMIT_CORE=0` 防核心转储处理。上游依赖客观边界：`hkdf 0.12.4`、`hmac 0.12.1`、`sha2 0.10.9`、`blake2 0.10.6` 无上游 `zeroize` 特性（`Hkdf::<Sha256>` 内部 PRK/HMAC 状态不会在 drop 时自动清零），CLI `dialoguer::Password` 动态扩容时的旧堆块无法擦除，且 release `panic = "abort"` 下不会运行 `Drop` 展开；仅凭磁盘权限测试不能证明内存已完全清零。
 
 ## 失败与回滚
 

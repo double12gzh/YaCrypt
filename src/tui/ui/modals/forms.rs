@@ -52,8 +52,8 @@ pub(super) fn render_symmetric_password_modal(frame: &mut Frame, app: &TuiApp, f
     let cf_mask = "*".repeat(app.confirm_buf.chars().count());
     let mut lines = vec![
         Line::from(app.lang.pick(
-            "  Symmetric SGPGv2 Encryption (↑/↓/Tab to move, Ctrl+U to clear, Esc to cancel):",
-            "  纯口令对称加密 SGPGv2（↑/↓/Tab 切换，Ctrl+U 清空，Esc 取消）：",
+            "  Symmetric SGPGv3 Encryption (↑/↓/Tab to move, Ctrl+U to clear, Esc to cancel):",
+            "  纯口令对称加密 SGPGv3（↑/↓/Tab 切换，Ctrl+U 清空，Esc 取消）：",
         )),
         Line::from(""),
         Line::from(Span::styled(

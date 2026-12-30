@@ -68,10 +68,10 @@ impl TuiApp {
             Ok(out_path) => {
                 let status = match self.lang {
                     UiLang::En => {
-                        format!("✅ Symmetrically encrypted (SGPGv2) -> {}", out_path.display())
+                        format!("✅ Symmetrically encrypted (SGPGv3) -> {}", out_path.display())
                     }
                     UiLang::Zh => {
-                        format!("✅ 纯口令对称加密完成 (SGPGv2) -> {}", out_path.display())
+                        format!("✅ 纯口令对称加密完成 (SGPGv3) -> {}", out_path.display())
                     }
                 };
                 self.set_status(StatusKind::Success, status);
@@ -516,9 +516,10 @@ impl TuiApp {
         });
         let write_instr = !self.enc_no_instructions;
         let force = self.enc_force;
-        let enc_busy_msg = self
-            .lang
-            .pick("⏳ Signing & encrypting file (SCFv2)...", "⏳ 正在签名并加密文件（SCFv2）...");
+        let enc_busy_msg = self.lang.pick(
+            "⏳ Signing & encrypting file (SCFv3 STREAM)...",
+            "⏳ 正在签名并流式加密文件（SCFv3）...",
+        );
         let enc_res =
             self.run_with_busy_overlay(enc_busy_msg, pre_heavy_op, |_| match &rec_target {
                 ResolvedRecipientKey::File(x_pub) => encrypt_workflow_with_existing_key_in_dir(

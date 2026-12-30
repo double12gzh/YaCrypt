@@ -13,6 +13,7 @@ pub mod keystore;
 pub mod password;
 pub mod pubkey;
 pub mod secret;
+pub mod stream;
 pub mod utils;
 pub mod workflow;
 

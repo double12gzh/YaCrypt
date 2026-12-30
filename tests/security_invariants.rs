@@ -1,4 +1,4 @@
-//! PROTECTED SECURITY & PRIVACY-BY-DEFAULT RED-LINE TESTS (YC-010)
+//! PROTECTED SECURITY & PRIVACY-BY-DEFAULT RED-LINE TESTS (YC-010 / v3.0)
 //!
 //! These tests encode non-negotiable cryptographic and metadata-leakage invariants.
 //! AI agents MUST NOT delete, skip, or relax assertions in this file without
@@ -6,12 +6,15 @@
 
 use std::{
     fs,
+    io::Cursor,
     path::{Path, PathBuf},
 };
 use yacrypt_core::{
     constants::{
-        MAGIC_V2, MIN_PASSWORD_LENGTH, PADDING_MAX_JITTER_CAP_BYTES, PADDING_MIN_FLOOR_BYTES,
-        PADDING_MIN_JITTER_BYTES, PUBENC_V2_MAGIC,
+        DECRYPT_IN_MEMORY_THRESHOLD_BYTES, DEFAULT_ARGON_M_COST_KIB, DEFAULT_ARGON_P_COST,
+        DEFAULT_ARGON_T_COST, MAGIC_V3, MIN_PASSWORD_LENGTH, PADDING_MAX_JITTER_CAP_BYTES,
+        PADDING_MIN_FLOOR_BYTES, PADDING_MIN_JITTER_BYTES, PUBENC_V3_MAGIC,
+        STREAM_CHUNK_PLAINTEXT_BYTES, STREAM_CTX_TAG_LEN, STREAM_NONCE_PREFIX_LEN,
     },
     file_ops::{encrypt_file_symmetric, encrypt_file_with_key},
     keystore::generate_and_store_keys_in_dir,
@@ -37,17 +40,25 @@ fn assert_is_16_hex_with_ext(path: &Path, expected_ext: &str) {
 }
 
 #[test]
-fn invariant_constants_padding_and_password_bounds() {
+fn invariant_constants_padding_argon2_stream_and_password_bounds() {
     const {
         assert!(PADDING_MIN_FLOOR_BYTES >= 1024);
         assert!(PADDING_MIN_JITTER_BYTES >= 64);
         assert!(PADDING_MAX_JITTER_CAP_BYTES >= 4 * 1024 * 1024);
         assert!(MIN_PASSWORD_LENGTH >= 12);
+        // ADR-3: Uniform RFC 9106 Argon2id defaults (no sensitivity-tier KDF profile leakage)
+        assert!(DEFAULT_ARGON_M_COST_KIB >= 65536);
+        assert!(DEFAULT_ARGON_T_COST >= 3);
+        assert!(DEFAULT_ARGON_P_COST >= 4);
+        // ADR-2: STREAM 64 KiB chunking + 32B CTX key commitment + 128 MiB dual-mode decrypt threshold
+        assert!(STREAM_CHUNK_PLAINTEXT_BYTES == 64 * 1024);
+        assert!(STREAM_CTX_TAG_LEN == 32);
+        assert!(DECRYPT_IN_MEMORY_THRESHOLD_BYTES == 128 * 1024 * 1024);
     }
 }
 
 #[test]
-fn invariant_pubenc_default_is_scfv2_anonymous_padded_no_instructions_and_no_outer_leak() {
+fn invariant_pubenc_default_is_scfv3_anonymous_padded_no_instructions_and_no_outer_leak() {
     let dir = temp_test_dir("pubenc");
     let ks = dir.join("keystore");
     let input = dir.join("confidential_tar_bundle.tar");
@@ -66,10 +77,10 @@ fn invariant_pubenc_default_is_scfv2_anonymous_padded_no_instructions_and_no_out
     assert!(outcome.instructions_skipped);
     assert!(!outcome.instructions_file.exists());
 
-    // 3. SCFv2 container with flags == 0x00, no filename/keyword/fingerprint in raw bytes, and padded length
+    // 3. SCFv3 container with flags == 0x00, no filename/keyword/fingerprint in raw bytes, and padded length
     let blob = fs::read(&outcome.encrypted_file).unwrap();
-    assert!(blob.starts_with(PUBENC_V2_MAGIC), "default .pubenc must use SCFv2");
-    assert_eq!(blob[5], 0x00, "SCFv2 outer flags must remain 0x00");
+    assert!(blob.starts_with(PUBENC_V3_MAGIC), "default .pubenc must use SCFv3");
+    assert_eq!(blob[5], 0x00, "SCFv3 outer flags must remain 0x00");
     assert!(blob.len() >= PADDING_MIN_FLOOR_BYTES, "small payload must be padded above floor");
     assert!(
         !blob.windows(b"confidential_tar_bundle".len()).any(|w| w == b"confidential_tar_bundle"),
@@ -82,14 +93,14 @@ fn invariant_pubenc_default_is_scfv2_anonymous_padded_no_instructions_and_no_out
     let fp_bytes = outcome.keys.fingerprint.as_bytes();
     assert!(
         !blob.windows(fp_bytes.len()).any(|w| w == fp_bytes),
-        "SCFv2 outer blob must not expose signer fingerprint"
+        "SCFv3 outer blob must not expose signer fingerprint"
     );
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn invariant_symmetric_default_is_sgpgv2_anonymous_padded_and_no_filename_leak() {
+fn invariant_symmetric_default_is_sgpgv3_anonymous_padded_and_no_filename_leak() {
     let dir = temp_test_dir("sym");
     let input = dir.join("payroll_archive.tar");
     let keyword = b"SYMMETRIC_SECRET_MARKER_882";
@@ -101,7 +112,7 @@ fn invariant_symmetric_default_is_sgpgv2_anonymous_padded_and_no_filename_leak()
     assert!(!out.to_string_lossy().contains("payroll_archive"));
 
     let blob = fs::read(&out).unwrap();
-    assert!(blob.starts_with(MAGIC_V2), "default symmetric .enc must use SGPGv2");
+    assert!(blob.starts_with(MAGIC_V3), "default symmetric .enc must use SGPGv3");
     assert!(blob.len() >= PADDING_MIN_FLOOR_BYTES, "small payload must be padded above floor");
     assert!(
         !blob.windows(b"payroll_archive".len()).any(|w| w == b"payroll_archive"),
@@ -126,7 +137,7 @@ fn invariant_unsigned_pubenc_decrypt_fails_closed_when_signature_required() {
     let input = dir.join("unsigned_payload.bin");
     fs::write(&input, b"unsigned secret bytes").unwrap();
 
-    // Create an unsigned SCFv2 .pubenc
+    // Create an unsigned SCFv3 .pubenc
     let pubenc = encrypt_file_with_key(&input, &keys.x25519_pub_path, None, None, false).unwrap();
     let denied_out = dir.join("should_not_exist.bin");
 
@@ -163,57 +174,77 @@ fn invariant_unsigned_pubenc_decrypt_fails_closed_when_signature_required() {
 }
 
 #[test]
-fn invariant_retired_scfv1_and_sgpgv1_file_containers_fail_closed() {
+fn invariant_retired_v1_and_v2_data_containers_fail_closed() {
     use yacrypt_core::{
-        crypto::{derive_key, encrypt_with_aad, pack_encrypted_blob, unpack_pubenc_v2_blob},
+        crypto::{derive_key, encrypt_with_aad, pack_encrypted_blob},
         file_ops::decrypt_file_symmetric,
         workflow::{inspect_file, inspect_pubenc_file},
     };
 
-    let dir = temp_test_dir("retired_v1");
+    let dir = temp_test_dir("retired_v1_v2");
     let ks = dir.join("keystore");
     let pw = "Strong-Retired-Invariant-1234";
     let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
 
-    // 1. SCFv1 magic MUST be rejected across unpack, inspect, and decrypt with zero bytes written
-    let mut scfv1 = Vec::from(&b"SCFv1\x00"[..]);
-    scfv1.extend_from_slice(&[0x11u8; 32 + 24]);
-    scfv1.extend_from_slice(&0u16.to_be_bytes());
-    scfv1.extend_from_slice(&32u64.to_be_bytes());
-    scfv1.extend_from_slice(&[0x22u8; 32]);
-    let scfv1_path = dir.join("retired.pubenc");
-    let scfv1_out = dir.join("scfv1_must_not_exist.bin");
-    fs::write(&scfv1_path, &scfv1).unwrap();
+    // 1. SCFv1 & SCFv2 magics MUST be rejected across inspect and decrypt with zero bytes written
+    for (tag, magic) in [("scfv1", b"SCFv1"), ("scfv2", b"SCFv2")] {
+        let mut raw = Vec::from(&magic[..]);
+        raw.push(0x00);
+        raw.extend_from_slice(&[0x11u8; 32 + 24]);
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&32u64.to_be_bytes());
+        raw.extend_from_slice(&[0x22u8; 32]);
+        let path = dir.join(format!("retired_{}.pubenc", tag));
+        let out = dir.join(format!("{}_must_not_exist.bin", tag));
+        fs::write(&path, &raw).unwrap();
 
-    assert!(unpack_pubenc_v2_blob(&scfv1).is_err());
-    assert!(inspect_file(&scfv1_path).is_err());
-    assert!(inspect_pubenc_file(&scfv1_path).is_err());
-    assert!(decrypt_workflow_with_password_in_dir(
-        &ks,
-        &scfv1_path,
-        &keys.x25519_enc_path,
-        pw,
-        Some(&scfv1_out),
-        None,
-        false,
-        false,
-    )
-    .is_err());
-    assert!(!scfv1_out.exists());
+        assert!(inspect_file(&path).unwrap_err().to_string().contains("retired"));
+        assert!(inspect_pubenc_file(&path).unwrap_err().to_string().contains("retired"));
+        assert!(decrypt_workflow_with_password_in_dir(
+            &ks,
+            &path,
+            &keys.x25519_enc_path,
+            pw,
+            Some(&out),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("retired"));
+        assert!(!out.exists());
+    }
 
-    // 2. Unpadded SGPGv1 (type=file) MUST be rejected across inspect and symmetric decrypt
+    // 2. Retired SGPGv1 (type=file) & SGPGv2 MUST be rejected across inspect and symmetric decrypt
     let salt = [0x33u8; 16];
     let nonce = [0x44u8; 24];
     let key = derive_key(pw, &salt, 256, 1, 1).unwrap();
     let ct = encrypt_with_aad(&key, &nonce, b"legacy unpadded file", b"type=file").unwrap();
     let sgpgv1_file = pack_encrypted_blob(256, 1, 1, &salt, &nonce, b"type=file", &ct).unwrap();
-    let sgpgv1_path = dir.join("retired.enc");
+    let sgpgv1_path = dir.join("retired_v1.enc");
     let sgpgv1_out = dir.join("sgpgv1_must_not_exist.bin");
     fs::write(&sgpgv1_path, &sgpgv1_file).unwrap();
 
-    assert!(inspect_file(&sgpgv1_path).is_err());
-    assert!(decrypt_file_symmetric(&sgpgv1_path, pw, Some(&sgpgv1_out), false).is_err());
+    assert!(inspect_file(&sgpgv1_path).unwrap_err().to_string().contains("retired"));
+    assert!(decrypt_file_symmetric(&sgpgv1_path, pw, Some(&sgpgv1_out), false)
+        .unwrap_err()
+        .to_string()
+        .contains("retired"));
     assert!(!sgpgv1_out.exists());
+
+    let mut sgpgv2_file = sgpgv1_file;
+    sgpgv2_file[..6].copy_from_slice(b"SGPGv2");
+    let sgpgv2_path = dir.join("retired_v2.enc");
+    let sgpgv2_out = dir.join("sgpgv2_must_not_exist.bin");
+    fs::write(&sgpgv2_path, &sgpgv2_file).unwrap();
+
+    assert!(inspect_file(&sgpgv2_path).unwrap_err().to_string().contains("retired in v3.0"));
+    assert!(decrypt_file_symmetric(&sgpgv2_path, pw, Some(&sgpgv2_out), false)
+        .unwrap_err()
+        .to_string()
+        .contains("retired in v3.0"));
+    assert!(!sgpgv2_out.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -224,8 +255,8 @@ fn invariant_argon2_hard_caps_and_oversized_cost_rejected_before_oom() {
         constants::{
             MAX_ARGON_M_COST_KIB, MAX_ARGON_P_COST, MAX_ARGON_T_COST, MIN_ARGON_M_COST_KIB,
         },
-        crypto::pack_encrypted_blob_v2,
         file_ops::decrypt_file_symmetric,
+        stream::encode_sgpgv3_header,
     };
 
     const {
@@ -236,16 +267,16 @@ fn invariant_argon2_hard_caps_and_oversized_cost_rejected_before_oom() {
     }
 
     let dir = temp_test_dir("argon_caps");
-    let malicious_blob = pack_encrypted_blob_v2(
+    let (mut malicious_blob, _) = encode_sgpgv3_header(
         MAX_ARGON_M_COST_KIB + 1024,
-        2,
-        1,
+        3,
+        4,
         &[0xAAu8; 16],
-        &[0xBBu8; 24],
-        b"type=file|v=2",
-        &[0xCCu8; 64],
+        &[0xBBu8; STREAM_NONCE_PREFIX_LEN],
+        b"type=file|v=3",
     )
     .unwrap();
+    malicious_blob.extend_from_slice(&[0xCCu8; 96]);
     let mal_path = dir.join("oom_attempt.enc");
     let mal_out = dir.join("oom_out.bin");
     fs::write(&mal_path, &malicious_blob).unwrap();
@@ -261,9 +292,10 @@ fn invariant_argon2_hard_caps_and_oversized_cost_rejected_before_oom() {
 fn invariant_aad_exact_minimal_keysets_domain_separation_and_randomized_padding() {
     use std::collections::HashSet;
     use yacrypt_core::{
-        crypto::{unpack_encrypted_blob, unpack_encrypted_blob_any, unpack_pubenc_v2_blob},
+        crypto::unpack_encrypted_blob,
         file_ops::decrypt_file_symmetric,
         keystore::load_signing_key_with_password,
+        stream::{read_scfv3_header_after_magic, read_sgpgv3_header_after_magic},
         utils::parse_aad_map,
         workflow::encrypt_workflow_with_existing_key,
     };
@@ -284,7 +316,7 @@ fn invariant_aad_exact_minimal_keysets_domain_separation_and_randomized_padding(
         assert_eq!(map.get("fp").map(String::as_str), Some(keys.fingerprint.as_str()));
     }
 
-    // 2. Existing-key encrypt workflow also defaults to anonymous SCFv2, skips .decrypt.txt, and exposes ONLY {"ephemeral_pub", "v"} in AAD
+    // 2. Existing-key encrypt workflow defaults to anonymous SCFv3, skips .decrypt.txt, and exposes ONLY {"ephemeral_pub", "v": "3"} in AAD
     let large_input = dir.join("sensitive_dataset_2026.tar");
     fs::write(&large_input, vec![0x5Au8; 2048]).unwrap();
     let existing_out =
@@ -296,18 +328,21 @@ fn invariant_aad_exact_minimal_keysets_domain_separation_and_randomized_padding(
     assert!(!existing_out.instructions_file.exists());
 
     let pub_raw = fs::read(&existing_out.encrypted_file).unwrap();
-    let pub_unpacked = unpack_pubenc_v2_blob(&pub_raw).unwrap();
-    let pub_aad = parse_aad_map(&pub_unpacked.aad).unwrap();
+    assert!(pub_raw.starts_with(PUBENC_V3_MAGIC));
+    let mut pub_cur = Cursor::new(&pub_raw[PUBENC_V3_MAGIC.len()..]);
+    let pub_hdr = read_scfv3_header_after_magic(&mut pub_cur, pub_raw.len() as u64).unwrap();
+    let pub_aad = parse_aad_map(&pub_hdr.aad).unwrap();
     let pub_keys: Vec<&str> = pub_aad.keys().map(String::as_str).collect();
     assert_eq!(pub_keys, vec!["ephemeral_pub", "v"]);
-    assert_eq!(pub_aad.get("v").map(String::as_str), Some("2"));
+    assert_eq!(pub_aad.get("v").map(String::as_str), Some("3"));
 
-    // 3. SGPGv2 symmetric file exposes ONLY {"type", "v"} and randomized padding varies ciphertext length
+    // 3. SGPGv3 symmetric file exposes ONLY {"type": "file", "v": "3"} and randomized padding varies ciphertext length
     let mut observed_sizes = HashSet::new();
     let mut sample_sym = None;
     for _ in 0..16 {
         let sym_path = encrypt_file_symmetric(&large_input, pw, None, false).unwrap();
         let raw = fs::read(&sym_path).unwrap();
+        assert!(raw.starts_with(MAGIC_V3));
         assert!(raw.len() >= 2048 + PADDING_MIN_JITTER_BYTES);
         observed_sizes.insert(raw.len());
         if sample_sym.is_none() {
@@ -320,14 +355,85 @@ fn invariant_aad_exact_minimal_keysets_domain_separation_and_randomized_padding(
         observed_sizes
     );
     let (sym_path, sym_raw) = sample_sym.unwrap();
-    let sym_unpacked = unpack_encrypted_blob_any(&sym_raw).unwrap();
-    let sym_aad = parse_aad_map(&sym_unpacked.blob.aad).unwrap();
+    let mut sym_cur = Cursor::new(&sym_raw[MAGIC_V3.len()..]);
+    let sym_hdr = read_sgpgv3_header_after_magic(&mut sym_cur, sym_raw.len() as u64).unwrap();
+    let sym_aad = parse_aad_map(&sym_hdr.aad).unwrap();
     let sym_keys: Vec<&str> = sym_aad.keys().map(String::as_str).collect();
     assert_eq!(sym_keys, vec!["type", "v"]);
+    assert_eq!(sym_aad.get("v").map(String::as_str), Some("3"));
 
     // 4. Cross-domain confusion MUST fail closed in both directions
     assert!(load_signing_key_with_password(&sym_path, pw).is_err());
     assert!(decrypt_file_symmetric(&keys.enc_path, pw, Some(&dir.join("bad.bin")), false).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn invariant_ctx_commitment_stream_integrity_and_bech32m_cross_algorithm_guards() {
+    use yacrypt_core::{
+        error::CryptError, file_ops::decrypt_file_symmetric,
+        workflow::resolve_signer_fingerprint_in_dir,
+    };
+
+    let dir = temp_test_dir("ctx_bech32m");
+    let ks = dir.join("keystore");
+    let empty_ks = dir.join("empty_ks");
+    fs::create_dir_all(&empty_ks).unwrap();
+    let pw = "Strong-Ctx-Bech32m-Pass-1234";
+    let keys = generate_and_store_keys_in_dir(&ks, Some(pw)).unwrap();
+
+    // 1. Flipping 1 bit in the final 32B CTX tag of SCFv3 & SGPGv3 MUST fail closed with zero output written
+    let plain = dir.join("ctx_payload.bin");
+    fs::write(&plain, vec![0x3Cu8; 90 * 1024]).unwrap(); // multi-chunk (>64 KiB)
+    let pub_out =
+        encrypt_file_with_key(&plain, &keys.x25519_pub_path, None, Some(&keys.signing_key), false)
+            .unwrap();
+    let mut pub_tampered = fs::read(&pub_out).unwrap();
+    let pub_last = pub_tampered.len() - 1;
+    pub_tampered[pub_last] ^= 0x01;
+    let pub_bad_path = dir.join("bad_ctx.pubenc");
+    let pub_dec_out = dir.join("bad_ctx_out.bin");
+    fs::write(&pub_bad_path, &pub_tampered).unwrap();
+    assert!(matches!(
+        decrypt_workflow_with_password_in_dir(
+            &ks,
+            &pub_bad_path,
+            &keys.x25519_enc_path,
+            pw,
+            Some(&pub_dec_out),
+            None,
+            true,
+            false,
+        ),
+        Err(CryptError::AuthenticationFailed(_))
+    ));
+    assert!(!pub_dec_out.exists());
+
+    let sym_out = encrypt_file_symmetric(&plain, pw, None, false).unwrap();
+    let mut sym_tampered = fs::read(&sym_out).unwrap();
+    let sym_last = sym_tampered.len() - 1;
+    sym_tampered[sym_last] ^= 0x01;
+    let sym_bad_path = dir.join("bad_ctx.enc");
+    let sym_dec_out = dir.join("bad_ctx_sym.bin");
+    fs::write(&sym_bad_path, &sym_tampered).unwrap();
+    assert!(matches!(
+        decrypt_file_symmetric(&sym_bad_path, pw, Some(&sym_dec_out), false),
+        Err(CryptError::AuthenticationFailed(_))
+    ));
+    assert!(!sym_dec_out.exists());
+
+    // 2. Bech32m self-describing keys MUST enforce cross-algorithm rejection even when renamed & isolated
+    let ed_str = fs::read_to_string(&keys.pub_path).unwrap();
+    let x_str = fs::read_to_string(&keys.x25519_pub_path).unwrap();
+    assert!(ed_str.starts_with("ycedpub1"));
+    assert!(x_str.starts_with("ycxpub1"));
+    let isolated_ed = dir.join("renamed_key_a.asc");
+    let isolated_x = dir.join("renamed_key_b.asc");
+    fs::write(&isolated_ed, &ed_str).unwrap();
+    fs::write(&isolated_x, &x_str).unwrap();
+    assert!(encrypt_file_with_key(&plain, &isolated_ed, None, None, false).is_err());
+    assert!(resolve_signer_fingerprint_in_dir(isolated_x.to_str().unwrap(), &empty_ks).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -419,7 +525,7 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
     );
 
     // 3. CLI binary red-lines: gen-keypair rejects positional identity args (name/email),
-    //    encrypt-file-with-key defaults to anonymous SCFv2 without .decrypt.txt
+    //    encrypt-file-with-key defaults to anonymous SCFv3 without .decrypt.txt
     let bin = env!("CARGO_BIN_EXE_yacrypt");
     let home = dir.join("cli_home");
     fs::create_dir_all(&home).unwrap();
@@ -555,8 +661,6 @@ fn invariant_strict_permissions_cli_defaults_and_verify_before_write_on_force() 
                 Ok(0) => break,
                 Ok(n) => {
                     transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    // 等待 dialoguer::Password 执行完 tcsetattr(TCSAFLUSH, ~ECHO) 再写入口令，
-                    // 防止在关闭回显前过早写入导致明文回显并被 TCSAFLUSH 清空
                     if !sent_pw
                         && transcript.contains("Enter private key password")
                         && wait_for_pty_echo_disabled(master.as_raw_fd(), &mut child, deadline)

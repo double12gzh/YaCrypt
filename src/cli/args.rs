@@ -131,7 +131,7 @@ pub enum Commands {
         /// Optional local petname/alias for newly generated keypair (stored only in local 0600 keystore index)
         #[arg(long, conflicts_with_all = ["key", "symmetric"])]
         label: Option<String>,
-        /// Encrypt directly with a password (Argon2id + XChaCha20-Poly1305, SGPGv2 padded format) without public/private keys
+        /// Encrypt directly with a password (Argon2id + XChaCha20-Poly1305 STREAM + CTX, SGPGv3 format) without public/private keys
         #[arg(short = 'c', long, conflicts_with_all = ["key", "sign_key"])]
         symmetric: bool,
         /// Write the companion <output>.decrypt.txt instructions file (disabled by default for privacy)
@@ -163,7 +163,7 @@ pub enum Commands {
         /// Allow decrypting an unsigned .pubenc file (not recommended)
         #[arg(long, conflicts_with = "require_signature")]
         allow_unsigned: bool,
-        /// Force symmetric password decryption mode (auto-detected for SGPGv2 type=file .enc files)
+        /// Force symmetric password decryption mode (auto-detected for SGPGv3 type=file .enc files)
         #[arg(short = 'c', long)]
         symmetric: bool,
         /// Overwrite output file if it already exists

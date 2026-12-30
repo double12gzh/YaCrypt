@@ -36,9 +36,10 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
         ├── src/constants.rs— 算法与协议常量（Argon2id 成本上下限、口令长度边界等）
         ├── src/error.rs    — 统一密码学与 I/O 错误类型 CryptError
         ├── src/workflow.rs — 高层工作流编排（加解密、新增密钥回滚、复用 crypto 流式头解析的免口令透视 inspect_file）
-        ├── src/file_ops.rs — X25519 混合公钥加解密 (SCFv2) + 纯口令对称文件加解密 (SGPGv2) + Ed25519 签名验签
+        ├── src/file_ops.rs — X25519 混合公钥流式加解密 (SCFv3) + 纯口令对称流式加解密 (SGPGv3) + Ed25519 签名验签
         ├── src/keystore/   — 密钥对生成、私钥备份与改密、别名索引、自签名公钥包与密钥环扫描（mod/labels/ops/bundle/tests）
-        ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, SGPGv1/SGPGv2 与 SCFv2 统一流式/零拷贝解包与打包)
+        ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, Padmé 长度对齐, SGPGv1 私钥备份打包/零拷贝解包)
+        ├── src/stream.rs   — SCFv3 / SGPGv3 STREAM 64 KiB 分块 AEAD + 32B CTX (CMT-4) 密钥承诺 + 128 MiB RAM/隐藏暂存文件双模先验后显引擎
         ├── src/pubkey.rs   — BIP-350 Bech32m 自描述公钥编解码 (`ycxpub1...` / `ycedpub1...`) 与遗留 Base64 `.asc` 只读兼容层
         ├── src/secret.rs   — 页隔离按对象内存锁页原语 (LockedBytes / LockedArray<N>: mmap + mlock + Linux MADV_DONTDUMP + Drop zeroize)
         ├── src/password.rs — 拒绝采样高熵随机口令生成
@@ -47,17 +48,22 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
 
 ### 1.3 两种加密容器与三种业务模式
 
-* **口令加密容器（`SGPGv1` / `SGPGv2` blob）**：
-  * **算法**：Argon2id KDF → XChaCha20-Poly1305 AEAD。
+* **口令加密容器（`SGPGv1` 私钥备份 / `SGPGv3` STREAM 对称文件）**：
+  * **算法**：Argon2id KDF（统一 RFC 9106 默认成本 `m=64 MiB, t=3, p=4`，无分级档位开关）→ HKDF-SHA256 → XChaCha20-Poly1305 AEAD（`SGPGv3` 为 64 KiB STREAM 分块 + 末尾 32B CTX CMT-4 密钥承诺）。
   * **用途与域分离（通过 AAD `type` 字段严格隔离）**：
     1. **本地私钥加密备份**（`keystore/*.asc.enc`，专用 `SGPGv1`）：AAD 绑定 `fp=<fingerprint>|type=ed25519` 或 `type=x25519`。
-    2. **纯口令对称文件加密**（`<16hex>.enc`，通过 `yacrypt encrypt -c` 或 TUI 对称模式触发）：唯一采用 `SGPGv2`（AAD `type=file|v=2`），在 AEAD 内层施加随机抖动 + Padmé 长度混淆填充以隐藏原文件精确字节数；已彻底下线无填充的遗留 `SGPGv1`（`type=file`），严禁与私钥备份混用。
-  * **二进制格式**：`MAGIC("SGPGv1" / "SGPGv2", 6B) + Argon2 params(12B) + salt + nonce + AAD + ciphertext`。
-* **公钥混合加密容器（`SCFv2` / `.pubenc` blob，已彻底下线 `SCFv1`）**：
-  * **算法**：X25519 ECDH（每文件生成临时密钥对）+ HKDF-SHA256 → XChaCha20-Poly1305 AEAD，默认内嵌 Ed25519 签名。
-  * **用途**：业务文件非对称加密传输与存储，无需共享长期对称加密口令。
-  * **`SCFv2` 隐私与抗降级设计**：将 Ed25519 签名与签名者公钥移入 AEAD 密文内层（Sign-then-Encrypt，转录本绑定 `b"yacrypt-scfv2-sig:" || ephemeral_pub || recipient_pub || SHA256(plaintext)` 防跨协议签名重放与跨接收者移植），外层 `flags` 恒为 `0x00`、AAD 仅含 `v=2|ephemeral_pub=<hex>`，并对内层载荷施加随机抖动 + Padmé 长度混淆填充；彻底阻止无密钥的已知完整原文件离线比对并隐藏签名者指纹及精确字节数。已彻底下线遗留 `SCFv1` 容器（遇 `SCFv1` 魔数前置拒绝），根除旧协议降级攻击面。
-  * **二进制格式**：`MAGIC("SCFv2", 5B) + flags(1B=0x00) + ephemeral_pub(32B) + nonce(24B) + AAD + ciphertext`。
+    2. **纯口令对称文件加密**（`<16hex>.enc`，通过 `yacrypt encrypt -c` 或 TUI 对称模式触发）：唯一采用 `SGPGv3`（AAD `type=file|v=3`，O(1) 流式加密无 512 MiB 上限），通过 `0x02` 随机填充块 + 末尾 `0x03` 帧施加随机抖动 + Padmé 长度混淆填充；已彻底下线遗留 `SGPGv1 type=file` 与 `SGPGv2`（遇魔数前置拒绝），严禁与私钥备份混用。
+  * **二进制格式**：
+    * `SGPGv1`：`MAGIC("SGPGv1", 6B) + Argon2 params(12B) + salt + nonce + AAD + ct_len + ciphertext`。
+    * `SGPGv3`：`MAGIC("SGPGv3", 6B) + Argon2 params(12B) + salt(16B) + nonce_prefix(15B) + AAD("type=file|v=3") + STREAM frames(0x01 data*, 0x02 pad*, 0x03 final trailer + 16B Poly1305 + 32B CTX)`。
+* **公钥混合加密容器（`SCFv3` / `.pubenc`，已彻底下线 `SCFv1` 与 `SCFv2`）**：
+  * **算法**：X25519 ECDH（每文件生成临时密钥对）+ HKDF-SHA256（派生 `K_enc || K_cmt` 64B 页隔离密钥）→ XChaCha20-Poly1305 STREAM 64 KiB 分块 AEAD + 32B CTX 密钥承诺，默认内嵌 Ed25519 签名。
+  * **用途**：业务文件非对称流式加密传输与存储（O(1) 流式加密无 512 MiB 上限），无需共享长期对称加密口令。
+  * **`SCFv3` 隐私、抗降级与 Verify-Before-Visible 双模解密**：
+    * 将 Ed25519 签名与签名者公钥移入末尾 `0x03` 加密帧（Sign-then-Encrypt，转录本绑定 `b"yacrypt-scfv3-sig:" || ephemeral_pub || recipient_pub || header_hash || total_plaintext_len || SHA256(plaintext)` 防跨协议重放、外层头篡改与跨接收者移植），外层 `flags` 恒为 `0x00`、AAD 仅含 `v=3|ephemeral_pub=<hex>`；
+    * 解密以 `128 MiB` 为阈值自动切换：`<= 128 MiB` 纯内存缓冲（零未验证字节触盘），`> 128 MiB` 流式写入同目录隐藏 `0600` `.yacrypt_dec_<16hex>`（绑定 RAII 清理守卫），仅在全部 STREAM 分块、32B CTX 承诺、长度/EOF 与 Ed25519 `verify_strict()` + 信任锚全部通过后才原子发布；
+    * 已彻底下线遗留 `SCFv1` 与 `SCFv2` 容器（遇魔数前置拒绝），根除旧协议降级攻击面。
+  * **二进制格式**：`MAGIC("SCFv3", 5B) + flags(1B=0x00) + ephemeral_pub(32B) + nonce_prefix(15B) + AAD("v=3|ephemeral_pub=<hex>") + STREAM frames(0x01 data*, 0x02 pad*, 0x03 final trailer + 16B Poly1305 + 32B CTX)`。
 
 ### 1.4 密钥生成流
 
@@ -73,11 +79,12 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
 2. **敏感数据即时擦除**：所有口令（含 TUI 口令输入缓冲区 `Zeroizing<String>`）、私钥、派生密钥、共享密钥等敏感材料必须使用 `zeroize::Zeroize`（或 `Zeroizing` 包装器），在用毕、弹窗关闭或报错后立即清零。
 3. **最小权限与同步写入**：私钥与敏感输出文件写入必须通过 `write_file_strict` 显式设置权限 `mode(0o600)`、`O_NOFOLLOW` 并调用 `sync_all()`，限制符号链接跟随与权限泄露。当前为直接写入；`sync_all()` 不构成崩溃原子替换保证，详见 [存储契约](docs/subsystems/storage.md)。
 4. **Argon2 参数硬上限校验**：从外部密文解析 Argon2 参数（内存成本 `m_cost`、迭代次数 `t_cost`、并行度 `p_cost`）时，必须在派生前严格校验硬上限，防止恶意构造的密文头触发 OOM 拒绝服务。
-5. **AAD 最小暴露绑定与域分离**：AAD 仅绑定解密必需的安全关键字段（`fp`、`type`、`v`、`ephemeral_pub`），这些字段的篡改或跨类型混用（如拿私钥备份当普通对称文件解密）必须导致失败；`SCFv2` 严禁在明文外层 AAD 暴露 `sig_vk` 或签名标志位；**严禁**将低熵个人信息（姓名、邮箱、文件名等）或其明文哈希写入 AAD——低熵摘要可被字典还原（2026-10-18 复审 M-3 收口）。
+5. **AAD 最小暴露绑定与域分离**：AAD 仅绑定解密必需的安全关键字段（`fp`、`type`、`v`、`ephemeral_pub`），这些字段的篡改或跨类型混用（如拿私钥备份当普通对称文件解密）必须导致失败；`SCFv3` 严禁在明文外层 AAD 暴露 `sig_vk` 或签名标志位；**严禁**将低熵个人信息（姓名、邮箱、文件名等）或其明文哈希写入 AAD——低熵摘要可被字典还原（2026-10-18 复审 M-3 收口）。
 6. **防 Swap 内存锁定与防 Core Dump**：启动时调用 `disable_core_dumps()`（`RLIMIT_CORE = 0` 及 Linux `PR_SET_DUMPABLE = 0`）阻断崩溃转储泄密，并在 Linux 下调用无终端 I/O 的 `try_mlockall()` 尝试锁定当前内存页（仅非 TUI 模式打印告警，避免污染 TUI Alternate Screen）；不能据此承诺全部敏感内存永不交换。
 7. **默认最高保密与元信息防泄密（Privacy-by-Default，绝对不可静默降级）**：
-   - **唯一业务加密容器**：非对称文件加密与解密仅支持 `SCFv2`（Sign-then-Encrypt，Ed25519 签名与签名者公钥移入 AEAD 内层，外层 `flags` 恒为 `0x00`），纯口令对称文件加密与解密仅支持 `SGPGv2`（`SGPGv1` 严格专用于本地私钥备份 `keystore/*.asc.enc`）；已彻底下线 `SCFv1` 与无填充 `SGPGv1 type=file` 的解析和解密支持。
-   - **长度混淆填充**：`SCFv2` / `SGPGv2` 默认启用 Padmé + 随机抖动填充（`PADDING_MIN_FLOOR_BYTES = 1024`、`PADDING_MIN_JITTER_BYTES = 64`、`PADDING_MAX_JITTER_CAP_BYTES = 4 * 1024 * 1024`），掩盖原文件精确字节数（尤其是小文件与 tar 包特征）。严禁调小这些下限/上限或关闭默认填充。
+   - **唯一业务加密容器**：非对称文件加密与解密仅支持 `SCFv3`（STREAM 64 KiB 分块 + 32B CTX 密钥承诺 + 末尾帧加密签名，外层 `flags` 恒为 `0x00`），纯口令对称文件加密与解密仅支持 `SGPGv3`（`SGPGv1` 严格专用于本地私钥备份 `keystore/*.asc.enc`）；已彻底下线 `SCFv1`、`SCFv2`、`SGPGv1 type=file` 与 `SGPGv2` 的解析和解密支持。
+   - **统一 RFC 9106 KDF 成本防泄露敏感度（ADR-3）**：所有私钥备份与对称文件统一采用 `m=64 MiB, t=3, p=4`，**严禁**提供可选 KDF 档位参数以防密文外层头泄露文件重要程度。
+   - **长度混淆填充**：`SCFv3` / `SGPGv3` 默认启用 Padmé + 随机抖动填充（`PADDING_MIN_FLOOR_BYTES = 1024`、`PADDING_MIN_JITTER_BYTES = 64`、`PADDING_MAX_JITTER_CAP_BYTES = 4 * 1024 * 1024`），掩盖原文件精确字节数（尤其是小文件与 tar 包特征）。严禁调小这些下限/上限或关闭默认填充。
    - **匿名输出文件名**：未显式指定 `--output` 时，默认生成同目录随机 16 位十六进制匿名文件名（`<16hex>.pubenc` / `<16hex>.enc`），**严禁**恢复 `<原文件名>.pubenc` / `<原文件名>.enc` 默认命名。
    - **默认不写伴生明文指引**：CLI（需显式 `--instructions` 才写出）与 TUI（`enc_no_instructions = true`）默认跳过 `.decrypt.txt`，避免残留原文件、密钥指纹或使用痕迹。
    - **禁止身份信息入参/入头与弱口令默认**：`gen-keypair` 已永久移除 `name`/`email` 参数（防 Shell 历史与密文关联）；CLI 与 TUI 新建密钥备份默认自动生成高熵随机口令。
@@ -89,17 +96,17 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
 | 子命令 | 对应实现函数 | 功能说明 |
 | :--- | :--- | :--- |
 | *(无参数)* / `tui` | `tui::run` | 启动 4 合 1 交互式终端工作台（非 TTY 无参运行自动回退输出帮助信息） |
-| `inspect` | `cli::cmd_inspect_file` | 流式免口令透视 `.pubenc`（SCFv2）、`.enc`（SGPGv2）与 `.asc.enc`（SGPGv1 私钥备份）容器头、填充/签名隐藏状态及 Argon2 参数 |
+| `inspect` | `cli::cmd_inspect_file` | 流式免口令透视 `.pubenc`（SCFv3）、`.enc`（SGPGv3）与 `.asc.enc`（SGPGv1 私钥备份）容器头、STREAM+CTX/填充/签名隐藏状态及 Argon2 参数 |
 | `key-list` (别名 `keys`) | `cli::cmd_key_list` | 扫描并列出本地 keystore 下所有 Ed25519 + X25519 密钥对指纹、本地别名及完备状态 |
 | `key-label` | `cli::cmd_key_label` | 设置或清除本地 `0600` 密钥别名（`labels.tsv`，绝不写入密文） |
 | `key-export` (别名 `export-key`) | `cli::cmd_key_export` | 导出附带 Ed25519 自签名绑定的 Ed25519 + X25519 合并公钥包 |
 | `key-import` (别名 `import-key`) | `cli::cmd_key_import` | 验证自签名与 L-1 低阶点并导入对端合并公钥包（可选 `--label`） |
 | `change-key-password` | `cli::cmd_change_key_password` | 同步轮换本地 Ed25519 + X25519 加密私钥备份的口令 |
-| `encrypt` | `cli::cmd_encrypt_workflow` | 加密流程：默认生成密钥对并签名加密（`SCFv2`，输出 `<16hex>.pubenc`，可选 `--label` / `--instructions`）；`--key` 复用公钥/别名；`-c / --symmetric` 纯口令对称加密（`SGPGv2`，输出 `<16hex>.enc`） |
-| `decrypt` | `cli::cmd_decrypt_workflow` | 解密流程：支持 `.pubenc`（`SCFv2`，默认强制验签 + 解密，支持别名/指纹前缀选钥，可选 `--allow-unsigned`）与 `.enc`（自动识别 `SGPGv2` `type=file` 或 `-c` 纯口令解密） |
+| `encrypt` | `cli::cmd_encrypt_workflow` | 加密流程：默认生成密钥对并签名加密（`SCFv3` STREAM+CTX，输出 `<16hex>.pubenc`，可选 `--label` / `--instructions`）；`--key` 复用公钥/内联 `ycxpub1...`/别名；`-c / --symmetric` 纯口令对称加密（`SGPGv3` STREAM+CTX，输出 `<16hex>.enc`） |
+| `decrypt` | `cli::cmd_decrypt_workflow` | 解密流程：支持 `.pubenc`（`SCFv3`，默认强制验签 + `128 MiB` 双模先验后显，支持内联 `ycedpub1...`/别名/指纹选钥，可选 `--allow-unsigned`）与 `.enc`（自动识别 `SGPGv3` `type=file` 或 `-c` 纯口令解密） |
 | `gen-keypair` | `cli::cmd_generate_protected_key` | 生成受口令保护的 Ed25519 + X25519 密钥对（可选 `--label`） |
 | `gen-password` | `cli::cmd_generate_strong_password` | 基于拒绝采样生成无模偏差的高强度随机口令 |
-| `encrypt-file-with-key` | `cli::cmd_encrypt_file_with_key_cli` | 使用已有的 X25519 公钥/别名直接加密文件（`SCFv2`，输出 `<16hex>.pubenc`，可选 `--sign-key`） |
+| `encrypt-file-with-key` | `cli::cmd_encrypt_file_with_key_cli` | 使用已有的 X25519 公钥/内联 `ycxpub1...`/别名直接流式加密文件（`SCFv3`，输出 `<16hex>.pubenc`，可选 `--sign-key`） |
 | `decrypt-private-key` | `cli::cmd_decrypt_backup` | 解密并导出原始 Ed25519 私钥 PKCS#8 DER 数据（默认落于输入密钥所在目录 `<stem>.der`，如 `0700` keystore） |
 | `completions` | `cli::cmd_completions` | 生成 `bash` / `zsh` / `fish` / `powershell` 自动补全脚本 |
 

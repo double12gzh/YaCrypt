@@ -6,13 +6,12 @@ use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use yacrypt_core::{
-    constants::MAX_IN_MEMORY_FILE_BYTES,
     file_ops::preflight_validate_recipient_pubkey,
     keystore::ResolvedRecipientKey,
     pubkey::{decode_x25519_pubkey_str, is_inline_bech32_pubkey},
     utils::{
         companion_instructions_path, default_pubenc_output_path, default_symmetric_output_path,
-        preflight_check_input_file_bounded, preflight_check_output_path,
+        preflight_check_input_file, preflight_check_output_path,
         preflight_check_output_path_against,
     },
     workflow::{
@@ -220,11 +219,7 @@ impl TuiApp {
             return;
         }
         let input_path = PathBuf::from(input_trimmed);
-        if let Err(e) = preflight_check_input_file_bounded(
-            &input_path,
-            MAX_IN_MEMORY_FILE_BYTES,
-            "Input file not found",
-        ) {
+        if let Err(e) = preflight_check_input_file(&input_path, "Input file not found") {
             self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }
@@ -343,8 +338,8 @@ impl TuiApp {
                 let write_instr = !self.enc_no_instructions;
                 let force = self.enc_force;
                 let busy_msg = self.lang.pick(
-                    "⏳ Encrypting file with recipient X25519 public key (SCFv2)...",
-                    "⏳ 正在使用接收方 X25519 公钥加密文件（SCFv2）...",
+                    "⏳ Encrypting file with recipient X25519 public key (SCFv3 STREAM)...",
+                    "⏳ 正在使用接收方 X25519 公钥流式加密文件（SCFv3）...",
                 );
                 let enc_res =
                     self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| match &rec_target {

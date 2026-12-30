@@ -178,7 +178,7 @@ fn decrypt_tab_symmetric_file_shows_unsigned_na_instead_of_require_sig_yes() {
     app.dec_input_path = "secret.txt.enc".into();
     app.dec_inspected =
         Some(Ok(yacrypt_core::workflow::InspectedFile::Sgpg(yacrypt_core::workflow::SgpgInfo {
-            format_version: 2,
+            format_version: 3,
             blob_type: Some("file".into()),
             fingerprint: None,
             mem_kib: 65536,
@@ -196,37 +196,37 @@ fn decrypt_tab_symmetric_file_shows_unsigned_na_instead_of_require_sig_yes() {
     );
     assert!(
         !rendered.contains("5. Require Signature:      [x] Yes"),
-        "must not mislead user that signature verification is active on SGPGv2:\n{}",
+        "must not mislead user that signature verification is active on SGPGv3:\n{}",
         rendered
     );
 
-    // SCFv2 inspector must indicate concealed AEAD signature and length padding, without false unsigned warning
+    // SCFv3 inspector must indicate concealed AEAD signature and length padding, without false unsigned warning
     app.dec_input_path = "secret.txt.pubenc".into();
     app.dec_require_sig = true;
     app.dec_inspected = Some(Ok(yacrypt_core::workflow::InspectedFile::Pubenc(
         yacrypt_core::workflow::PubencInfo {
-            format_version: 2,
+            format_version: 3,
             ephemeral_pub_hex: "ab".repeat(32),
             ciphertext_len: 1536,
             padding_enabled: true,
         },
     )));
-    let rendered_v2 = render_logical_text(&mut terminal, &app);
-    assert!(rendered_v2.contains("SCFv2"), "expected SCFv2 label:\n{}", rendered_v2);
+    let rendered_v3 = render_logical_text(&mut terminal, &app);
+    assert!(rendered_v3.contains("SCFv3"), "expected SCFv3 label:\n{}", rendered_v3);
     assert!(
-        rendered_v2.contains("Concealed in AEAD"),
+        rendered_v3.contains("Concealed in AEAD"),
         "expected concealed signature info:\n{}",
-        rendered_v2
+        rendered_v3
     );
     assert!(
-        rendered_v2.contains("Enabled (Random+Padme)"),
+        rendered_v3.contains("Enabled (Random+Padme)"),
         "expected padding info:\n{}",
-        rendered_v2
+        rendered_v3
     );
     assert!(
-        !rendered_v2.contains("File Is Unsigned"),
-        "must not falsely claim SCFv2 file is unsigned:\n{}",
-        rendered_v2
+        !rendered_v3.contains("File Is Unsigned"),
+        "must not falsely claim SCFv3 file is unsigned:\n{}",
+        rendered_v3
     );
 }
 
@@ -361,7 +361,7 @@ fn recipient_pubkey_browser_title_and_sub_mib_argon2_kib_display() {
     app.dec_input_path = "fast_test.enc".into();
     app.dec_inspected =
         Some(Ok(yacrypt_core::workflow::InspectedFile::Sgpg(yacrypt_core::workflow::SgpgInfo {
-            format_version: 2,
+            format_version: 3,
             blob_type: Some("file".into()),
             fingerprint: None,
             mem_kib: 256,

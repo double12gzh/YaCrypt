@@ -511,7 +511,7 @@ fn operation_summary_and_help_guide_across_encrypt_decrypt_flows() {
     assert!(matches!(
         app.dec_inspected,
         Some(Ok(InspectedFile::Pubenc(ref p)))
-            if p.format_version == 2 && p.padding_enabled
+            if p.format_version == 3 && p.padding_enabled
     ));
     let fresh_dec_idx = app
         .own_decrypt_keys()

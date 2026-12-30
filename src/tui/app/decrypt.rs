@@ -6,10 +6,9 @@ use crate::tui::i18n::UiLang;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 use yacrypt_core::{
-    constants::MAX_IN_MEMORY_CONTAINER_BYTES,
     utils::{
-        default_decrypt_output_path, preflight_check_input_file_bounded,
-        preflight_check_output_path, preflight_check_output_path_against,
+        default_decrypt_output_path, preflight_check_input_file, preflight_check_output_path,
+        preflight_check_output_path_against,
     },
     workflow::{
         inspect_file, preflight_expect_key_backup_type, resolve_signer_fingerprint_and_path_in_dir,
@@ -196,11 +195,7 @@ impl TuiApp {
             return;
         }
         let path = Path::new(input_trimmed);
-        if let Err(e) = preflight_check_input_file_bounded(
-            path,
-            MAX_IN_MEMORY_CONTAINER_BYTES,
-            "Encrypted file not found",
-        ) {
+        if let Err(e) = preflight_check_input_file(path, "Encrypted file not found") {
             self.set_status(StatusKind::Error, format!("❌ {}", e));
             return;
         }
@@ -306,7 +301,7 @@ impl TuiApp {
             }
         }
 
-        // SCFv2 将签名隐藏在 AEAD 密文内层，须在 AEAD 认证解密后严格执行先验签后落盘校验
+        // SCFv3 将签名隐藏在末尾 AEAD 密文帧中，须在全部 STREAM 分块与 CTX 承诺验证后严格先验签后发布
         let Some(entry) = self.own_decrypt_keys().get(self.dec_key_idx).copied().cloned() else {
             let msg = self.lang.pick(
                 "No own decryption keypair (with X25519 private key) in keystore — generate a keypair first.",
