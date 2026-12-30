@@ -13,6 +13,9 @@ use crate::crypto::{
     unpack_encrypted_blob_ref,
 };
 use crate::error::CryptError;
+use crate::pubkey::{
+    decode_x25519_pubkey_str, encode_ed25519_pubkey, encode_x25519_pubkey, is_inline_bech32_pubkey,
+};
 use crate::secret::LockedArray;
 use crate::utils::{
     compute_fingerprint, default_der_output_path, parse_aad_map, preflight_check_output_path,
@@ -160,11 +163,8 @@ pub fn generate_and_store_keys_in_dir(
     );
 
     let write_all_files = || -> std::io::Result<()> {
-        write_file_strict(&pub_path, general_purpose::STANDARD.encode(pub_bytes).as_bytes())?;
-        write_file_strict(
-            &x25519_pub_path,
-            general_purpose::STANDARD.encode(x25519_public_bytes).as_bytes(),
-        )?;
+        write_file_strict(&pub_path, encode_ed25519_pubkey(&pub_bytes).as_bytes())?;
+        write_file_strict(&x25519_pub_path, encode_x25519_pubkey(&x25519_public_bytes).as_bytes())?;
         write_file_strict(&enc_path, &blob)?;
         write_file_strict(&x25519_enc_path, &x25519_blob)?;
         write_file_strict(&instr_path, instr.as_bytes())?;
@@ -479,6 +479,26 @@ pub fn find_keyring_entry(keystore_dir: &Path, selector: &str) -> Result<Keyring
     }
 }
 
+/// 解析后的接收方 X25519 公钥来源：本地公钥文件或内联 Bech32m 公钥 (`ycxpub1...`)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedRecipientKey {
+    File(PathBuf),
+    Inline([u8; 32]),
+}
+
+/// 解析 `--key` / `--public-key` 参数（支持内联 Bech32m `ycxpub1...`、显式 `.asc` 路径、密钥环别名或 `>= 16` 位指纹前缀）
+pub fn resolve_recipient_key_target(
+    keystore_dir: &Path,
+    arg: &str,
+) -> Result<ResolvedRecipientKey, CryptError> {
+    let trimmed = arg.trim();
+    if is_inline_bech32_pubkey(trimmed) {
+        let bytes = decode_x25519_pubkey_str(trimmed)?;
+        return Ok(ResolvedRecipientKey::Inline(bytes));
+    }
+    resolve_recipient_key_arg(keystore_dir, trimmed).map(ResolvedRecipientKey::File)
+}
+
 /// 解析 `--key` / `--public-key` 参数（显式路径语法按文件解析，裸选择器仅在密钥环中按别名或 `>= 16` 位指纹前缀匹配，防 CWD 同名文件劫持）
 pub fn resolve_recipient_key_arg(keystore_dir: &Path, arg: &str) -> Result<PathBuf, CryptError> {
     let trimmed = arg.trim();
@@ -677,14 +697,12 @@ pub fn change_keypair_password(
         return Err(CryptError::Key("Invalid X25519 private key payload length".into()));
     }
     if let Some(ref x_pub_path) = entry.x25519_pub_path {
-        let x_pub_b64 = read_regular_string_bounded(
+        let x_pub_text = read_regular_string_bounded(
             x_pub_path,
             MAX_KEY_TEXT_BYTES,
             "X25519 public key missing",
         )?;
-        let x_pub_bytes = general_purpose::STANDARD
-            .decode(x_pub_b64.trim())
-            .map_err(|e| CryptError::Key(format!("Invalid X25519 public key Base64: {}", e)))?;
+        let x_pub_bytes = decode_x25519_pubkey_str(&x_pub_text)?;
         let mut x_sec_locked = LockedArray::<32>::new_zeroed()?;
         x_sec_locked.copy_from_slice(&x_plain);
         let derived_x_pub = X25519PublicKey::from(&StaticSecret::from(*x_sec_locked)).to_bytes();

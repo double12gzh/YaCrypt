@@ -525,8 +525,12 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
         !String::from_utf8_lossy(&signed_bytes).contains(&fp),
         "SCFv2 must not leak signer fingerprint in outer blob"
     );
-    let ed_pub_b64 = fs::read_to_string(default_ks.join(format!("public_{}.asc", fp))).unwrap();
-    let ed_pub_bytes = general_purpose::STANDARD.decode(ed_pub_b64.trim()).unwrap();
+    let ed_pub_text = fs::read_to_string(default_ks.join(format!("public_{}.asc", fp))).unwrap();
+    assert!(
+        ed_pub_text.trim().starts_with("ycedpub1"),
+        "newly generated Ed25519 .asc should use Bech32m encoding"
+    );
+    let ed_pub_bytes = yacrypt_core::pubkey::decode_ed25519_pubkey_str(&ed_pub_text).unwrap();
     assert!(
         !signed_bytes.windows(32).any(|w| w == ed_pub_bytes.as_slice()),
         "SCFv2 must not expose Ed25519 verifying key in plaintext"
@@ -570,10 +574,14 @@ fn cli_full_interactive_workflow_and_attack_pocs() {
     assert!(!dir.join("legacy_v1_out.txt").exists());
 
     // 4. H-1 PoC (poc_forge on SCFv2): Attacker knows ONLY victim's X25519 public key and signs inner SCFv2 transcript with attacker's Ed25519 key -> MUST REJECT!
-    let x_pub_b64 =
+    let x_pub_text =
         fs::read_to_string(default_ks.join(format!("x25519_public_{}.asc", fp))).unwrap();
+    assert!(
+        x_pub_text.trim().starts_with("ycxpub1"),
+        "newly generated X25519 .asc should use Bech32m encoding"
+    );
     let victim_pub_bytes: [u8; 32] =
-        general_purpose::STANDARD.decode(x_pub_b64.trim()).unwrap().try_into().unwrap();
+        yacrypt_core::pubkey::decode_x25519_pubkey_str(&x_pub_text).unwrap();
     let victim_pub = X25519PublicKey::from(victim_pub_bytes);
 
     let eph_sec = StaticSecret::from([0x55u8; 32]);
@@ -1142,9 +1150,10 @@ fn cli_phase0_to_phase3_guardrails_bundles_password_rotation_and_completions() {
         "expected padded SCFv2 > 1024 bytes, got {}",
         raw_pubenc.len()
     );
-    let alice_vk_bytes = general_purpose::STANDARD
-        .decode(fs::read_to_string(&alice_ed_pub).unwrap().trim())
-        .unwrap();
+    let alice_vk_bytes = yacrypt_core::pubkey::decode_ed25519_pubkey_str(
+        &fs::read_to_string(&alice_ed_pub).unwrap(),
+    )
+    .unwrap();
     assert_eq!(alice_vk_bytes.len(), 32);
     assert!(!raw_pubenc.windows(32).any(|w| w == alice_vk_bytes.as_slice()));
     assert!(!String::from_utf8_lossy(&raw_pubenc).to_ascii_uppercase().contains(&alice_fp));
@@ -1667,6 +1676,144 @@ fn cli_stderr_sanitization_and_self_overwrite_preflight_guards() {
     assert_eq!(fs::read(&alpha.x25519_enc_path).unwrap(), x_enc_before);
     assert_eq!(fs::read(&alpha.pub_path).unwrap(), ed_pub_before);
     assert_eq!(fs::read(&alpha.x25519_pub_path).unwrap(), x_pub_before);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_bech32m_inline_keys_cross_machine_rejection_and_rfc9106_argon2_defaults() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_bech32m_e2e_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let alice_ks = dir.join("alice_ks");
+    let bob_ks = dir.join("bob_ks");
+    let empty_ks = dir.join("empty_ks");
+    fs::create_dir_all(&empty_ks).unwrap();
+
+    let pw = "bech32m-e2e-password-1234";
+    let alice =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&alice_ks, Some(pw), Some("me"))
+            .unwrap();
+    let bob =
+        yacrypt_core::keystore::generate_and_store_keys_with_label(&bob_ks, Some(pw), Some("bob"))
+            .unwrap();
+
+    let bob_x_bech = fs::read_to_string(&bob.x25519_pub_path).unwrap();
+    let alice_ed_bech = fs::read_to_string(&alice.pub_path).unwrap();
+    assert!(bob_x_bech.starts_with("ycxpub1"));
+    assert!(alice_ed_bech.starts_with("ycedpub1"));
+
+    let plain = dir.join("memo.txt");
+    fs::write(&plain, b"inline bech32m confidential payload").unwrap();
+
+    // 1. CLI encrypt-file-with-key accepts inline ycxpub1... directly (no local file or keyring import needed)
+    let pubenc_unsigned = dir.join("inline_unsigned.pubenc");
+    let enc_u = isolated_cmd(&dir)
+        .args([
+            "--keystore-dir",
+            empty_ks.to_str().unwrap(),
+            "encrypt-file-with-key",
+            "-i",
+            plain.to_str().unwrap(),
+            "-p",
+            bob_x_bech.trim(),
+            "-o",
+            pubenc_unsigned.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(enc_u.status.success(), "inline encrypt failed: {:?}", enc_u);
+
+    // 2. CLI rejects inline ycedpub1... passed to --key / --public-key immediately
+    let bad_enc = isolated_cmd(&dir)
+        .args([
+            "--keystore-dir",
+            empty_ks.to_str().unwrap(),
+            "encrypt",
+            plain.to_str().unwrap(),
+            "--key",
+            alice_ed_bech.trim(),
+            "-o",
+            dir.join("should_not_exist.pubenc").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_enc.status.success());
+    assert!(String::from_utf8_lossy(&bad_enc.stderr).contains("Ed25519 signing public key"));
+    assert!(!dir.join("should_not_exist.pubenc").exists());
+
+    // 3. Signed encrypt using inline ycxpub1... + Bob decrypts using inline --signer ycedpub1...
+    let signed_pubenc = dir.join("inline_signed.pubenc");
+    let (c_enc, _, out_enc) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            alice_ks.to_str().unwrap(),
+            "encrypt",
+            plain.to_str().unwrap(),
+            "--key",
+            bob_x_bech.trim(),
+            "--sign-key",
+            "me",
+            "-o",
+            signed_pubenc.to_str().unwrap(),
+        ],
+        &[("Enter signing private key password", pw)],
+    );
+    assert_eq!(c_enc, 0, "inline signed encrypt failed: {}", out_enc);
+
+    // Reject inline ycxpub1... passed to --signer BEFORE prompting for Bob's password
+    let bad_signer = isolated_cmd(&dir)
+        .args([
+            "--keystore-dir",
+            bob_ks.to_str().unwrap(),
+            "decrypt",
+            signed_pubenc.to_str().unwrap(),
+            "--private-key",
+            "bob",
+            "--signer",
+            bob_x_bech.trim(),
+            "-o",
+            dir.join("should_not_dec.txt").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_signer.status.success());
+    assert!(String::from_utf8_lossy(&bad_signer.stderr).contains("X25519 encryption public key"));
+
+    let restored = dir.join("restored.txt");
+    let (c_dec, _, out_dec) = run_with_pty(
+        &dir,
+        &[
+            "--keystore-dir",
+            bob_ks.to_str().unwrap(),
+            "decrypt",
+            signed_pubenc.to_str().unwrap(),
+            "--private-key",
+            "bob",
+            "--signer",
+            alice_ed_bech.trim(),
+            "-o",
+            restored.to_str().unwrap(),
+        ],
+        &[("Enter private key password", pw)],
+    );
+    assert_eq!(c_dec, 0, "inline signer decrypt failed: {}", out_dec);
+    assert!(out_dec.contains(&format!("signer fingerprint: {}", alice.fingerprint)));
+    assert_eq!(fs::read(&restored).unwrap(), b"inline bech32m confidential payload");
+
+    // 4. `inspect` reports uniform RFC 9106 Argon2id defaults (64 MiB, t=3, p=4) on key backup & symmetric file
+    let sym_enc = dir.join("sym.enc");
+    yacrypt_core::file_ops::encrypt_file_symmetric(&plain, pw, Some(&sym_enc), false).unwrap();
+    for target in [&bob.x25519_enc_path, &sym_enc] {
+        let insp = isolated_cmd(&dir).args(["inspect", target.to_str().unwrap()]).output().unwrap();
+        assert!(insp.status.success());
+        let stdout = String::from_utf8_lossy(&insp.stdout);
+        assert!(
+            stdout.contains("m_cost=65536 KiB (64 MiB), t_cost=3, p_cost=4"),
+            "expected RFC 9106 Argon2id params in inspect output: {}",
+            stdout
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

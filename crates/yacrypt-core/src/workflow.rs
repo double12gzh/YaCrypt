@@ -11,10 +11,14 @@ use crate::crypto::{
     PubencSignature, PubencV2Header,
 };
 use crate::error::CryptError;
-use crate::file_ops::encrypt_file_with_key_in_dir;
+use crate::file_ops::{encrypt_file_with_pubkey_bytes, preflight_validate_recipient_pubkey};
 use crate::keystore::{
     generate_and_store_keys_with_label, is_explicit_key_path_syntax, resolve_keystore_dir,
     scan_keystore, set_key_label, validate_key_backup_aad, GeneratedKeys,
+};
+use crate::pubkey::{
+    decode_ed25519_pubkey_str, decode_x25519_pubkey_str, encode_x25519_pubkey,
+    is_inline_bech32_pubkey,
 };
 use crate::secret::LockedArray;
 use crate::utils::{
@@ -24,7 +28,6 @@ use crate::utils::{
     preflight_check_output_path_against, read_regular_bytes_bounded, read_regular_string_bounded,
     sanitize_for_terminal, write_file_strict_with_options,
 };
-use base64::{engine::general_purpose, Engine as _};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use std::{
     fs::File,
@@ -406,11 +409,13 @@ pub fn encrypt_workflow_with_existing_key_opts(
     )
 }
 
-/// 在指定密钥环目录上下文中使用已有公钥执行文件加密
-pub fn encrypt_workflow_with_existing_key_in_dir(
-    keystore_dir: Option<&Path>,
+/// 使用已校验的 32 字节接收方 X25519 公钥执行文件加密工作流（支持内联 Bech32m `ycxpub1...` 与文件公钥统一通道）
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_workflow_with_pubkey_bytes(
     input: &Path,
-    key_path: &Path,
+    recipient_pub: &[u8; 32],
+    key_display_name: &str,
+    extra_protected_paths: &[&Path],
     output: Option<&Path>,
     signing_key: Option<&SigningKey>,
     write_instructions: bool,
@@ -418,8 +423,14 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
 ) -> Result<ExistingKeyEncryptOutcome, CryptError> {
     preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
 
-    let out_path =
-        encrypt_file_with_key_in_dir(input, key_path, output, signing_key, force, keystore_dir)?;
+    let out_path = encrypt_file_with_pubkey_bytes(
+        input,
+        recipient_pub,
+        extra_protected_paths,
+        output,
+        signing_key,
+        force,
+    )?;
 
     let signed_fingerprint =
         signing_key.map(|sk| compute_fingerprint(&sk.verifying_key().to_bytes()));
@@ -429,7 +440,6 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
     };
 
     let enc_name = display_file_name_only(&out_path, "encrypted.pubenc");
-    let key_name = display_file_name_only(key_path, "x25519_public.asc");
     let decrypt_instructions = format!(
         "Decryption Instructions\n\
         =======================\n\n\
@@ -441,16 +451,19 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
         You will be prompted for the encryption password.\n\n\
         {sig_note}",
         enc = enc_name,
-        key = key_name,
+        key = key_display_name,
         sig_note = sig_note,
     );
     let instr_path = companion_instructions_path(&out_path);
     let (instructions_written, instructions_skipped, instructions_error) = if write_instructions {
-        match preflight_check_output_path_against(&[input, key_path, &out_path], &instr_path, force)
-            .and_then(|()| {
-                write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
-                    .map_err(CryptError::Io)
-            }) {
+        let mut protected: Vec<&Path> = Vec::with_capacity(2 + extra_protected_paths.len());
+        protected.push(input);
+        protected.extend_from_slice(extra_protected_paths);
+        protected.push(&out_path);
+        match preflight_check_output_path_against(&protected, &instr_path, force).and_then(|()| {
+            write_file_strict_with_options(&instr_path, decrypt_instructions.as_bytes(), force)
+                .map_err(CryptError::Io)
+        }) {
             Ok(()) => (true, false, None),
             Err(e) => (false, false, Some(e.to_string())),
         }
@@ -466,6 +479,53 @@ pub fn encrypt_workflow_with_existing_key_in_dir(
         instructions_error,
         signed_fingerprint,
     })
+}
+
+/// 在指定密钥环目录上下文中使用已有公钥执行文件加密
+pub fn encrypt_workflow_with_existing_key_in_dir(
+    keystore_dir: Option<&Path>,
+    input: &Path,
+    key_path: &Path,
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    preflight_check_input_file_bounded(input, MAX_IN_MEMORY_FILE_BYTES, "Input file not found")?;
+    let pub_bytes = preflight_validate_recipient_pubkey(key_path, keystore_dir)?;
+    let key_name = display_file_name_only(key_path, "x25519_public.asc");
+    encrypt_workflow_with_pubkey_bytes(
+        input,
+        &pub_bytes,
+        &key_name,
+        &[key_path],
+        output,
+        signing_key,
+        write_instructions,
+        force,
+    )
+}
+
+/// 使用内联 Bech32m X25519 公钥 (`ycxpub1...`) 执行文件加密工作流
+pub fn encrypt_workflow_with_inline_pubkey(
+    input: &Path,
+    recipient_pub: &[u8; 32],
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    write_instructions: bool,
+    force: bool,
+) -> Result<ExistingKeyEncryptOutcome, CryptError> {
+    let encoded = encode_x25519_pubkey(recipient_pub);
+    encrypt_workflow_with_pubkey_bytes(
+        input,
+        recipient_pub,
+        &encoded,
+        &[],
+        output,
+        signing_key,
+        write_instructions,
+        force,
+    )
 }
 
 /// 使用结构化 `EncryptOptions` 执行已有公钥加密工作流（安全默认值：跳过 `.decrypt.txt`、禁止静默覆盖）
@@ -536,7 +596,7 @@ pub fn encrypt_workflow_with_new_keys_opts(
 
     let keys = generate_and_store_keys_with_label(keystore_dir, password, label)?;
 
-    let out_path = match encrypt_file_with_key_in_dir(
+    let out_path = match crate::file_ops::encrypt_file_with_key_in_dir(
         input,
         &keys.x25519_pub_path,
         Some(planned_out.as_path()),
@@ -678,12 +738,12 @@ fn reject_x25519_pubkey_passed_as_signer(
             if let Ok(entries) = scan_keystore(dir_to_check) {
                 for entry in entries {
                     if let Some(ref x_path) = entry.x25519_pub_path {
-                        if let Ok(x_b64) = read_regular_string_bounded(
+                        if let Ok(x_text) = read_regular_string_bounded(
                             x_path,
                             MAX_KEY_TEXT_BYTES,
                             "X25519 public key missing",
                         ) {
-                            if let Ok(x_raw) = general_purpose::STANDARD.decode(x_b64.trim()) {
+                            if let Ok(x_raw) = decode_x25519_pubkey_str(&x_text) {
                                 if x_raw.as_slice() == bytes.as_slice() {
                                     let suggested = entry.ed25519_pub_path.unwrap_or_else(|| {
                                         dir_to_check
@@ -727,21 +787,9 @@ fn load_and_verify_signer_ed25519_pubkey(
             as_path.display()
         )));
     }
-    let bytes = general_purpose::STANDARD
-        .decode(content_trimmed)
-        .map_err(|e| CryptError::Key(format!("Failed to decode signer public key file: {}", e)))?;
-    let key_bytes: [u8; 32] = bytes.try_into().map_err(|_| {
-        CryptError::Key("Invalid Ed25519 public key length (expected 32 bytes)".into())
-    })?;
+    let key_bytes = decode_ed25519_pubkey_str(content_trimmed)?;
     reject_x25519_pubkey_passed_as_signer(as_path, Some(&key_bytes), keystore_dir)?;
-    let vk = VerifyingKey::from_bytes(&key_bytes)
-        .map_err(|e| CryptError::Key(format!("Invalid Ed25519 public key: {}", e)))?;
-    if vk.is_weak() {
-        return Err(CryptError::Key(
-            "Refusing weak / small-order Ed25519 verifying key as --signer".into(),
-        ));
-    }
-    let computed_fp = compute_fingerprint(&vk.to_bytes());
+    let computed_fp = compute_fingerprint(&key_bytes);
     if let Some(exp) = expected_fp {
         if !computed_fp.eq_ignore_ascii_case(exp) {
             return Err(CryptError::Key(format!(
@@ -774,6 +822,11 @@ pub fn resolve_signer_fingerprint_and_path_in_dir(
         return Ok((trimmed.to_uppercase(), None));
     }
 
+    if is_inline_bech32_pubkey(trimmed) {
+        let key_bytes = decode_ed25519_pubkey_str(trimmed)?;
+        return Ok((compute_fingerprint(&key_bytes), None));
+    }
+
     if is_explicit_key_path_syntax(trimmed) {
         let p = PathBuf::from(trimmed);
         let fp = load_and_verify_signer_ed25519_pubkey(&p, None, keystore_dir)?;
@@ -804,7 +857,7 @@ pub fn resolve_signer_fingerprint_and_path_in_dir(
     }
 
     Err(CryptError::Key(format!(
-        "Invalid --signer value '{}': must be a full 64-character hex fingerprint, a local key label, or a path to an Ed25519 public key file (public_<FP>.asc)",
+        "Invalid --signer value '{}': must be a full 64-character hex fingerprint, an inline Bech32m Ed25519 key ('ycedpub1...'), a local key label, or a path to an Ed25519 public key file (public_<FP>.asc)",
         signer_arg
     )))
 }
@@ -1132,6 +1185,7 @@ mod tests {
     use super::*;
     use crate::constants::{SALT_LEN, XNONCE_LEN};
     use crate::crypto::{derive_pubenc_v2_symmetric_key, PubencSignature};
+    use base64::{engine::general_purpose, Engine as _};
     use ed25519_dalek::{Signer, SigningKey};
 
     #[test]
@@ -1343,8 +1397,9 @@ mod tests {
         assert_eq!(raw_pubenc[5], 0x00);
         assert!(raw_pubenc.len() > 1024);
         assert!(!String::from_utf8_lossy(&raw_pubenc).contains(&enc_out.keys.fingerprint));
-        let vk_raw_b64 = std::fs::read_to_string(&enc_out.keys.pub_path).unwrap();
-        let vk_bytes = base64::engine::general_purpose::STANDARD.decode(vk_raw_b64.trim()).unwrap();
+        let vk_raw_text = std::fs::read_to_string(&enc_out.keys.pub_path).unwrap();
+        assert!(vk_raw_text.starts_with("ycedpub1"), "new Ed25519 .asc should use Bech32m");
+        let vk_bytes = decode_ed25519_pubkey_str(&vk_raw_text).unwrap();
         assert!(!raw_pubenc.windows(32).any(|w| w == vk_bytes.as_slice()));
 
         // Mutating outer SCFv2 flags to non-zero is immediately caught by passwordless inspect_file
@@ -1482,12 +1537,9 @@ mod tests {
         let keys = crate::keystore::generate_and_store_keys_in_dir(&ks_dir, Some(pw)).unwrap();
 
         // Retired SCFv1 containers MUST be rejected fail-closed by inspect_file, inspect_pubenc_file, and decrypt_workflow
-        let xpub_b64 = std::fs::read_to_string(&keys.x25519_pub_path).unwrap();
-        let xpub_bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
-            .decode(xpub_b64.trim())
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let xpub_text = std::fs::read_to_string(&keys.x25519_pub_path).unwrap();
+        assert!(xpub_text.starts_with("ycxpub1"), "new X25519 .asc should use Bech32m");
+        let xpub_bytes: [u8; 32] = decode_x25519_pubkey_str(&xpub_text).unwrap();
         let mut legacy_nonce = [0u8; XNONCE_LEN];
         rand::RngCore::fill_bytes(&mut chacha20poly1305::aead::OsRng, &mut legacy_nonce);
         let mut legacy_v1_raw = Vec::new();

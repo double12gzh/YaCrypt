@@ -1,9 +1,11 @@
 /// 常量定义
 pub const MAGIC: &[u8; 6] = b"SGPGv1"; // magic + version 1 marker
 pub const MAGIC_V2: &[u8; 6] = b"SGPGv2"; // magic + version 2 marker (length-hiding padded symmetric container)
-pub const DEFAULT_ARGON_M_COST_KIB: u32 = 1 << 16; // 65536 KiB = 64 MiB
-pub const DEFAULT_ARGON_T_COST: u32 = 2;
-pub const DEFAULT_ARGON_P_COST: u32 = 1;
+pub const DEFAULT_ARGON_M_COST_KIB: u32 = 1 << 16; // 65536 KiB = 64 MiB (RFC 9106 uniform default)
+                                                   // SECURITY / PRIVACY INVARIANT (ADR-3): Uniform RFC 9106 Argon2id defaults (m=64 MiB, t=3, p=4)
+                                                   // across all key backups and symmetric files; never expose a sensitivity-tier KDF profile flag.
+pub const DEFAULT_ARGON_T_COST: u32 = 3;
+pub const DEFAULT_ARGON_P_COST: u32 = 4;
 pub const SALT_LEN: usize = 16;
 pub const XNONCE_LEN: usize = 24;
 pub const KEY_LEN: usize = 32;

@@ -13,6 +13,7 @@ use crate::crypto::{
 };
 use crate::error::CryptError;
 use crate::keystore::{is_contributory_x25519_pubkey, resolve_keystore_dir, scan_keystore};
+use crate::pubkey::decode_x25519_pubkey_str;
 use crate::secret::LockedArray;
 use crate::utils::{
     compute_fingerprint, default_decrypt_output_path, default_pubenc_output_path,
@@ -21,7 +22,6 @@ use crate::utils::{
     sanitize_for_terminal, validate_password_length, write_file_slices_strict_with_options,
     write_file_strict_with_options,
 };
-use base64::{engine::general_purpose, Engine as _};
 use chacha20poly1305::aead::OsRng;
 use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
@@ -138,23 +138,8 @@ pub fn preflight_validate_recipient_pubkey(
         )));
     }
 
-    let pub_bytes = general_purpose::STANDARD
-        .decode(pub_data)
-        .map_err(|e| CryptError::Key(format!("Failed to decode public key: {}", e)))?;
-
-    if pub_bytes.len() != 32 {
-        return Err(CryptError::Key("Invalid X25519 public key length".into()));
-    }
-
-    let pub_bytes_array: [u8; 32] =
-        pub_bytes.try_into().map_err(|_| CryptError::Key("Invalid public key length".into()))?;
+    let pub_bytes_array = decode_x25519_pubkey_str(pub_data)?;
     reject_ed25519_pubkey_passed_as_x25519(public_key_path, Some(&pub_bytes_array), keystore_dir)?;
-
-    if !is_contributory_x25519_pubkey(&pub_bytes_array) {
-        return Err(CryptError::Key(
-            "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
-        ));
-    }
 
     Ok(pub_bytes_array)
 }
@@ -247,15 +232,21 @@ fn read_and_pad_into_single_buffer(
     Ok((buf, actual_pt_len))
 }
 
-/// 在指定密钥环目录上下文中使用 X25519 公钥加密文件（支持使用自定义 keystore_dir 检测误传的 Ed25519 公钥）
-pub fn encrypt_file_with_key_in_dir(
+/// 直接使用已校验的 32 字节接收方 X25519 公钥加密文件（支持内联 Bech32m `ycxpub1...` 与文件公钥统一通道）
+pub fn encrypt_file_with_pubkey_bytes(
     input: &Path,
-    public_key_path: &Path,
+    recipient_pub_bytes: &[u8; 32],
+    extra_protected_paths: &[&Path],
     output: Option<&Path>,
     signing_key: Option<&SigningKey>,
     force: bool,
-    keystore_dir: Option<&Path>,
 ) -> Result<PathBuf, CryptError> {
+    if !is_contributory_x25519_pubkey(recipient_pub_bytes) {
+        return Err(CryptError::Key(
+            "Invalid recipient X25519 public key (non-contributory / low-order point)".into(),
+        ));
+    }
+
     let (f, file_len) = open_regular_file_nonblocking(input, "Input file not found")?;
     if file_len > MAX_IN_MEMORY_FILE_BYTES {
         return Err(CryptError::Format(format!(
@@ -265,15 +256,18 @@ pub fn encrypt_file_with_key_in_dir(
             MAX_IN_MEMORY_FILE_BYTES
         )));
     }
-    let pub_bytes_array = preflight_validate_recipient_pubkey(public_key_path, keystore_dir)?;
 
-    // 确定输出路径并执行前置冲突与输入/接收方公钥同文件自覆盖预检
+    // 确定输出路径并执行前置冲突与输入/关联密钥同文件自覆盖预检
     let out_path = match output {
         Some(p) => p.to_path_buf(),
         None => default_pubenc_output_path(input),
     };
-    preflight_check_output_path_against(&[input, public_key_path], &out_path, force)?;
+    let mut protected: Vec<&Path> = Vec::with_capacity(1 + extra_protected_paths.len());
+    protected.push(input);
+    protected.extend_from_slice(extra_protected_paths);
+    preflight_check_output_path_against(&protected, &out_path, force)?;
 
+    let pub_bytes_array = *recipient_pub_bytes;
     let recipient_public = X25519PublicKey::from(pub_bytes_array);
 
     // 直接将明文读入含 SCFv2 内层头与 16B Poly1305 标签预留空间的单份 Zeroizing 缓冲，避免明文/内层/密文三份驻留
@@ -345,6 +339,26 @@ pub fn encrypt_file_with_key_in_dir(
     write_file_slices_strict_with_options(&out_path, &[&header, &payload_buf], force)?;
 
     Ok(out_path)
+}
+
+/// 在指定密钥环目录上下文中使用 X25519 公钥加密文件（支持使用自定义 keystore_dir 检测误传的 Ed25519 公钥）
+pub fn encrypt_file_with_key_in_dir(
+    input: &Path,
+    public_key_path: &Path,
+    output: Option<&Path>,
+    signing_key: Option<&SigningKey>,
+    force: bool,
+    keystore_dir: Option<&Path>,
+) -> Result<PathBuf, CryptError> {
+    let pub_bytes_array = preflight_validate_recipient_pubkey(public_key_path, keystore_dir)?;
+    encrypt_file_with_pubkey_bytes(
+        input,
+        &pub_bytes_array,
+        &[public_key_path],
+        output,
+        signing_key,
+        force,
+    )
 }
 
 /// 两阶段纯口令对称加密事务句柄（SGPGv2）：
@@ -748,6 +762,117 @@ mod tests {
             buf.capacity() >= buf.len() + 16,
             "must preserve >= 16 bytes spare capacity for in-place Poly1305 tag"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bech32m_cross_machine_key_rejection_inline_and_legacy_base64_and_rfc9106_argon2() {
+        use crate::keystore::{
+            change_keypair_password, generate_and_store_keys_in_dir, resolve_recipient_key_target,
+            validate_key_label, PreparedKeyBundleExport, ResolvedRecipientKey,
+        };
+        use crate::pubkey::{decode_ed25519_pubkey_str, decode_x25519_pubkey_str};
+        use crate::workflow::{inspect_file, resolve_signer_fingerprint_in_dir, InspectedFile};
+        use base64::{engine::general_purpose, Engine as _};
+
+        let dir = std::env::temp_dir().join(format!("yacrypt_step3b_core_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ks_dir = dir.join("ks");
+        let isolated_dir = dir.join("isolated_machine");
+        let empty_ks = dir.join("empty_ks");
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+        std::fs::create_dir_all(&empty_ks).unwrap();
+
+        let pw = "step3b-strong-pass-1234";
+        let keys = generate_and_store_keys_in_dir(&ks_dir, Some(pw)).unwrap();
+        let ed_text = std::fs::read_to_string(&keys.pub_path).unwrap();
+        let x_text = std::fs::read_to_string(&keys.x25519_pub_path).unwrap();
+        assert!(ed_text.starts_with("ycedpub1"));
+        assert!(x_text.starts_with("ycxpub1"));
+
+        // 1. Uniform RFC 9106 Argon2id defaults (m=64 MiB, t=3, p=4) on key backups & symmetric .enc
+        for path in [&keys.enc_path, &keys.x25519_enc_path] {
+            match inspect_file(path).unwrap() {
+                InspectedFile::Sgpg(info) => {
+                    assert_eq!(info.mem_kib, 65536);
+                    assert_eq!(info.t_cost, 3);
+                    assert_eq!(info.p_cost, 4);
+                }
+                other => panic!("expected SGPG key backup, got {:?}", other),
+            }
+        }
+        let plain = dir.join("data.bin");
+        std::fs::write(&plain, b"step3b payload").unwrap();
+        let sym_out = dir.join("data.enc");
+        encrypt_file_symmetric(&plain, pw, Some(&sym_out), false).unwrap();
+        match inspect_file(&sym_out).unwrap() {
+            InspectedFile::Sgpg(info) => {
+                assert_eq!(info.mem_kib, 65536);
+                assert_eq!(info.t_cost, 3);
+                assert_eq!(info.p_cost, 4);
+            }
+            other => panic!("expected SGPG symmetric file, got {:?}", other),
+        }
+
+        // 2. Cross-machine renamed .asc files with ZERO sibling files and empty keystore are still deterministically rejected by HRP
+        let renamed_ed = isolated_dir.join("some_key.asc");
+        let renamed_x = isolated_dir.join("some_signer.asc");
+        std::fs::copy(&keys.pub_path, &renamed_ed).unwrap();
+        std::fs::copy(&keys.x25519_pub_path, &renamed_x).unwrap();
+
+        let err_ed =
+            encrypt_file_with_key_in_dir(&plain, &renamed_ed, None, None, false, Some(&empty_ks))
+                .unwrap_err()
+                .to_string();
+        assert!(err_ed.contains("Ed25519 signing public key"), "err: {}", err_ed);
+
+        let err_x = resolve_signer_fingerprint_in_dir(renamed_x.to_str().unwrap(), &empty_ks)
+            .unwrap_err()
+            .to_string();
+        assert!(err_x.contains("X25519 encryption public key"), "err: {}", err_x);
+
+        // 3. Inline Bech32m keys work and cross-HRP / reserved labels are rejected
+        let resolved = resolve_recipient_key_target(&empty_ks, &x_text).unwrap();
+        let ResolvedRecipientKey::Inline(x_bytes) = resolved else {
+            panic!("expected inline recipient key");
+        };
+        assert_eq!(x_bytes, decode_x25519_pubkey_str(&x_text).unwrap());
+        assert!(resolve_recipient_key_target(&empty_ks, &ed_text).is_err());
+        assert_eq!(
+            resolve_signer_fingerprint_in_dir(&ed_text, &empty_ks).unwrap(),
+            keys.fingerprint
+        );
+        assert!(resolve_signer_fingerprint_in_dir(&x_text, &empty_ks).is_err());
+        assert!(validate_key_label(&x_text).is_err());
+        assert!(validate_key_label(&ed_text).is_err());
+
+        // 4. Legacy Base64 .asc files remain readable by encrypt, signer verify, bundle export, and password rotation
+        let ed_raw = decode_ed25519_pubkey_str(&ed_text).unwrap();
+        let x_raw = decode_x25519_pubkey_str(&x_text).unwrap();
+        std::fs::write(&keys.pub_path, general_purpose::STANDARD.encode(ed_raw)).unwrap();
+        std::fs::write(&keys.x25519_pub_path, general_purpose::STANDARD.encode(x_raw)).unwrap();
+
+        let leg_enc = dir.join("legacy_key_enc.pubenc");
+        encrypt_file_with_key_in_dir(
+            &plain,
+            &keys.x25519_pub_path,
+            Some(&leg_enc),
+            Some(&keys.signing_key),
+            false,
+            Some(&ks_dir),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_signer_fingerprint_in_dir(keys.pub_path.to_str().unwrap(), &ks_dir).unwrap(),
+            keys.fingerprint
+        );
+        let bundle_out = dir.join("legacy_export.asc");
+        PreparedKeyBundleExport::prepare(&ks_dir, &keys.fingerprint, Some(&bundle_out), false)
+            .unwrap()
+            .execute(pw)
+            .unwrap();
+        change_keypair_password(&ks_dir, &keys.fingerprint, pw, "rotated-step3b-pass-999").unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

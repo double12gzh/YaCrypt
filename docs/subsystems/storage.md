@@ -3,14 +3,14 @@
 ## 来源与边界
 
 [keystore/](../../crates/yacrypt-core/src/keystore/mod.rs)（按 `labels`/`ops`/`bundle` 拆分子模块）的 `generate_and_store_keys_in_dir` /
-`generate_and_store_keys_with_label` 生成 Ed25519 / X25519 密钥，`scan_keystore` 列出配对、完备状态与本地别名；
+`generate_and_store_keys_with_label` 生成 Ed25519 / X25519 密钥（新生成与导入落盘的 `public_<FP>.asc` / `x25519_public_<FP>.asc` 统一采用 [pubkey.rs](../../crates/yacrypt-core/src/pubkey.rs) 的 BIP-350 Bech32m 自描述编码 `ycedpub1...` / `ycxpub1...`，同时兼容只读解析存量 32 字节 Base64 `.asc`），`scan_keystore` 列出配对、完备状态与本地别名；
 `PreparedKeyBundleExport` / `export_public_key_bundle` / `import_public_key_bundle` 导出与验证导入附带 Ed25519 对 X25519 公钥自签名绑定的合并公钥包
-（`--force` 导入时若本地存在任一私钥备份，强制以非阻塞有界方式读取并校验既有 `x25519_public_<FP>.asc`，若缺失、不可读、Base64 损坏或公钥字节不一致均 Fail-Closed 拒绝覆盖）；
-`change_keypair_password` 在 4 次 Argon2id 派生前先经 `symlink_metadata` 拒绝符号链接与非普通私钥备份文件，随后使用新随机 salt/nonce 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
+（`--force` 导入时若本地存在任一私钥备份，强制以非阻塞有界方式读取并校验既有 `x25519_public_<FP>.asc`，若缺失、不可读、编码损坏或公钥字节不一致均 Fail-Closed 拒绝覆盖）；
+`change_keypair_password` 在 4 次 Argon2id 派生前先经 `symlink_metadata` 拒绝符号链接与非普通私钥备份文件，随后使用新随机 salt/nonce、RFC 9106 默认成本 (`m=64 MiB, t=3, p=4`) 与规范化封闭 AAD 同步原子轮换两把私钥备份口令，并核验解锁密钥与指纹/公钥匹配。
 `scan_keystore` 仅索引普通文件条目（经 `DirEntry::file_type().is_file()` 绝不跟随 keystore 目录内符号链接），`load_key_labels` 经 `O_NONBLOCK | O_NOFOLLOW` 拒绝符号链接 `labels.tsv`；`recovery_instructions_<FP>.txt` 仅记录相对文件名而非宿主绝对路径，避免泄露本机用户名与目录结构。
 `resolve_keystore_dir` 按 `--keystore-dir` > `YACRYPT_KEYSTORE` >
 `$HOME/.yacrypt/keystore`（`0700`）解析生效密钥环目录（仅无 `HOME` 时兜底 `keystore`，绝不隐式优先读取当前工作目录 `./keystore` 防信任锚投毒）；`ensure_keystore_dir` 拒绝符号链接目录并以 `0700` 创建/收紧 `.yacrypt` 与 `keystore`。
-裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配，不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止控制字符、Unicode BiDi 欺骗符、零宽不可见字符、`.`、`..`、前导 `-` 与 `.asc`/`.enc` 后缀；`set_key_label` 清除最后一个别名时直接删除 `labels.tsv`（含悬空符号链接），仅忽略 `NotFound` 并向上传播其余 I/O 错误。
+裸密钥选择器（不含路径分隔符且不带 `.asc`/`.enc` 后缀）仅在本地密钥环按别名或 `>=16` 位指纹前缀匹配（内联 `ycxpub1...` / `ycedpub1...` 通过 Bech32m 路径直接解析），不受工作目录同名文件或目录干扰；`validate_key_label` 额外禁止控制字符、Unicode BiDi 欺骗符、零宽不可见字符、`.`、`..`、前导 `-`、`.asc`/`.enc` 后缀及 `ycxpub1`/`ycedpub1` 前缀；`set_key_label` 清除最后一个别名时直接删除 `labels.tsv`（含悬空符号链接），仅忽略 `NotFound` 并向上传播其余 I/O 错误。
 本地密钥别名仅保存在 `keystore/labels.tsv`（`0600`，自动过滤已删除密钥的孤立条目），严守 M-3 绝不写入密文、AAD 或导出的公钥包。
 [utils.rs](../../crates/yacrypt-core/src/utils.rs) 的 `open_regular_file_nonblocking`、`read_regular_bytes_bounded` / `read_regular_string_bounded`、
 `preflight_check_output_path`、`write_file_strict_with_options` 与 `write_file_atomic_strict_with_options` 统一检查有界普通文件输入与敏感输出；调用者负责决定路径与 `force`。

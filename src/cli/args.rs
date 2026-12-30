@@ -102,7 +102,7 @@ pub enum Commands {
         /// Input file to encrypt
         #[arg(short, long)]
         input: PathBuf,
-        /// Recipient X25519 public key: .asc path, local label, or >=16-char fingerprint prefix (interactive on TTY if omitted)
+        /// Recipient X25519 public key: inline Bech32m (`ycxpub1...`), .asc path, local label, or >=16-char fingerprint prefix (interactive on TTY if omitted)
         #[arg(short, long)]
         public_key: Option<String>,
         /// Output encrypted file (default: anonymous <random>.pubenc in input directory)
@@ -122,7 +122,7 @@ pub enum Commands {
         /// Output encrypted file (default: anonymous <random>.pubenc, or <random>.enc with --symmetric)
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Reuse existing recipient X25519 public key (.asc path, local label, or >=16-char fingerprint prefix; interactive on TTY if flag value omitted)
+        /// Reuse existing recipient X25519 public key (inline Bech32m `ycxpub1...`, .asc path, local label, or >=16-char fingerprint prefix; interactive on TTY if flag value omitted)
         #[arg(short, long, num_args = 0..=1, default_missing_value = "")]
         key: Option<String>,
         /// Optional Ed25519 signing private key (.asc.enc path, local label, or >=16-char fingerprint prefix; interactive on TTY if flag value omitted) when using --key
@@ -154,7 +154,7 @@ pub enum Commands {
         /// Output decrypted file (default: input without .pubenc / .enc extension)
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Expected signer Ed25519 full 64-char hex fingerprint, local label, or public_<FP>.asc path
+        /// Expected signer Ed25519 inline Bech32m (`ycedpub1...`), full 64-char hex fingerprint, local label, or public_<FP>.asc path
         #[arg(short, long, conflicts_with = "allow_unsigned")]
         signer: Option<String>,
         /// Explicitly require a valid Ed25519 signature (default for .pubenc; rejects unsigned .enc files)

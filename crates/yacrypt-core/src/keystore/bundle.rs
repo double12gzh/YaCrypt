@@ -8,6 +8,10 @@ use super::{
 use crate::constants::{MAX_KEY_BACKUP_BYTES, MAX_KEY_TEXT_BYTES};
 use crate::crypto::{unpack_encrypted_blob_ref, validate_argon2_params};
 use crate::error::CryptError;
+use crate::pubkey::{
+    decode_ed25519_pubkey_str, decode_x25519_pubkey_str, encode_ed25519_pubkey,
+    encode_x25519_pubkey,
+};
 use crate::utils::{
     compute_fingerprint, parse_aad_map, preflight_check_output_path,
     preflight_check_output_path_against, read_regular_bytes_bounded, read_regular_string_bounded,
@@ -115,29 +119,19 @@ impl PreparedKeyBundleExport {
             return Err(CryptError::Key("Ed25519 private key backup fingerprint mismatch".into()));
         }
 
-        let ed_b64 = read_regular_string_bounded(
+        let ed_text = read_regular_string_bounded(
             ed_pub_path,
             MAX_KEY_TEXT_BYTES,
             "Ed25519 public key missing",
         )?;
-        let ed_bytes_vec = general_purpose::STANDARD
-            .decode(ed_b64.trim())
-            .map_err(|e| CryptError::Key(format!("Invalid Ed25519 public key Base64: {}", e)))?;
-        let ed_pub: [u8; 32] = ed_bytes_vec
-            .try_into()
-            .map_err(|_| CryptError::Key("Invalid Ed25519 public key length".into()))?;
+        let ed_pub = decode_ed25519_pubkey_str(&ed_text)?;
 
-        let x_b64 = read_regular_string_bounded(
+        let x_text = read_regular_string_bounded(
             x_pub_path,
             MAX_KEY_TEXT_BYTES,
             "X25519 public key missing",
         )?;
-        let x_bytes_vec = general_purpose::STANDARD
-            .decode(x_b64.trim())
-            .map_err(|e| CryptError::Key(format!("Invalid X25519 public key Base64: {}", e)))?;
-        let x_pub: [u8; 32] = x_bytes_vec
-            .try_into()
-            .map_err(|_| CryptError::Key("Invalid X25519 public key length".into()))?;
+        let x_pub = decode_x25519_pubkey_str(&x_text)?;
 
         if !is_contributory_x25519_pubkey(&x_pub) {
             return Err(CryptError::Key(
@@ -356,7 +350,7 @@ pub fn import_public_key_bundle(
     let has_local_priv =
         fs::symlink_metadata(&ed_priv_path).is_ok() || fs::symlink_metadata(&x_priv_path).is_ok();
     if has_local_priv {
-        let existing_x_b64 = read_regular_string_bounded(
+        let existing_x_text = read_regular_string_bounded(
             &x_pub_path,
             MAX_KEY_TEXT_BYTES,
             "Local X25519 public key file missing while local private key backup exists",
@@ -367,14 +361,12 @@ pub fn import_public_key_bundle(
                 fp, fp, e
             ))
         })?;
-        let existing_x_bytes = general_purpose::STANDARD
-            .decode(existing_x_b64.trim())
-            .map_err(|e| {
-                CryptError::Key(format!(
-                    "Refusing to overwrite local keypair {}'s public keys while local private key backup exists (corrupted existing x25519_public_{}.asc: {})",
-                    fp, fp, e
-                ))
-            })?;
+        let existing_x_bytes = decode_x25519_pubkey_str(&existing_x_text).map_err(|e| {
+            CryptError::Key(format!(
+                "Refusing to overwrite local keypair {}'s public keys while local private key backup exists (corrupted existing x25519_public_{}.asc: {})",
+                fp, fp, e
+            ))
+        })?;
         if existing_x_bytes.as_slice() != x_pub.as_slice() {
             return Err(CryptError::Key(format!(
                 "Refusing to overwrite local keypair {}'s X25519 public key with a different key while local private key backup exists",
@@ -407,12 +399,12 @@ pub fn import_public_key_bundle(
 
     write_file_atomic_strict_with_options(
         &pub_path,
-        general_purpose::STANDARD.encode(ed_pub).as_bytes(),
+        encode_ed25519_pubkey(&ed_pub).as_bytes(),
         force,
     )?;
     if let Err(e) = write_file_atomic_strict_with_options(
         &x_pub_path,
-        general_purpose::STANDARD.encode(x_pub).as_bytes(),
+        encode_x25519_pubkey(&x_pub).as_bytes(),
         force,
     ) {
         if let Some(prev) = old_pub {

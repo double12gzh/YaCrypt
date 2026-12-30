@@ -8,12 +8,17 @@ use std::path::PathBuf;
 use yacrypt_core::{
     constants::MAX_IN_MEMORY_FILE_BYTES,
     file_ops::preflight_validate_recipient_pubkey,
+    keystore::ResolvedRecipientKey,
+    pubkey::{decode_x25519_pubkey_str, is_inline_bech32_pubkey},
     utils::{
         companion_instructions_path, default_pubenc_output_path, default_symmetric_output_path,
         preflight_check_input_file_bounded, preflight_check_output_path,
         preflight_check_output_path_against,
     },
-    workflow::{encrypt_workflow_with_existing_key_in_dir, preflight_expect_key_backup_type},
+    workflow::{
+        encrypt_workflow_with_existing_key_in_dir, encrypt_workflow_with_inline_pubkey,
+        preflight_expect_key_backup_type,
+    },
 };
 
 impl TuiApp {
@@ -163,7 +168,7 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn resolve_selected_recipient_pubkey_path(&self) -> Result<PathBuf, String> {
+    pub(super) fn resolve_selected_recipient_key(&self) -> Result<ResolvedRecipientKey, String> {
         let recipients = self.recipient_keyring_entries();
         let ext_idx = self.external_recipient_choice_idx();
         if self.enc_key_choice >= 2 && self.enc_key_choice < ext_idx {
@@ -173,16 +178,23 @@ impl TuiApp {
             entry
                 .x25519_pub_path
                 .clone()
+                .map(ResolvedRecipientKey::File)
                 .ok_or_else(|| format!("Missing X25519 public key for {}", entry.display_name()))
         } else if self.enc_key_choice == ext_idx {
             let trimmed = self.enc_external_pub_path.trim();
             if trimmed.is_empty() {
                 return Err(
-                    "Please enter or browse an External Recipient X25519 Public Key (.asc) file."
+                    "Please enter a Bech32m key (ycxpub1...) or browse an External Recipient X25519 Public Key (.asc) file."
                         .into(),
                 );
             }
-            Ok(PathBuf::from(trimmed))
+            if is_inline_bech32_pubkey(trimmed) {
+                decode_x25519_pubkey_str(trimmed)
+                    .map(ResolvedRecipientKey::Inline)
+                    .map_err(|e| format!("❌ {}", e))
+            } else {
+                Ok(ResolvedRecipientKey::File(PathBuf::from(trimmed)))
+            }
         } else {
             Err("Invalid recipient key selection.".into())
         }
@@ -255,24 +267,27 @@ impl TuiApp {
             } else {
                 None
             };
-            let x_pub = match self.resolve_selected_recipient_pubkey_path() {
-                Ok(p) => p,
+            let rec_target = match self.resolve_selected_recipient_key() {
+                Ok(t) => t,
                 Err(msg) => {
                     self.set_status(StatusKind::Error, msg);
                     return;
                 }
             };
-            if let Err(e) = preflight_validate_recipient_pubkey(&x_pub, Some(&self.keystore_dir)) {
-                self.set_status(StatusKind::Error, format!("❌ {}", e));
-                return;
-            }
-            if let Err(e) = preflight_check_output_path_against(
-                &[input_path.as_path(), x_pub.as_path()],
-                &planned_out,
-                self.enc_force,
-            ) {
-                self.set_status(StatusKind::Error, format!("❌ {}", e));
-                return;
+            if let ResolvedRecipientKey::File(ref x_pub) = rec_target {
+                if let Err(e) = preflight_validate_recipient_pubkey(x_pub, Some(&self.keystore_dir))
+                {
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
+                if let Err(e) = preflight_check_output_path_against(
+                    &[input_path.as_path(), x_pub.as_path()],
+                    &planned_out,
+                    self.enc_force,
+                ) {
+                    self.set_status(StatusKind::Error, format!("❌ {}", e));
+                    return;
+                }
             }
 
             if self.enc_sign_file {
@@ -331,17 +346,30 @@ impl TuiApp {
                     "⏳ Encrypting file with recipient X25519 public key (SCFv2)...",
                     "⏳ 正在使用接收方 X25519 公钥加密文件（SCFv2）...",
                 );
-                let enc_res = self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| {
-                    encrypt_workflow_with_existing_key_in_dir(
-                        Some(&ks_dir),
-                        &input_path,
-                        &x_pub,
-                        Some(planned_out.as_path()),
-                        None,
-                        write_instr,
-                        force,
-                    )
-                });
+                let enc_res =
+                    self.run_with_busy_overlay(busy_msg, pre_heavy_op, |_| match &rec_target {
+                        ResolvedRecipientKey::File(x_pub) => {
+                            encrypt_workflow_with_existing_key_in_dir(
+                                Some(&ks_dir),
+                                &input_path,
+                                x_pub,
+                                Some(planned_out.as_path()),
+                                None,
+                                write_instr,
+                                force,
+                            )
+                        }
+                        ResolvedRecipientKey::Inline(pub_bytes) => {
+                            encrypt_workflow_with_inline_pubkey(
+                                &input_path,
+                                pub_bytes,
+                                Some(planned_out.as_path()),
+                                None,
+                                write_instr,
+                                force,
+                            )
+                        }
+                    });
                 match enc_res {
                     Ok(outcome) => {
                         if !outcome.instructions_skipped && !outcome.instructions_written {

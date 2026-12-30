@@ -12,7 +12,7 @@ use yacrypt_core::{
     },
     keystore::{
         generate_and_store_keys_with_label, load_signing_key_with_password, scan_keystore,
-        validate_key_label,
+        validate_key_label, ResolvedRecipientKey,
     },
     utils::{
         companion_instructions_path, default_decrypt_output_path, default_pubenc_output_path,
@@ -20,7 +20,8 @@ use yacrypt_core::{
     },
     workflow::{
         decrypt_workflow_with_password_in_dir, encrypt_workflow_with_existing_key_in_dir,
-        encrypt_workflow_with_new_keys_opts, verify_signer_pubkey_file,
+        encrypt_workflow_with_inline_pubkey, encrypt_workflow_with_new_keys_opts,
+        verify_signer_pubkey_file,
     },
 };
 use zeroize::Zeroizing;
@@ -407,18 +408,20 @@ impl TuiApp {
         } else {
             None
         };
-        let x_pub = match self.resolve_selected_recipient_pubkey_path() {
-            Ok(p) => p,
+        let rec_target = match self.resolve_selected_recipient_key() {
+            Ok(t) => t,
             Err(msg) => {
                 self.modal = ModalState::None;
                 self.set_status(StatusKind::Error, msg);
                 return;
             }
         };
-        if let Err(e) = preflight_validate_recipient_pubkey(&x_pub, Some(&self.keystore_dir)) {
-            self.modal = ModalState::None;
-            self.set_status(StatusKind::Error, format!("❌ {}", e));
-            return;
+        if let ResolvedRecipientKey::File(ref x_pub) = rec_target {
+            if let Err(e) = preflight_validate_recipient_pubkey(x_pub, Some(&self.keystore_dir)) {
+                self.modal = ModalState::None;
+                self.set_status(StatusKind::Error, format!("❌ {}", e));
+                return;
+            }
         }
         let Some(ed_enc) = self
             .own_signing_keys()
@@ -441,11 +444,14 @@ impl TuiApp {
                 PathBuf::from(self.enc_output_path.trim())
             }
         });
-        if let Err(e) = preflight_check_output_path_against(
-            &[input_path.as_path(), x_pub.as_path(), ed_enc.as_path()],
-            &planned_out,
-            self.enc_force,
-        ) {
+        let mut protected_paths: Vec<&std::path::Path> =
+            vec![input_path.as_path(), ed_enc.as_path()];
+        if let ResolvedRecipientKey::File(ref x_pub) = rec_target {
+            protected_paths.push(x_pub.as_path());
+        }
+        if let Err(e) =
+            preflight_check_output_path_against(&protected_paths, &planned_out, self.enc_force)
+        {
             self.modal = ModalState::None;
             self.pending_encrypt_output = None;
             self.set_status(StatusKind::Error, format!("❌ {}", e));
@@ -513,17 +519,26 @@ impl TuiApp {
         let enc_busy_msg = self
             .lang
             .pick("⏳ Signing & encrypting file (SCFv2)...", "⏳ 正在签名并加密文件（SCFv2）...");
-        let enc_res = self.run_with_busy_overlay(enc_busy_msg, pre_heavy_op, |_| {
-            encrypt_workflow_with_existing_key_in_dir(
-                Some(&ks_dir),
-                &input_path,
-                &x_pub,
-                out_opt.as_deref(),
-                Some(&sk),
-                write_instr,
-                force,
-            )
-        });
+        let enc_res =
+            self.run_with_busy_overlay(enc_busy_msg, pre_heavy_op, |_| match &rec_target {
+                ResolvedRecipientKey::File(x_pub) => encrypt_workflow_with_existing_key_in_dir(
+                    Some(&ks_dir),
+                    &input_path,
+                    x_pub,
+                    out_opt.as_deref(),
+                    Some(&sk),
+                    write_instr,
+                    force,
+                ),
+                ResolvedRecipientKey::Inline(pub_bytes) => encrypt_workflow_with_inline_pubkey(
+                    &input_path,
+                    pub_bytes,
+                    out_opt.as_deref(),
+                    Some(&sk),
+                    write_instr,
+                    force,
+                ),
+            });
 
         match enc_res {
             Ok(outcome) => {

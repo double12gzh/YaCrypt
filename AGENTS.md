@@ -39,6 +39,7 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
         ├── src/file_ops.rs — X25519 混合公钥加解密 (SCFv2) + 纯口令对称文件加解密 (SGPGv2) + Ed25519 签名验签
         ├── src/keystore/   — 密钥对生成、私钥备份与改密、别名索引、自签名公钥包与密钥环扫描（mod/labels/ops/bundle/tests）
         ├── src/crypto.rs   — 核心密码学原语 (Argon2id + XChaCha20-Poly1305, SGPGv1/SGPGv2 与 SCFv2 统一流式/零拷贝解包与打包)
+        ├── src/pubkey.rs   — BIP-350 Bech32m 自描述公钥编解码 (`ycxpub1...` / `ycedpub1...`) 与遗留 Base64 `.asc` 只读兼容层
         ├── src/secret.rs   — 页隔离按对象内存锁页原语 (LockedBytes / LockedArray<N>: mmap + mlock + Linux MADV_DONTDUMP + Drop zeroize)
         ├── src/password.rs — 拒绝采样高熵随机口令生成
         └── src/utils.rs    — 安全 I/O 辅助函数 (write_file_strict)、公钥指纹计算、AAD 转义与解析
@@ -61,8 +62,8 @@ YaCrypt (Workspace Root — Binary & Frontend Library Package `yacrypt`)
 ### 1.4 密钥生成流
 
 `generate_and_store_keys_in_dir()` 会同时生成两套密钥对并存入 `keystore/` 目录（目录权限 `0700`）：
-* **Ed25519**：用于文件数字签名；私钥经口令加密后落盘，公钥以 Base64 存储。
-* **X25519**：用于 ECDH 文件加密；私钥经同一口令加密后落盘，公钥以 Base64 存储。
+* **Ed25519**：用于文件数字签名；私钥经口令加密后落盘（RFC 9106 Argon2id 默认成本 `m=64 MiB, t=3, p=4`），公钥以 BIP-350 Bech32m (`ycedpub1...`) 存储（兼容只读历史 Base64 `.asc`）。
+* **X25519**：用于 ECDH 文件加密；私钥经同一口令加密后落盘，公钥以 BIP-350 Bech32m (`ycxpub1...`) 存储（兼容只读历史 Base64 `.asc`）。
 * **密钥指纹（Fingerprint）**：取 `SHA256(Ed25519 公钥原始字节)` 的大写十六进制字符串。
 
 ### 1.5 密码学与安全不变量（Security Invariants，强制遵守）

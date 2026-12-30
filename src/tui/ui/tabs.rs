@@ -270,8 +270,8 @@ fn encrypt_recipient_label(app: &TuiApp, ext_idx: usize) -> String {
     } else {
         app.lang
             .pick(
-                "<📄 External X25519 Public Key (.asc file)>",
-                "<📄 外部接收方 X25519 公钥 (.asc 文件)>",
+                "<📄 External X25519 Public Key (.asc file or ycxpub1...)>",
+                "<📄 外部接收方 X25519 公钥 (.asc 文件或 ycxpub1...)>",
             )
             .to_string()
     }
@@ -282,8 +282,8 @@ fn encrypt_ext_key_value(app: &TuiApp, ext_idx: usize) -> String {
         if app.enc_external_pub_path.is_empty() {
             app.lang
                 .pick(
-                    "<Enter to type, or press 'f' / Ctrl+O to select x25519_public_*.asc>",
-                    "<按 Enter 输入路径，或按 'f' / Ctrl+O 浏览选择 x25519_public_*.asc>",
+                    "<Enter to type ycxpub1... / path, or press 'f' / Ctrl+O to browse .asc>",
+                    "<按 Enter 粘贴 ycxpub1... 或路径，或按 'f' / Ctrl+O 浏览 .asc>",
                 )
                 .to_string()
         } else {
@@ -292,8 +292,8 @@ fn encrypt_ext_key_value(app: &TuiApp, ext_idx: usize) -> String {
     } else if app.enc_external_pub_path.is_empty() {
         app.lang
             .pick(
-                "<N/A — press Enter or 'f' here to switch to external .asc file>",
-                "<当前未启用 — 在此按 Enter 或 'f' 可切换为外部 .asc 公钥文件>",
+                "<N/A — press Enter or 'f' here for ycxpub1... or external .asc file>",
+                "<当前未启用 — 在此按 Enter 或 'f' 可切换为 ycxpub1... 或外部 .asc 文件>",
             )
             .to_string()
     } else {

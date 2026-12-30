@@ -1510,3 +1510,69 @@ fn tui_symmetric_decrypt_closes_modal_on_disappeared_file_instead_of_retrying_pa
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tui_inline_bech32m_external_recipient_and_signer_verification() {
+    let dir = std::env::temp_dir().join(format!("yacrypt_tui_bech32m_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let alice_ks = dir.join("alice_ks");
+    let bob_ks = dir.join("bob_ks");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pw = "tui-bech32m-pass-1234";
+    let alice = generate_and_store_keys_in_dir(&alice_ks, Some(pw)).unwrap();
+    let bob = generate_and_store_keys_in_dir(&bob_ks, Some(pw)).unwrap();
+    let bob_x_bech = std::fs::read_to_string(&bob.x25519_pub_path).unwrap();
+    let alice_ed_bech = std::fs::read_to_string(&alice.pub_path).unwrap();
+
+    let plain = dir.join("note.txt");
+    let out_pubenc = dir.join("tui_inline.pubenc");
+    std::fs::write(&plain, b"tui inline bech32m secret").unwrap();
+
+    // 1. Alice pastes wrong HRP (ycedpub1...) into external recipient -> rejected before password prompt
+    let mut alice_app = TuiApp::new(alice_ks);
+    alice_app.switch_tab(ActiveTab::Encrypt);
+    alice_app.enc_input_path = plain.to_string_lossy().to_string();
+    alice_app.enc_output_path = out_pubenc.to_string_lossy().to_string();
+    alice_app.enc_key_choice = alice_app.external_recipient_choice_idx();
+    alice_app.enc_external_pub_path = alice_ed_bech.clone();
+    alice_app.enc_sign_file = true;
+    alice_app.trigger_encrypt_action();
+    assert_eq!(alice_app.modal, ModalState::None);
+    assert_eq!(alice_app.status_kind, StatusKind::Error);
+
+    // 2. Alice pastes Bob's inline ycxpub1... and signs with own Ed25519 key
+    alice_app.enc_external_pub_path = bob_x_bech.clone();
+    alice_app.trigger_encrypt_action();
+    assert!(matches!(
+        alice_app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::SignAndEncrypt, .. }
+    ));
+    alice_app.password_buf = Zeroizing::new(pw.into());
+    alice_app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(out_pubenc.exists(), "inline ycxpub1 encrypt must produce output file");
+
+    // 3. Bob rejects inline ycxpub1... in Expected Signer before password prompt, then verifies with inline ycedpub1...
+    let mut bob_app = TuiApp::new(bob_ks);
+    bob_app.switch_tab(ActiveTab::Decrypt);
+    bob_app.dec_input_path = out_pubenc.to_string_lossy().to_string();
+    let restored = dir.join("tui_restored.txt");
+    bob_app.dec_output_path = restored.to_string_lossy().to_string();
+    bob_app.dec_signer_arg = bob_x_bech;
+    bob_app.trigger_decrypt_action();
+    assert_eq!(bob_app.modal, ModalState::None);
+    assert_eq!(bob_app.status_kind, StatusKind::Error);
+
+    bob_app.dec_signer_arg = alice_ed_bech;
+    bob_app.trigger_decrypt_action();
+    assert!(matches!(
+        bob_app.modal,
+        ModalState::PasswordPrompt { action: PasswordAction::DecryptFile, .. }
+    ));
+    bob_app.password_buf = Zeroizing::new(pw.into());
+    bob_app.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(std::fs::read(&restored).unwrap(), b"tui inline bech32m secret");
+    assert_eq!(bob_app.dec_last_verified_fp.as_deref(), Some(alice.fingerprint.as_str()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

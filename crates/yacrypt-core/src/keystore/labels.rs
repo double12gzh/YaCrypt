@@ -3,6 +3,7 @@
 use super::{ensure_keystore_dir, scan_keystore};
 use crate::constants::MAX_KEY_BACKUP_BYTES;
 use crate::error::CryptError;
+use crate::pubkey::is_inline_bech32_pubkey;
 use crate::utils::{
     is_terminal_unsafe_char, read_regular_string_bounded_nofollow, write_file_atomic_strict,
 };
@@ -43,6 +44,12 @@ pub fn validate_key_label(label: &str) -> Result<String, CryptError> {
     if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(CryptError::InvalidLabel(
             "Key label cannot be a >=16-character hex string (reserved for fingerprint prefixes)"
+                .into(),
+        ));
+    }
+    if is_inline_bech32_pubkey(trimmed) {
+        return Err(CryptError::InvalidLabel(
+            "Key label cannot start with 'ycxpub1' or 'ycedpub1' (reserved for inline Bech32m public keys)"
                 .into(),
         ));
     }

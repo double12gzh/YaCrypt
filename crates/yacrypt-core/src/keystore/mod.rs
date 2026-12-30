@@ -16,7 +16,7 @@ pub use ops::{
     change_keypair_password, decrypt_backup_with_password, find_keyring_entry,
     generate_and_store_keys_in_dir, generate_and_store_keys_with_label,
     load_signing_key_with_password, resolve_decrypt_key_arg, resolve_recipient_key_arg,
-    resolve_signing_key_arg, scan_keystore,
+    resolve_recipient_key_target, resolve_signing_key_arg, scan_keystore, ResolvedRecipientKey,
 };
 
 use crate::error::CryptError;
